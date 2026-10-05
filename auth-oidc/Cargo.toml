@@ -1,31 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "busbar-auth-oidc"
-version = "1.0.0"
-publish = false            # internal workspace crate; never goes to crates.io
-edition = "2021"
-rust-version = "1.97"
-description = "The OIDC auth module for busbar: verify an OpenID Connect JWT (JWKS signature + iss/aud/exp/nbf) and map its role/group claim to a Principal. Implements busbar_api::AuthModule. Crypto on ring (no jsonwebtoken/rsa)."
-license = "Apache-2.0"
+version = "1.6.0"
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The OIDC auth plugin for busbar: verify an OpenID Connect JWT (JWKS signature + iss/aud/exp/nbf) and map its role/group claim to an identity, and serve the authorization-code browser login. A MIN-3 auth-kind plugin: crypto and HTTP go through the host."
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# rlib: the LINKED image (`busbar_auth_oidc::PLUGIN`, emitted by `plugin!`) and the tests. The DROPPED image is the
+# sibling `busbar-auth-oidc-plugin` cdylib, which exports the same `PLUGIN` (`export!`).
+crate-type = ["rlib"]
+
+# DEPENDENCY POLICY (MIN-3 closure, IF §15 rule 1a): busbar-plugin-sdk is the one busbar dependency. Signature
+# checks go through `Host::verify` and every request through the FETCH Need (no crypto, HTTP client, TLS or socket
+# here); the rest is what the plugin needs to do its job: the JWT segments (`base64`), the configured URLs (`url`),
+# the authorize URL and the callback query (`percent-encoding`), the settings, the claims, the JWKS and the
+# token endpoint's answer (`sonic-rs` with `serde`, AGREED 223), and retry dates (`time`). Credential custody uses the ABI's
+# secure facade.
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
 
 [dependencies]
-# INTERIM: busbarAI isn't public yet, so this is a local path dependency into a sibling checkout of
-# the monorepo. Once busbarAI ships publicly this should become a git (pinned rev/tag) or crates.io
-# dependency instead — same pattern already applied to busbar-plugin-sdk in ../auth-oidc-plugin.
-busbar-api = { path = "../../busbarAI/crates/api" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# Signature verification on the workspace's existing crypto backend — NO jsonwebtoken/rsa (avoids
-# RUSTSEC-2023-0071 and a second crypto stack). ring is already in the graph (rustls' backend).
-ring = "0.17"
-# base64url for the JWT segments and JWKS key material; already in the graph.
-base64 = "0.22"
-# JWKS/discovery HTTPS fetch on the SAME reqwest 0.12 major busbar already uses (rustls/ring TLS). The
-# `blocking` feature reuses that major (no second HTTP stack); the auth path is synchronous.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
-tracing = "0.1"
+busbar-plugin-sdk = { workspace = true, features = ["codec", "json"] }
+base64 = { workspace = true }
+percent-encoding = { workspace = true }
+sonic-rs = { workspace = true }
+serde = { workspace = true }
+time = { workspace = true, features = ["macros", "parsing"] }
+url = { workspace = true }
 
 [dev-dependencies]
-# ring's ECDSA keygen/signing lets the tests mint real ES256 tokens + a matching JWKS fixture with no
-# network — the full signature path is exercised in-process.
-ring = { version = "0.17", features = ["std"] }
+# Dev-only: the schema test validates the embedded schema against representative documents.
+jsonschema = { workspace = true }
+serde_json = { workspace = true }
