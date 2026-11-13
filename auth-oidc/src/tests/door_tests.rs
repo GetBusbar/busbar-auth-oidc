@@ -172,7 +172,7 @@ fn a_nonce_mismatch_is_logged() {
         status: 200,
         body: serde_json::json!({ "id_token": id_token }).to_string(),
     });
-    let mut io = HostIo::new(None, Ticket::NONE, IoState::default(), false);
+    let mut io = HostIo::new(None, Ticket::NONE, IoState::default());
     let cap = crate::tests::diagnostics::WarnCapture::default();
     let login = tracing::subscriber::with_default(cap.subscriber(), || {
         oidc.now()
@@ -383,7 +383,6 @@ fn present_blank_optional_settings_are_refused_by_validate_and_open() {
     for key in [
         "jwks_url",
         "role_claim",
-        "ca_cert_pem",
         "client_id",
         "authorization_endpoint",
         "token_endpoint",
@@ -626,7 +625,7 @@ fn short_login_cursor_cleanup_owns_only_its_continuation() {
 }
 
 fn io_without_a_host() -> HostIo<'static> {
-    HostIo::new(None, Ticket::NONE, IoState::default(), false)
+    HostIo::new(None, Ticket::NONE, IoState::default())
 }
 
 /// A callback missing any of its code, redirect URI or verifier is declined before any request.

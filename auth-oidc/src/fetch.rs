@@ -18,7 +18,7 @@ use busbar_contract::abi::sdk::exchange::{
     exchange, Exchange, ExchangeResponse, Request, REPLY_OVER_BOUND,
 };
 use busbar_contract::abi::sdk::net::{
-    extract_normalized_host, host_is_private_or_loopback, scheme_is,
+    extract_normalized_host, scheme_is,
 };
 use busbar_contract::auth::LoginHttpResponse;
 
@@ -42,20 +42,15 @@ pub const fn reply_cap(need: u32) -> usize {
 /// DNS + TLS handshake to a public IdP, short enough that a hung endpoint cannot hold an op.
 pub const FETCH_TIMEOUT_MS: u64 = 10_000;
 
-/// The need the discovery document is fetched on (its index in [`NEEDS`], anchored set).
+/// The need the discovery document is fetched on (its index in [`NEEDS`]).
 pub const NEED_DISCOVERY: u32 = 0;
-/// The need the JWKS is fetched on (anchored set).
+/// The need the JWKS is fetched on.
 pub const NEED_JWKS: u32 = 1;
-/// The need the login's token exchange is made on (anchored set).
+/// The need the login's token exchange is made on.
 pub const NEED_TOKEN: u32 = 2;
-/// Where the PUBLIC set starts in [`NEEDS`]: its needs are the anchored set's, in the same order,
-/// at this offset.
-pub const PUBLIC: u32 = 3;
 
 /// The setting the discovery need's target comes from (a config path the host reads).
 const ISSUER_PATH: &str = "settings.issuer";
-/// The setting every need's extra trusted root comes from.
-const CA_CERT_PATH: &str = "settings.ca_cert_pem";
 
 /// The egress class of the discovery and JWKS needs: `open-web`, over TLS only, a private, loopback
 /// or link-local address refused unless `advanced.allow_destinations` names it, cloud metadata
@@ -71,16 +66,16 @@ pub const TOKEN_CLASS: u32 = EGRESS_DEFAULT;
 /// login outage carries ([`HostIo::retry_after_secs`]). No other response header is read.
 const KEEP_RESPONSE: &[AbiStr] = &[abi_str("retry-after")];
 
-/// One outbound need over the `http` transport (the scheme the http framer claims) in `class`,
-/// trusting the root `trust_from` names beside the public roots (`ABSENT`: the public roots only).
-const fn need(class: u32, target_from: AbiStr, trust_from: AbiStr) -> Need {
+/// One outbound need over the `http` transport (the scheme the http framer claims) in `class`;
+/// busbar's trust store (`advanced.tls`) secures it, so the plugin names no CA of its own.
+const fn need(class: u32, target_from: AbiStr) -> Need {
     Need {
         direction: DIRECTION_OUTBOUND,
         egress_class: class,
         transport: abi_str("http"),
         auth: AbiStr::ABSENT,
         target_from,
-        trust_from,
+        trust_from: AbiStr::ABSENT,
         details: Blob::ABSENT,
         keep_response_headers: KEEP_RESPONSE.as_ptr(),
         keep_response_headers_len: KEEP_RESPONSE.len(),
@@ -92,27 +87,14 @@ const fn need(class: u32, target_from: AbiStr, trust_from: AbiStr) -> Need {
     }
 }
 
-/// THE NEEDS, in index order: the ANCHORED set (trusting `ca_cert_pem`), then the PUBLIC set
-/// (from [`PUBLIC`] on, the public roots only); each set is discovery (pinned to the `issuer`
-/// setting's target), the JWKS and the token endpoint (named per request).
+/// THE NEEDS, in index order: discovery (pinned to the `issuer` setting's target), the JWKS and
+/// the token endpoint (named per request). An IdP behind an internal CA is trusted through
+/// busbar's `advanced.tls.destinations`, never through the plugin.
 pub const NEEDS: &[Need] = &[
-    need(DOCUMENT_CLASS, abi_str(ISSUER_PATH), abi_str(CA_CERT_PATH)),
-    need(DOCUMENT_CLASS, AbiStr::ABSENT, abi_str(CA_CERT_PATH)),
-    need(TOKEN_CLASS, AbiStr::ABSENT, abi_str(CA_CERT_PATH)),
-    need(DOCUMENT_CLASS, abi_str(ISSUER_PATH), AbiStr::ABSENT),
-    need(DOCUMENT_CLASS, AbiStr::ABSENT, AbiStr::ABSENT),
-    need(TOKEN_CLASS, AbiStr::ABSENT, AbiStr::ABSENT),
+    need(DOCUMENT_CLASS, abi_str(ISSUER_PATH)),
+    need(DOCUMENT_CLASS, AbiStr::ABSENT),
+    need(TOKEN_CLASS, AbiStr::ABSENT),
 ];
-
-/// The need index `need` (an anchored-set index) goes out on: itself for a module that trusts an
-/// operator CA, its public twin for one that does not.
-pub const fn on(need: u32, anchored: bool) -> u32 {
-    if anchored {
-        need
-    } else {
-        need + PUBLIC
-    }
-}
 
 /// Which document a GET fetches, so which need it goes out on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,11 +161,21 @@ pub trait Fetch {
 }
 
 /// Whether a request on `need` may go to `url` in plaintext: never for discovery or the JWKS; for
-/// the token exchange only when the URL's host is private or loopback (https for public hosts).
+/// the token exchange (it carries the client secret) only when the URL's host is loopback:
+/// busbar never sends credentials in clear to any other host, private ones included.
 pub fn plaintext_allowed(need: u32, url: &str) -> bool {
     need == NEED_TOKEN
         && scheme_is(url, "http")
-        && extract_normalized_host(url).is_some_and(|h| host_is_private_or_loopback(&h))
+        && extract_normalized_host(url).is_some_and(|h| host_is_loopback(&h))
+}
+
+/// Whether `host` (normalized) is loopback by its spelling.
+fn host_is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    let h = h.strip_suffix('.').unwrap_or(h);
+    h.eq_ignore_ascii_case("localhost")
+        || h.to_ascii_lowercase().ends_with(".localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The words every refused IdP destination starts with: what the door finds a refusal by.
@@ -379,7 +371,6 @@ pub struct HostIo<'h> {
     host: Option<&'h Host<busbar_contract::plugin::markers::AuthKind>>,
     ticket: Ticket,
     state: IoState,
-    anchored: bool,
     wanted: bool,
     refusals: Vec<String>,
 }
@@ -391,20 +382,16 @@ impl std::fmt::Debug for HostIo<'_> {
 }
 
 impl<'h> HostIo<'h> {
-    /// The op's requests on `ticket` through `host`'s connector, resumed from `state`, on the
-    /// ANCHORED needs when the module's settings name a `ca_cert_pem` (`anchored`), else on the
-    /// PUBLIC ones.
+    /// The op's requests on `ticket` through `host`'s connector, resumed from `state`.
     pub fn new(
         host: Option<&'h Host<busbar_contract::plugin::markers::AuthKind>>,
         ticket: Ticket,
         state: IoState,
-        anchored: bool,
     ) -> Self {
         Self {
             host,
             ticket,
             state,
-            anchored,
             wanted: false,
             refusals: Vec::new(),
         }
@@ -499,7 +486,7 @@ impl<'h> HostIo<'h> {
                 Err(e) => return Poll::Ready(Err(failed(url, e))),
             },
         };
-        match exchange(&mut c, &mut ex, on(need, self.anchored), Some(url)) {
+        match exchange(&mut c, &mut ex, need, Some(url)) {
             Poll::Pending => {
                 self.state.current = Some((url.to_string(), ex));
                 Poll::Pending
