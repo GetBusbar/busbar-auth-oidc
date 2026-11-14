@@ -3,6 +3,7 @@
 
 //! **ONE AUTH MODULE, BOTH DOORS, ONE CONNECTOR** — the OIDC module's linked + dropped-in
 
+#[path = "support/conformance.rs"]
 mod support;
 
 #[path = "support/retry_after.rs"]
