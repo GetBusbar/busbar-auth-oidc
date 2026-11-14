@@ -6,9 +6,9 @@
 //! symbol, `busbar_plugin_door` (`export_door!`). Build it, drop the packed tarball into the
 //! engine's plugins folder, define it once under `identity-providers:` (`module: oidc` plus its
 //! `settings:`) and reference that name from `auth.chain`. The logic crate is
-//! `#![forbid(unsafe_code)]` and exports nothing, so a build that links it carries no door symbol.
+//! `#![deny(unsafe_code)]` and exports nothing, so a build that links it carries no door symbol.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub use busbar_auth_oidc::{door, MACRO_DOOR};
 

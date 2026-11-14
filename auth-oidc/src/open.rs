@@ -57,11 +57,13 @@ pub fn config(cfg: &str) -> Result<OidcConfig, String> {
         }
     }
     if cfg.ca_cert_pem.is_some() {
-        return Err("settings.ca_cert_pem: BUSBAR-3415: retired: list the IdP's CA in busbar's \
+        return Err(
+            "settings.ca_cert_pem: BUSBAR-3415: retired: list the IdP's CA in busbar's \
              trust store (advanced.tls.destinations for the issuer's host and every host its \
              discovery document names, or advanced.tls.trust_anchors for a corporate root); \
              busbar --migrate-config moves it"
-            .to_string());
+                .to_string(),
+        );
     }
     for (key, value) in [
         ("jwks_url", cfg.jwks_url.as_deref()),

@@ -21,9 +21,7 @@ use busbar_contract::abi::sdk::door::abi_str;
 use busbar_contract::abi::sdk::exchange::{
     exchange, Exchange, ExchangeResponse, Request, REPLY_OVER_BOUND,
 };
-use busbar_contract::abi::sdk::net::{
-    extract_normalized_host, scheme_is,
-};
+use busbar_contract::abi::sdk::net::{extract_normalized_host, scheme_is};
 use busbar_contract::auth::LoginHttpResponse;
 
 /// Upper bound on a JWKS or discovery document ([`MAX_TOKEN_BYTES`] bounds a token answer).
@@ -179,7 +177,8 @@ fn host_is_loopback(host: &str) -> bool {
     let h = h.strip_suffix('.').unwrap_or(h);
     h.eq_ignore_ascii_case("localhost")
         || h.to_ascii_lowercase().ends_with(".localhost")
-        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The words every refused IdP destination starts with: what the door finds a refusal by.

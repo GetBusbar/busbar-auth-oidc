@@ -188,7 +188,10 @@ fn the_needs_are_outbound_in_their_class_and_name_no_ca() {
         };
         assert_eq!(n.egress_class, class, "need {i}");
         assert_eq!(n.transport.len, "http".len(), "need {i}");
-        assert_eq!(n.trust_from.len, 0, "need {i}: busbar's trust store, no plugin CA");
+        assert_eq!(
+            n.trust_from.len, 0,
+            "need {i}: busbar's trust store, no plugin CA"
+        );
         assert_eq!(n.timeout_ms, FETCH_TIMEOUT_MS, "need {i}");
     }
     assert_eq!(
@@ -352,7 +355,10 @@ fn the_form_body_matches_the_url_form_serializer() {
 /// needs. It is retired: any value is refused by name with its code (BUSBAR-3415).
 #[test]
 fn a_plugin_ca_is_refused_by_name() {
-    for pem in ["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", ""] {
+    for pem in [
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        "",
+    ] {
         let s = serde_json::json!({
             "issuer": "https://idp.corp.example/realms/r",
             "audience": "api://a",
