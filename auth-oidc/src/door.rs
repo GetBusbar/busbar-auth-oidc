@@ -13,9 +13,6 @@
 //! dropped-in `cdylib` (`busbar-auth-oidc-plugin`) exports the same door as its one symbol.
 
 use foldhash::HashMap;
-// The door tests build their maps with `HashMap::new()` through `use super::*`.
-#[cfg(test)]
-use foldhash::HashMapExt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -69,7 +69,7 @@ fn a_kidless_es256_token_selects_the_one_p256_key_beside_another_curve() {
         {"kty":"EC","crv":"P-256","x":"AAAA","y":"BBBB"},
         {"kty":"EC","crv":"P-384","x":"CCCC","y":"DDDD"}
     ]}"#);
-    let selected: Vec<_> = s.select("", Some("ES256")).collect();
+    let selected = s.select("", Some("ES256"));
     assert_eq!(selected.len(), 1, "the one P-256 key");
     assert_eq!(selected[0].crv.as_deref(), Some("P-256"));
     assert!(!s.keys[1].signs("ES256"), "a P-384 key cannot verify ES256");

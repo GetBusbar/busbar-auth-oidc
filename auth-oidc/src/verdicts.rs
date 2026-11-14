@@ -270,7 +270,13 @@ impl VerdictCache {
     /// landed since `generation` was captured.
     #[cfg(test)]
     pub fn put(&self, credential: &str, principal: &Principal, now: i64, generation: Generation) {
-        self.hold(credential, &Arc::new(principal.clone()), now, generation);
+        self.hold(
+            credential,
+            &Arc::new(principal.clone()),
+            now,
+            Instant::now(),
+            generation,
+        );
     }
 
     /// [`Self::put`] of an identity already shared: the cache holds another reference to it, no
@@ -280,6 +286,7 @@ impl VerdictCache {
         credential: &str,
         principal: &Arc<Principal>,
         now: i64,
+        now_mono: Instant,
         generation: Generation,
     ) {
         let ttl = principal
@@ -304,9 +311,9 @@ impl VerdictCache {
             }
         }
         state.seq += 1;
-        let held_until = Instant::now()
+        let held_until = now_mono
             .checked_add(Duration::from_secs(ttl).saturating_add(SWEEP_GRACE))
-            .unwrap_or_else(|| Instant::now() + SWEEP_GRACE);
+            .unwrap_or_else(|| now_mono + SWEEP_GRACE);
         let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
         let inserted = state.seq;
         state.insert(
