@@ -202,7 +202,6 @@ dependencies = [
  "foldhash",
  "http",
  "jsonschema",
- "quick_cache",
  "reqwest",
  "ring",
  "serde",
@@ -1273,16 +1272,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "quick_cache"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "403c1a912fec895cafb223201e368234842acb9220aaf08ab042ae89ba5f135c"
-dependencies = [
- "equivalent",
- "hashbrown",
 ]
 
 [[package]]
