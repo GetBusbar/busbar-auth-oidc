@@ -86,9 +86,101 @@ struct Entry {
     principal: Arc<Principal>,
 }
 
-/// The cache of identities this module verified: a `quick_cache` bounded at [`MAX_ENTRIES`]
-/// (O(1) eviction under its own policy), with each entry's TTL and the flush generation kept
-/// beside it. A hit takes one shard's lock and an `Arc` clone.
+/// How long past its TTL (by the process clock) an entry is kept before a sweep drops it: a
+/// request stamped before the entry expired may still be in flight, and the host's clock and the
+/// process clock may drift apart by a little.
+const SWEEP_GRACE: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<[u8; 32], Entry>,
+    /// Monotonic insert counter: the eviction order.
+    seq: u64,
+    /// Bumped by every flush, in the critical section that clears the map.
+    flushes: u64,
+    /// Every insert as `(inserted, key)`, oldest first: the eviction order, read without a scan.
+    /// A record whose key no longer holds the entry of that insert is stale and skipped.
+    order: VecDeque<(u64, [u8; 32])>,
+    /// Every insert as `(expires_at, inserted, key)`, soonest expiry on top: the expired entries
+    /// a full cache drops, found without a scan. Stale records are skipped as in `order`.
+    expiry: BinaryHeap<Reverse<(i64, u64, [u8; 32])>>,
+}
+
+impl State {
+    /// Whether the record of insert `seq` under `key` is the entry the map holds.
+    fn live(&self, seq: u64, key: &[u8; 32]) -> bool {
+        self.entries.get(key).is_some_and(|e| e.inserted == seq)
+    }
+
+    /// Drop every entry expired at `now` (`expires_at <= now`), soonest first.
+    fn drop_expired(&mut self, now: i64) {
+        while let Some(Reverse((expires_at, seq, key))) = self.expiry.peek().copied() {
+            if expires_at > now {
+                break;
+            }
+            self.expiry.pop();
+            if self.live(seq, &key) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// Drop the oldest-inserted entry held.
+    fn drop_oldest(&mut self) {
+        while let Some((seq, key)) = self.order.pop_front() {
+            if self.live(seq, &key) {
+                self.entries.remove(&key);
+                return;
+            }
+        }
+    }
+
+    /// Rebuild both orders from the entries once stale records in either outnumber the live ones, so
+    /// neither grows past twice the entries (plus a constant) however often keys are replaced.
+    fn compact(&mut self) {
+        let bound = 2 * self.entries.len() + COMPACT_SLACK;
+        if self.order.len() <= bound && self.expiry.len() <= bound {
+            return;
+        }
+        self.rebuild();
+    }
+
+    /// Both orders, rebuilt from the entries alone.
+    fn rebuild(&mut self) {
+        let mut order: Vec<(u64, [u8; 32])> =
+            self.entries.iter().map(|(k, e)| (e.inserted, *k)).collect();
+        order.sort();
+        self.expiry = self
+            .entries
+            .iter()
+            .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k)))
+            .collect();
+        self.order = order.into();
+    }
+
+    /// Hold `entry` under `key`, recorded in both orders.
+    fn insert(&mut self, key: [u8; 32], entry: Entry) {
+        self.order.push_back((entry.inserted, key));
+        self.expiry
+            .push(Reverse((entry.expires_at, entry.inserted, key)));
+        self.entries.insert(key, entry);
+        self.compact();
+    }
+
+    /// Drop everything held, and the memory that held it: a flushed cache is back at idle.
+    fn clear(&mut self) {
+        self.entries = HashMap::new();
+        self.order = VecDeque::new();
+        self.expiry = BinaryHeap::new();
+    }
+}
+
+/// Stale order records tolerated past twice the entries before both orders are rebuilt.
+const COMPACT_SLACK: usize = 64;
+
+/// The cache of identities this module verified. A hit takes the read lock and an `Arc` clone, so
+/// concurrent hits never serialise.
+#[derive(Default)]
 pub struct VerdictCache {
     entries: Cache<[u8; 32], Entry>,
     /// The flush counter. A put holds it shared across its generation check and insert, and a
