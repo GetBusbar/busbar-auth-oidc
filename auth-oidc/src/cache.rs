@@ -270,7 +270,7 @@ impl JwksCache {
         f: &impl Fn(&Jwk) -> Result<T, String>,
     ) -> Option<Result<T, String>> {
         let mut last_err = None;
-        for k in set.select(kid, alg) {
+        for k in set.selected(kid, alg) {
             match f(k) {
                 Ok(v) => return Some(Ok(v)),
                 Err(e) => last_err = Some(e),

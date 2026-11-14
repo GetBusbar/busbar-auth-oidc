@@ -30,6 +30,7 @@ pub(crate) mod fetch;
 pub(crate) mod jwks;
 pub(crate) mod jwt;
 mod open;
+pub(crate) mod stripes;
 mod token_response;
 pub(crate) mod verdicts;
 
@@ -139,6 +140,9 @@ fn default_ttl_secs() -> u64 {
 /// verify path, signature aside, is unit testable with plain claim maps. Signature verification is [`jwt::verify_signature`].
 pub(crate) struct OidcVerifier {
     issuer: String,
+    /// The issuer as the principal id names it (base64url, no padding): encoded once here, not
+    /// per verified token.
+    issuer_namespace: String,
     audience: String,
     role_claim: String,
     /// Whether this verifier judges a browser-login `id_token` (OIDC Core 1.0 §3.1.3.7's
@@ -155,8 +159,13 @@ impl OidcVerifier {
         audience: impl Into<String>,
         role_claim: impl Into<String>,
     ) -> Self {
+        let issuer = issuer.into();
         Self {
-            issuer: issuer.into(),
+            issuer_namespace: base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                issuer.as_bytes(),
+            ),
+            issuer,
             audience: audience.into(),
             role_claim: role_claim.into(),
             id_token: false,
@@ -283,12 +292,15 @@ impl OidcVerifier {
         if identity_len.is_none_or(|n| u32::try_from(n).is_err()) {
             return Err("issuer-qualified principal exceeds the ABI identity byte bound".into());
         }
-        let issuer_namespace = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            self.issuer.as_bytes(),
+        let issuer_namespace = self.issuer_namespace.as_str();
+        let mut id = String::with_capacity(
+            PRINCIPAL_PREFIX.len() + issuer_namespace.len() + 1 + subject.len(),
         );
-        let mut principal =
-            Principal::from_id(format!("{PRINCIPAL_PREFIX}{issuer_namespace}:{subject}"));
+        id.push_str(PRINCIPAL_PREFIX);
+        id.push_str(issuer_namespace);
+        id.push(':');
+        id.push_str(subject);
+        let mut principal = Principal::from_id(id);
         principal.name = name;
         principal.roles = groups;
 
@@ -304,33 +316,86 @@ const UNTRUSTED_MAX: usize = 64;
 /// (a token's `alg`, `kid`, `crit`, `iss`) as an error or log line repeats it: escaped and capped
 /// at [`UNTRUSTED_MAX`] characters, then `…`.
 pub(crate) fn untrusted(s: &str) -> String {
-    let mut shown: String = s
-        .chars()
-        .take(UNTRUSTED_MAX)
-        .flat_map(char::escape_debug)
-        .collect();
-    if s.chars().nth(UNTRUSTED_MAX).is_some() {
-        shown.push('…');
-    }
-    shown
+    Untrusted(s).to_string()
 }
 
-/// Issuer routing: `None` when the (UNVERIFIED) claims `payload` names exactly `issuer` as its
-/// `iss`, so the token is this provider's to verify; otherwise the issuer it names instead, as a
-/// log may print it, or `<none>` for a payload with no string `iss`. The signature is not checked
-/// here.
-fn foreign_issuer(payload: &[u8], issuer: &str) -> Option<String> {
-    let claims = serde_json::from_slice::<Value>(payload).ok();
-    match claims
-        .as_ref()
-        .and_then(|c| c.get("iss"))
-        .and_then(Value::as_str)
-    {
-        Some(iss) if iss == issuer => None,
-        Some(iss) => Some(untrusted(iss)),
-        None => Some("<none>".to_string()),
+/// [`untrusted`] as a log field writes it: the same text, formatted in place with no `String`
+/// built first.
+pub(crate) struct Untrusted<'a>(pub &'a str);
+
+impl std::fmt::Display for Untrusted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        let mut chars = self.0.chars();
+        for c in chars.by_ref().take(UNTRUSTED_MAX) {
+            for e in c.escape_debug() {
+                f.write_char(e)?;
+            }
+        }
+        if chars.next().is_some() {
+            f.write_char('…')?;
+        }
+        Ok(())
     }
 }
+
+/// Where [`routed`] sends a token: this provider's, with its claims decoded, or another's.
+enum Routed<'a> {
+    /// The payload names exactly this provider's issuer: its claims, decoded once.
+    Ours(Value),
+    /// Not this provider's: the issuer it names, as a log prints it.
+    Foreign(ForeignIssuer<'a>),
+}
+
+/// The issuer a token that is not this provider's names, as a log prints it: escaped and capped
+/// ([`untrusted`]), or `<none>` for a payload with no string `iss` (or that is not JSON).
+enum ForeignIssuer<'a> {
+    Named(std::borrow::Cow<'a, str>),
+    None,
+}
+
+impl std::fmt::Display for ForeignIssuer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Named(iss) => Untrusted(iss).fmt(f),
+            Self::None => f.write_str("<none>"),
+        }
+    }
+}
+
+/// Issuer routing over the UNVERIFIED claims `payload`. A token naming another issuer (every
+/// request a chain hands this provider for another IdP) is answered by [`iss_probe`] with no
+/// claims document built; one naming this issuer has its claims decoded once, here, and that
+/// document is what the claims checks read after the signature. Same answers as decoding the
+/// payload as a `Value` and reading its `iss`.
+fn routed<'a>(payload: &'a [u8], issuer: &str) -> Routed<'a> {
+    let probed = iss_probe::iss(payload);
+    if let Some(Some(iss)) = &probed {
+        if iss != issuer {
+            let Some(Some(iss)) = probed else {
+                unreachable!("matched above")
+            };
+            return Routed::Foreign(ForeignIssuer::Named(iss));
+        }
+    }
+    if matches!(probed, Some(None)) {
+        return Routed::Foreign(ForeignIssuer::None);
+    }
+    // This provider's issuer, or a payload the probe leaves to the full decoder: decoded as a
+    // `Value`, which decides.
+    let Ok(claims) = serde_json::from_slice::<Value>(payload) else {
+        return Routed::Foreign(ForeignIssuer::None);
+    };
+    match claims.get("iss").and_then(Value::as_str) {
+        Some(iss) if iss == issuer => Routed::Ours(claims),
+        Some(iss) => Routed::Foreign(ForeignIssuer::Named(std::borrow::Cow::Owned(
+            iss.to_string(),
+        ))),
+        None => Routed::Foreign(ForeignIssuer::None),
+    }
+}
+
+mod iss_probe;
 
 /// Detect the Entra groups-overage markers. Present ⇒ the token deliberately omitted the groups claim.
 fn is_groups_overage(claims: &Value) -> bool {
@@ -459,6 +524,12 @@ impl OidcModule {
     /// Drop every cached verdict (`refresh`, the admin cache flush): how many there were.
     pub fn flush_verdicts(&self) -> usize {
         self.verdicts.flush()
+    }
+
+    /// Drop the cached verdicts whose TTL ran out a while before `now` and give their memory back
+    /// (every `tick`): how many went.
+    pub fn sweep_verdicts(&self, now: Instant) -> usize {
+        self.verdicts.sweep(now)
     }
 
     /// How often `tick` asks to run: the JWKS refetch bound (`jwks_min_refetch_secs`, 60 s by
@@ -657,14 +728,34 @@ impl OidcModule {
             principal.ttl_secs = hit.ttl_secs;
             return Step::Ready(Ok(AuthVerdict::Identify(principal)));
         }
-        self.judge(token, now_unix, now_mono, io)
+        Step::Ready(step!(self.judge(token, now_unix, now_mono, io)).map(Judged::into_verdict))
     }
 
     /// The credential cache: the identity a bearer this module identified within its TTL
     /// verified as, and the TTL it has left, answered with no decode, parse or signature check and
     /// no request.
+    #[cfg(test)]
     pub fn cached(&self, token: &str, now_unix: i64) -> Option<verdicts::Hit> {
-        self.verdicts.get(token, now_unix)
+        self.cached_with(token, now_unix, |principal, ttl_secs| verdicts::Hit {
+            principal: std::sync::Arc::clone(principal),
+            ttl_secs,
+        })
+    }
+
+    /// [`Self::cached`], answered by `f` over the identity held and its remaining TTL, under the
+    /// cache's read lock (no reference taken on the identity). A credential with fewer than two
+    /// `.` is never held, since only an identity is cached and only a compact JWS (exactly two)
+    /// identifies, so it misses with no digest computed.
+    pub fn cached_with<R>(
+        &self,
+        token: &str,
+        now_unix: i64,
+        f: impl FnOnce(&std::sync::Arc<Principal>, Option<u64>) -> R,
+    ) -> Option<R> {
+        if !jwt::may_be_compact(token) {
+            return None;
+        }
+        self.verdicts.with_hit(token, now_unix, f)
     }
 
     /// [`Self::verify`] past its cache: the credential judged, an identity cached.
@@ -674,20 +765,26 @@ impl OidcModule {
         now_unix: i64,
         now_mono: Instant,
         io: &mut dyn Fetch,
-    ) -> Step<Result<AuthVerdict, String>> {
+    ) -> Step<Result<Judged, String>> {
         let Some(token) = token else {
             tracing::debug!(
                 module = "oidc",
                 "no bearer presented: nothing for this provider; passed to the next auth"
             );
-            return Step::Ready(Ok(AuthVerdict::Pass));
+            return Step::Ready(Ok(Judged::Pass));
         };
         let generation = self.verdicts.generation();
         let verdict = step!(self.verify_with(&self.verifier, token, now_unix, now_mono, io));
-        if let Ok(AuthVerdict::Identify(principal)) = &verdict {
-            self.verdicts.put(token, principal, now_unix, generation);
-        }
-        Step::Ready(verdict)
+        Step::Ready(verdict.map(|verdict| match verdict {
+            AuthVerdict::Identify(principal) => {
+                // One identity, shared by the answer and the cache: no copy of its strings.
+                let principal = std::sync::Arc::new(principal);
+                self.verdicts.hold(token, &principal, now_unix, generation);
+                Judged::Identify(principal)
+            }
+            AuthVerdict::Pass => Judged::Pass,
+            AuthVerdict::Reject => Judged::Reject,
+        }))
     }
 
     /// [`Self::verify`] against an explicit claim `verifier`: the bearer path passes the
@@ -708,15 +805,18 @@ impl OidcModule {
             return Step::Ready(Ok(AuthVerdict::Pass));
         };
 
-        if let Some(other) = foreign_issuer(&payload, &verifier.issuer) {
-            tracing::debug!(
-                module = "oidc",
-                token_issuer = %other,
-                "OIDC token names an issuer that is not this provider's issuer: not this \
-                 provider's credential; passed to the next auth"
-            );
-            return Step::Ready(Ok(AuthVerdict::Pass));
-        }
+        let claims = match routed(&payload, &verifier.issuer) {
+            Routed::Ours(claims) => claims,
+            Routed::Foreign(other) => {
+                tracing::debug!(
+                    module = "oidc",
+                    token_issuer = %other,
+                    "OIDC token names an issuer that is not this provider's issuer: not this \
+                     provider's credential; passed to the next auth"
+                );
+                return Step::Ready(Ok(AuthVerdict::Pass));
+            }
+        };
 
         if now_unix == i64::MAX {
             tracing::warn!(
@@ -726,7 +826,9 @@ impl OidcModule {
             return Step::Ready(Err(CLOCK_UNREADABLE.to_string()));
         }
 
-        let parts = match jwt::split(token) {
+        // The payload was decoded above, and its claims with it: the split decodes the header and
+        // the signature only.
+        let parts = match jwt::split_signed(token) {
             Ok(p) => p,
             Err(e) => {
                 tracing::info!(module = "oidc", reason = "malformed", error = %e, "OIDC token naming this provider's issuer is malformed; rejected");
@@ -759,13 +861,9 @@ impl OidcModule {
             }
         }
 
-        let claims = match jwt::claims(&parts) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::info!(module = "oidc", reason = "malformed", error = %e, "OIDC token rejected: its claims are malformed");
-                return Step::Ready(Ok(AuthVerdict::Reject));
-            }
-        };
+        // The claims routing decoded: the same payload bytes `jwt::claims` would decode, and
+        // they decoded, so its "malformed claims" refusal cannot be met here.
+        drop(parts);
 
         Step::Ready(Ok(match verifier.validate_claims(&claims, now_unix) {
             Ok(principal) => AuthVerdict::Identify(principal),
@@ -851,6 +949,30 @@ impl OidcModule {
         };
         let form = token_form(&self.cfg, &url, code, redirect_uri, code_verifier, secret);
         Step::Ready(Ok(Some(TokenRequest { url, form })))
+    }
+}
+
+/// A bearer judged ([`OidcModule::judge`]): an [`AuthVerdict`] whose identity is the one the
+/// verdict cache holds.
+#[derive(Debug)]
+pub(crate) enum Judged {
+    /// Identified as this principal.
+    Identify(std::sync::Arc<Principal>),
+    /// Not this provider's credential.
+    Pass,
+    /// This provider's credential, and it fails.
+    Reject,
+}
+
+impl Judged {
+    /// As the [`AuthVerdict`] it is.
+    #[cfg(test)]
+    pub fn into_verdict(self) -> AuthVerdict {
+        match self {
+            Self::Identify(p) => AuthVerdict::Identify(std::sync::Arc::unwrap_or_clone(p)),
+            Self::Pass => AuthVerdict::Pass,
+            Self::Reject => AuthVerdict::Reject,
+        }
     }
 }
 
