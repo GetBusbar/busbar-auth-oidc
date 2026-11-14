@@ -10,7 +10,6 @@
 use crate::jwks::{Jwk, KeyMaterial};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
-use std::borrow::Cow;
 
 /// The two JWS algorithms this verifier accepts — the ones OIDC IdPs actually sign ID/access tokens
 /// with. Named once here so the match arms and the error text can't drift apart.
@@ -91,8 +90,20 @@ pub(crate) fn decode_wiped(
 
 /// Split and base64url-decode a compact JWT (`header.payload.signature`), decoding the header enough
 /// to select verification. Does NOT verify — that is [`verify_signature`]. Rejects a token that
-/// isn't exactly three segments. The refusals that name nothing of the token are static text.
-pub fn split(token: &str) -> Result<Parts<'_>, Cow<'static, str>> {
+/// isn't exactly three segments.
+#[cfg(test)]
+pub fn split(token: &str) -> Result<Parts<'_>, String> {
+    split_with(token, true)
+}
+
+/// [`split`] for a token whose payload the caller has already decoded ([`payload`]): the header
+/// and signature are decoded and checked exactly as there, the payload segment is not decoded a
+/// second time, and [`Parts::payload`] is left empty.
+pub fn split_signed(token: &str) -> Result<Parts<'_>, String> {
+    split_with(token, false)
+}
+
+fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, String> {
     let mut it = token.split('.');
     let (h, p, s) = match (it.next(), it.next(), it.next(), it.next()) {
         (Some(h), Some(p), Some(s), None) => (h, p, s),
@@ -109,13 +120,14 @@ pub fn split(token: &str) -> Result<Parts<'_>, Cow<'static, str>> {
             "malformed JWT header: it is not a JSON object (RFC 7515 §4)",
         ));
     }
-    let header: Header = serde_json::from_slice(&header_bytes)
-        .map_err(busbar_contract::abi::sdk::auth_kit::json_error(
-            "malformed JWT header",
-        ))
-        .map_err(Cow::Owned)?;
-    let mut payload =
-        decode_wiped(p).map_err(|_| Cow::Borrowed("malformed JWT: payload is not base64url"))?;
+    let header: Header = serde_json::from_slice(&header_bytes).map_err(
+        busbar_contract::abi::sdk::auth_kit::json_error("malformed JWT header"),
+    )?;
+    let mut payload = if decode_payload {
+        decode_wiped(p).map_err(|_| "malformed JWT: payload is not base64url".to_string())?
+    } else {
+        zeroize::Zeroizing::new(Vec::new())
+    };
     let mut signature =
         decode_wiped(s).map_err(|_| Cow::Borrowed("malformed JWT: signature is not base64url"))?;
 

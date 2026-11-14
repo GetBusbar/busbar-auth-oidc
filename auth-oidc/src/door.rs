@@ -44,13 +44,16 @@ use busbar_contract::abi::sdk::door::{abi_str, alias, statement, AbiIn, AbiOut};
 use busbar_contract::abi::sdk::lent::HostBuf;
 use busbar_contract::abi::sdk::life::{Counted, Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
-use busbar_contract::auth::{AuthVerdict, LoginHttpResponse, LoginOutcome, Principal};
+#[cfg(test)]
+use busbar_contract::auth::AuthVerdict;
+use busbar_contract::auth::{BeginLogin, LoginHttpResponse, LoginOutcome, Principal};
 use zeroize::Zeroizing;
 
 use crate::fetch::{Fetch, HostIo, IoState, NEEDS};
 use crate::flight::FLIGHT_MAX;
 use crate::open::{config, module};
-use crate::{BeginParts, OidcModule, Step};
+use crate::stripes::Striped;
+use crate::{OidcModule, Step};
 
 /// The plugin's name: the manifest name its release packs it under.
 pub const NAME: &str = "busbar-auth-oidc";

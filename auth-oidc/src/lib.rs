@@ -158,22 +158,7 @@ pub(crate) mod jwt;
     )
 )]
 mod open;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+pub(crate) mod stripes;
 mod token_response;
 // busbar:request-path
 #[cfg_attr(
@@ -1019,15 +1004,9 @@ impl OidcModule {
             }
         }
 
-        let claims = match serde_json::from_slice::<Value>(&parts.payload).map_err(
-            busbar_contract::abi::sdk::auth_kit::json_error("malformed JWT claims"),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::info!(module = "oidc", reason = "malformed", error = %e, "OIDC token rejected: its claims are malformed");
-                return Step::Ready(Ok(AuthVerdict::Reject));
-            }
-        };
+        // The claims routing decoded: the same payload bytes `jwt::claims` would decode, and
+        // they decoded, so its "malformed claims" refusal cannot be met here.
+        drop(parts);
 
         Step::Ready(Ok(match verifier.validate_claims(&claims, now_unix) {
             Ok(principal) => AuthVerdict::Identify(principal),

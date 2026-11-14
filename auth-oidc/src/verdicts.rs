@@ -9,8 +9,8 @@
 //! go, then the oldest-inserted. A flush drops everything, and a verdict reached before a flush
 //! never outlives it.
 
-use foldhash::HashMap;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -143,10 +143,11 @@ impl State {
         }
     }
 
-    /// Rebuild both orders from the entries once stale records outnumber the live ones, so
+    /// Rebuild both orders from the entries once stale records in either outnumber the live ones, so
     /// neither grows past twice the entries (plus a constant) however often keys are replaced.
     fn compact(&mut self) {
-        if self.order.len() <= 2 * self.entries.len() + COMPACT_SLACK {
+        let bound = 2 * self.entries.len() + COMPACT_SLACK;
+        if self.order.len() <= bound && self.expiry.len() <= bound {
             return;
         }
         self.rebuild();
@@ -326,25 +327,27 @@ impl VerdictCache {
             return;
         }
         if state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&k) {
-            state.purge_expired(now);
+            // The expired ones go, then the oldest-inserted: each found through its order, not
+            // by a scan of every entry under the write lock.
+            state.drop_expired(now);
             if state.entries.len() >= MAX_ENTRIES {
-                state.evict_oldest();
+                state.drop_oldest();
             }
         }
         state.seq += 1;
-        let inserted = state.seq;
+        let held_until = Instant::now()
+            .checked_add(Duration::from_secs(ttl).saturating_add(SWEEP_GRACE))
+            .unwrap_or_else(|| Instant::now() + SWEEP_GRACE);
         let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
-        let expires_at = now.saturating_add(ttl);
-        state.forget(&k);
-        state.expiry.insert((expires_at, inserted), k);
-        state.order.insert(inserted, k);
-        state.entries.insert(
+        let inserted = state.seq;
+        state.insert(
             k,
             Entry {
                 expires_at,
                 ttl,
                 inserted,
-                principal: Arc::new(principal.clone()),
+                held_until,
+                principal: Arc::clone(principal),
             },
         );
     }
@@ -384,9 +387,7 @@ impl VerdictCache {
         let mut state = self.lock();
         state.flushes += 1;
         let n = state.entries.len();
-        state.entries.clear();
-        state.expiry.clear();
-        state.order.clear();
+        state.clear();
         n
     }
 }
