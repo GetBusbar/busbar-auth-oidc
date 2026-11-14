@@ -282,7 +282,7 @@ impl Discovery {
                 State::Flight(fl, None) if fl.held_against(me, now) => {
                     let Some(me) = me else {
                         return Step::Ready(
-                            check_document(cfg, &url, Err(io.cannot_pend(&url))).map(Arc::new),
+                            check_document(cfg, url, Err(io.cannot_pend(url))).map(Arc::new),
                         );
                     };
                     if !waiters.contains(&me) {
@@ -304,7 +304,7 @@ impl Discovery {
                     // GET) to another url must carry it on: claiming a flight here would make
                     // it ask for the discovery document and drop that exchange (a single-use
                     // code redeemed twice). It is served the previous document instead.
-                    if io.busy_elsewhere(&url) {
+                    if io.busy_elsewhere(url) {
                         if let Some(prev) = prev.clone() {
                             return Step::Ready(Ok(prev));
                         }
@@ -314,18 +314,18 @@ impl Discovery {
                             return Step::Ready(Ok(prev));
                         }
                         return Step::Ready(
-                            check_document(cfg, &url, Err(io.cannot_pend(&url))).map(Arc::new),
+                            check_document(cfg, url, Err(io.cannot_pend(url))).map(Arc::new),
                         );
                     };
                     *state = State::Flight(Flight { owner, at: now }, prev);
                 }
             }
         }
-        let fetched = match io.get(Doc::Discovery, &url) {
+        let fetched = match io.get(Doc::Discovery, url) {
             Poll::Pending => return Step::Pending,
             Poll::Ready(r) => r,
         };
-        let checked = check_document(cfg, &url, fetched).map(Arc::new);
+        let checked = check_document(cfg, url, fetched).map(Arc::new);
         let mut guard = self.lock();
         let (state, waiters) = &mut *guard;
 
@@ -372,10 +372,10 @@ impl Discovery {
         };
         drop(guard);
         if let Some(e) = failed {
-            tracing::warn!(module = "oidc", url = %crate::fetch::shown(&url), error = %e, "OIDC discovery failed");
+            tracing::warn!(module = "oidc", url = %crate::fetch::shown(url), error = %e, "OIDC discovery failed");
         }
         if let Some(e) = kept {
-            tracing::warn!(module = "oidc", url = %crate::fetch::shown(&url), error = %e, "OIDC re-discovery failed; serving the previous document");
+            tracing::warn!(module = "oidc", url = %crate::fetch::shown(url), error = %e, "OIDC re-discovery failed; serving the previous document");
         }
 
         if !waiters.is_empty() {
