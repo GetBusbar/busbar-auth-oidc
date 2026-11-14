@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use busbar_contract::yaml::ValueExt as _;
+
 #[test]
 fn former_auth_module_names_are_converted_without_runtime_alias_admission() {
     install();
@@ -9,10 +11,13 @@ fn former_auth_module_names_are_converted_without_runtime_alias_admission() {
         &busbar_migrations::config::migrate_plugins::NoPlugins,
     )
     .expect("structural conversion");
-    let doc: serde_yaml::Value = serde_yaml::from_str(&out.yaml).unwrap();
+    let doc: busbar_contract::yaml::Value = busbar_contract::yaml::from_str(&out.yaml).unwrap();
     assert_eq!(
-        doc["identity-providers"]["company"]["module"].as_str(),
+        doc.at("identity-providers")
+            .at("company")
+            .at("module")
+            .as_str(),
         Some("oidc")
     );
-    assert_eq!(doc["auth"]["chain"][0].as_str(), Some("company"));
+    assert_eq!(doc.at("auth").at("chain").at(0).as_str(), Some("company"));
 }
