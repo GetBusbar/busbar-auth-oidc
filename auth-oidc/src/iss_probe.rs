@@ -30,12 +30,7 @@ const PRIVATE_KEYS: [&str; 2] = [
 pub(crate) fn iss(payload: &[u8]) -> Option<Option<Cow<'_, str>>> {
     let range = payload.as_ptr() as usize..payload.as_ptr() as usize + payload.len();
     let mut de = serde_json::Deserializer::from_slice(payload);
-    let found = Walk {
-        range: range.clone(),
-        top: true,
-    }
-    .deserialize(&mut de)
-    .ok()?;
+    let found = Walk { range, top: true }.deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some(found)
 }
@@ -180,7 +175,12 @@ impl<'de> Visitor<'de> for IssValue {
         Ok(Some(Cow::Borrowed(s)))
     }
     fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
-        Ok(Some(Cow::Owned(s.to_owned())))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: only an issuer the payload escapes is copied out, an iss no conforming issuer mints escaped"
+        )]
+        let iss = s.to_owned();
+        Ok(Some(Cow::Owned(iss)))
     }
     fn visit_string<E>(self, s: String) -> Result<Self::Value, E> {
         Ok(Some(Cow::Owned(s)))

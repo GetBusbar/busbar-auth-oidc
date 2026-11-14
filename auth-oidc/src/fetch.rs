@@ -4,7 +4,11 @@
 //! The module's way out, through the host (no plugin opens a socket, dials, binds or does TLS).
 
 use std::fmt::Display;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use busbar_contract::abi::host::conn::connector::{
     Need, DIRECTION_OUTBOUND, EGRESS_DEFAULT, EGRESS_OPEN_WEB, KEEP_NAMED,
@@ -192,16 +196,26 @@ pub const REFUSED: &str = "oidc: IdP destination refused";
 /// THE REFUSAL'S WORDS: the fixed prefix, the URL's host and the rule. Never the URL's path or query
 /// (a discovered URL is remote input, and a URL may carry a tenant or a token in either).
 pub fn refusal(host: &str, rule: &str) -> String {
-    format!("{REFUSED}: host '{}' {rule}", crate::untrusted(host))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal text is built only for a refused destination"
+    )]
+    let words = format!("{REFUSED}: host '{}' {rule}", crate::untrusted(host));
+    words
 }
 
 /// The host `url` names, as the URL client reads it (brackets kept on an IPv6 literal); `?` when it
 /// names none.
 pub fn host_of(url: &str) -> String {
-    url::Url::parse(url)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the host is copied out only to word a refusal"
+    )]
+    let host = url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "?".to_string())
+        .unwrap_or_else(|| "?".to_string());
+    host
 }
 
 /// The rule the destination guard holds an IdP dial to, as a refusal names it.
@@ -218,6 +232,10 @@ pub fn guard_refusal(url: &str) -> String {
 /// `url` as an error or a log line names it: userinfo removed, then the existing untrusted-string
 /// display policy escapes and caps it.
 pub fn shown(url: &str) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the url is copied out only to word an error or a log line"
+    )]
     let scrubbed = match url::Url::parse(url) {
         Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
             let _ = u.set_username("");
@@ -242,7 +260,12 @@ pub fn shown(url: &str) -> String {
 
 /// A request to `url` that got no answer: a fixed prefix, then why.
 pub fn failed(url: &str, why: impl Display) -> String {
-    format!("request to {} failed: {why}", shown(url))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for a request that got no answer"
+    )]
+    let words = format!("request to {} failed: {why}", shown(url));
+    words
 }
 
 /// A GET's answer as the document it carries: a non-2xx status is refused naming the status as
@@ -262,18 +285,30 @@ fn document_for(need: u32, url: &str, status: u16, body: Vec<u8>) -> Result<Stri
 
 /// The text for a non-2xx `status` from `url`.
 fn refused_status(url: &str, status: u16) -> String {
-    let shown =
-        http::StatusCode::from_u16(status).map_or_else(|_| status.to_string(), |s| s.to_string());
-    format!("{} returned HTTP {shown}", self::shown(url))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for a refused status"
+    )]
+    let words = {
+        let shown = http::StatusCode::from_u16(status)
+            .map_or_else(|_| status.to_string(), |s| s.to_string());
+        format!("{} returned HTTP {shown}", self::shown(url))
+    };
+    words
 }
 
 /// The text for a body past `cap` bytes.
 fn over_cap(need: u32, url: &str, cap: usize) -> String {
-    format!(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for an over-cap body"
+    )]
+    let words = format!(
         "{} {} body exceeds the {cap}-byte cap",
         shown(url),
         body_name(need)
-    )
+    );
+    words
 }
 
 fn body_name(need: u32) -> &'static str {
@@ -284,39 +319,102 @@ fn body_name(need: u32) -> &'static str {
     }
 }
 
+/// The text for a body that is not UTF-8.
+fn not_utf8(need: u32, url: &str) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for a body that is not UTF-8"
+    )]
+    let words = format!("{} {} body is not UTF-8", shown(url), body_name(need));
+    words
+}
+
 /// `body` as text, refusing anything over `cap` bytes or not UTF-8.
 fn capped_for(need: u32, url: &str, body: Vec<u8>, cap: usize) -> Result<String, String> {
     if need == NEED_TOKEN {
-        let body = zeroize::Zeroizing::new(body);
+        let mut body = zeroize::Zeroizing::new(body);
         if body.len() > cap {
             return Err(over_cap(need, url, cap));
         }
-        return std::str::from_utf8(&body)
-            .map(str::to_string)
-            .map_err(|_| format!("{} {} body is not UTF-8", shown(url), body_name(need)));
+        // The text is the held buffer itself, moved out: no second copy of the token is made.
+        return match String::from_utf8(std::mem::take(&mut *body)) {
+            Ok(text) => Ok(text),
+            Err(refused) => {
+                drop(zeroize::Zeroizing::new(refused.into_bytes()));
+                Err(not_utf8(need, url))
+            }
+        };
     }
     if body.len() > cap {
         return Err(over_cap(need, url, cap));
     }
-    String::from_utf8(body)
-        .map_err(|_| format!("{} {} body is not UTF-8", shown(url), body_name(need)))
+    String::from_utf8(body).map_err(|_| not_utf8(need, url))
+}
+
+/// What an in-flight exchange is matched to its url by: the url's hash under the process's one
+/// random seed, so parking an exchange across PENDING copies no text.
+fn url_key(url: &str) -> u64 {
+    static SEED: OnceLock<foldhash::fast::RandomState> = OnceLock::new();
+    SEED.get_or_init(foldhash::fast::RandomState::default)
+        .hash_one(url)
+}
+
+/// The process's one `Instant`, taken once; every reading after it is the host's clock.
+static BASE: OnceLock<Instant> = OnceLock::new();
+/// The host's monotonic reading at the first successful read, nanoseconds.
+static FIRST_NS: OnceLock<u64> = OnceLock::new();
+/// The latest offset from [`FIRST_NS`] read, nanoseconds: what an unreadable clock answers.
+static LAST_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
+
+/// An `Instant` for the host's monotonic reading `mono_ns` (`None`: the clock could not be read,
+/// which answers the latest reading again). The host's clock is the kernel's one clock; the plugin
+/// reads no clock of its own, it places the host's reading on one `Instant` base.
+pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
+    let base = match BASE.get() {
+        Some(base) => *base,
+        None => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: the process's one Instant is taken once, on first use; every later reading is the host's"
+            )]
+            let first = Instant::now();
+            *BASE.get_or_init(|| first)
+        }
+    };
+    let offset = match mono_ns {
+        Some(ns) => {
+            let offset = ns.saturating_sub(*FIRST_NS.get_or_init(|| ns));
+            LAST_OFFSET_NS.fetch_max(offset, Ordering::Relaxed);
+            offset
+        }
+        None => LAST_OFFSET_NS.load(Ordering::Relaxed),
+    };
+    base.checked_add(Duration::from_nanos(offset))
+        .unwrap_or(base)
+}
+
+/// A byte string an outbound request owns: the contract's `Request` holds owned bytes.
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: an outbound request is built once per key-set or discovery refresh and owns its bytes"
+    )]
+    let copy = bytes.to_vec();
+    copy
 }
 
 /// The path and query a request to `url` names.
 fn head_target(url: &url::Url) -> Vec<u8> {
-    match url.query() {
-        Some(q) => format!("{}?{q}", url.path()),
-        None => url.path().to_string(),
-    }
-    .into_bytes()
+    let target = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    owned(target.as_bytes())
 }
 
 /// The GET of `url`.
 pub fn get_request(url: &url::Url) -> Request {
     Request {
-        method: b"GET".to_vec(),
+        method: owned(b"GET"),
         target: head_target(url),
-        fields: vec![(b"accept".to_vec(), b"*/*".to_vec())],
+        fields: vec![(owned(b"accept"), owned(b"*/*"))],
         body: Vec::new(),
         timeout_ms: FETCH_TIMEOUT_MS,
     }
@@ -326,18 +424,22 @@ pub fn get_request(url: &url::Url) -> Request {
 /// sealed client secret written there and nowhere else, wiped with the request), the form's
 /// content-type then the client's `accept`.
 pub fn post_exchange(url: &url::Url, form: &FormBody) -> Result<Exchange, ConnFailure> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for a form that cannot be encoded"
+    )]
     let body = form
         .encoded()
         .map_err(|e| ConnFailure::Failed(e.to_string()))?;
     let request = Request {
-        method: b"POST".to_vec(),
+        method: owned(b"POST"),
         target: head_target(url),
         fields: vec![
             (
-                b"content-type".to_vec(),
-                b"application/x-www-form-urlencoded".to_vec(),
+                owned(b"content-type"),
+                owned(b"application/x-www-form-urlencoded"),
             ),
-            (b"accept".to_vec(), b"*/*".to_vec()),
+            (owned(b"accept"), owned(b"*/*")),
         ],
         body: Vec::new(),
         timeout_ms: FETCH_TIMEOUT_MS,
@@ -352,7 +454,7 @@ pub fn post_exchange(url: &url::Url, form: &FormBody) -> Result<Exchange, ConnFa
 #[derive(Default)]
 pub struct IoState {
     issued: u32,
-    current: Option<(String, Exchange)>,
+    current: Option<(u64, Exchange)>,
     /// The last response's provider retry hint, retained with the op across PENDING.
     retry_after_secs: Option<u64>,
 }
@@ -431,6 +533,20 @@ impl<'h> HostIo<'h> {
         crate::clock_or_fail_closed(secs)
     }
 
+    /// The op's one shared-clock reading as an `Instant`: the host's monotonic clock
+    /// (`clock.now`) placed on the process's one base ([`instant_of`]). A clock the host cannot answer
+    /// repeats the latest reading.
+    #[must_use]
+    pub fn instant(&self) -> Instant {
+        let mono_ns = self
+            .host
+            .and_then(|h| match h.connector(self.ticket).clock_now() {
+                Poll::Ready(Ok(reading)) => Some(reading.mono_ns),
+                _ => None,
+            });
+        instant_of(mono_ns)
+    }
+
     /// Whether the op asked for a request it could not wait on (it runs on no ticket): whatever it
     /// answered without that request is not its verdict, and the host should ask again on a ticket.
     pub fn wanted_io(&self) -> bool {
@@ -493,7 +609,7 @@ impl<'h> HostIo<'h> {
         }
         let mut c = host.connector_from(self.ticket, self.state.issued);
         let mut ex = match self.state.current.take() {
-            Some((at, ex)) if at == url => ex,
+            Some((at, ex)) if at == url_key(url) => ex,
             _ => match request(&parsed).map(|ex| ex.reply_limit(reply_cap(need))) {
                 Ok(ex) => ex,
                 Err(e) => return Poll::Ready(Err(failed(url, e))),
@@ -501,7 +617,7 @@ impl<'h> HostIo<'h> {
         };
         match exchange(&mut c, &mut ex, on(need, self.anchored), Some(url)) {
             Poll::Pending => {
-                self.state.current = Some((url.to_string(), ex));
+                self.state.current = Some((url_key(url), ex));
                 Poll::Pending
             }
             Poll::Ready(r) => {
@@ -552,7 +668,10 @@ impl<'h> HostIo<'h> {
 
 impl Fetch for HostIo<'_> {
     fn busy_elsewhere(&self, url: &str) -> bool {
-        self.state.current.as_ref().is_some_and(|(at, _)| at != url)
+        self.state
+            .current
+            .as_ref()
+            .is_some_and(|(at, _)| *at != url_key(url))
     }
 
     fn caller(&self) -> Option<Ticket> {
@@ -565,7 +684,12 @@ impl Fetch for HostIo<'_> {
     }
 
     fn refused(&mut self, why: &str) {
-        self.refusals.push(why.to_string());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal is kept, as text, only for a refused destination"
+        )]
+        let kept = why.to_string();
+        self.refusals.push(kept);
     }
 
     fn wake(&self, waiters: &[Ticket]) {

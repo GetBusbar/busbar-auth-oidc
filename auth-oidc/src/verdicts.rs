@@ -153,15 +153,20 @@ impl State {
 
     /// Both orders, rebuilt from the entries alone.
     fn rebuild(&mut self) {
-        let mut order: Vec<(u64, [u8; 32])> =
-            self.entries.iter().map(|(k, e)| (e.inserted, *k)).collect();
-        order.sort_unstable();
-        self.expiry = self
-            .entries
-            .iter()
-            .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k)))
-            .collect();
-        self.order = order.into();
+        // Both rebuilt in the buffers they already hold.
+        let mut order = std::mem::take(&mut self.order);
+        order.clear();
+        order.extend(self.entries.iter().map(|(k, e)| (e.inserted, *k)));
+        order.make_contiguous().sort_unstable();
+        self.order = order;
+        let mut expiry = std::mem::take(&mut self.expiry).into_vec();
+        expiry.clear();
+        expiry.extend(
+            self.entries
+                .iter()
+                .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k))),
+        );
+        self.expiry = BinaryHeap::from(expiry);
     }
 
     /// Hold `entry` under `key`, recorded in both orders.
@@ -265,16 +270,23 @@ impl VerdictCache {
     /// landed since `generation` was captured.
     #[cfg(test)]
     pub fn put(&self, credential: &str, principal: &Principal, now: i64, generation: Generation) {
-        self.hold(credential, &Arc::new(principal.clone()), now, generation);
+        self.hold(
+            credential,
+            &Arc::new(principal.clone()),
+            now,
+            Instant::now(),
+            generation,
+        );
     }
 
     /// [`Self::put`] of an identity already shared: the cache holds another reference to it, no
-    /// copy.
+    /// copy. `now_mono` is the op's one monotonic reading, the clock [`Self::sweep`] is run on.
     pub fn hold(
         &self,
         credential: &str,
         principal: &Arc<Principal>,
         now: i64,
+        now_mono: Instant,
         generation: Generation,
     ) {
         let ttl = principal
@@ -299,9 +311,9 @@ impl VerdictCache {
             }
         }
         state.seq += 1;
-        let held_until = Instant::now()
+        let held_until = now_mono
             .checked_add(Duration::from_secs(ttl).saturating_add(SWEEP_GRACE))
-            .unwrap_or_else(|| Instant::now() + SWEEP_GRACE);
+            .unwrap_or_else(|| now_mono + SWEEP_GRACE);
         let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
         let inserted = state.seq;
         state.insert(
@@ -327,7 +339,11 @@ impl VerdictCache {
         }
         let mut state = self.lock();
         let before = state.entries.len();
-        state.entries.retain(|_, e| e.held_until > now);
+        // The tick's expiry: the entries still held move into a map sized for them alone.
+        let held = std::mem::take(&mut state.entries);
+        state
+            .entries
+            .extend(held.into_iter().filter(|(_, e)| e.held_until > now));
         let swept = before - state.entries.len();
         if swept == 0 {
             return 0;
@@ -342,6 +358,8 @@ impl VerdictCache {
         } else {
             state.entries.shrink_to_fit();
             state.rebuild();
+            state.order.shrink_to_fit();
+            state.expiry.shrink_to_fit();
         }
         swept
     }

@@ -21,21 +21,197 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 use token_response::TokenResponse;
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[macro_use]
 mod flight;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod cache;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod discovery;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod door;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod fetch;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod jwks;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod jwt;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod open;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod stripes;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod token_response;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod verdicts;
 
 pub(crate) use cache::{JwksCache, KeyError};
-pub(crate) use discovery::Discovery;
+pub(crate) use discovery::{Discovery, Member};
 pub(crate) use fetch::Fetch;
 pub(crate) use flight::Step;
 
@@ -395,6 +571,22 @@ fn routed<'a>(payload: &'a [u8], issuer: &str) -> Routed<'a> {
     }
 }
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod iss_probe;
 
 /// Detect the Entra groups-overage markers. Present ⇒ the token deliberately omitted the groups claim.
@@ -460,6 +652,15 @@ fn extract_string_list(v: Option<&Value>) -> Vec<String> {
         Some(Value::String(s)) => vec![s.clone()],
         _ => Vec::new(),
     }
+}
+
+/// A `begin_login` request, borrowed: what the door lends, read without copying it.
+pub(crate) struct BeginParts<'a> {
+    pub(crate) redirect_uri: &'a str,
+    pub(crate) state: &'a str,
+    pub(crate) code_challenge: &'a str,
+    pub(crate) nonce: Option<&'a str>,
+    pub(crate) scopes: &'a [String],
 }
 
 /// The runtime OIDC auth module: a verifier, the JWKS cache and the issuer's discovery document.
@@ -599,13 +800,14 @@ impl OidcModule {
             return Step::Ready(Ok(Some(Cow::Borrowed(url))));
         }
         let doc = step_ok!(self.discovery.document(&self.cfg, now, io));
-        let Some(value) = doc.get(field) else {
-            return Step::Ready(Ok(None));
-        };
-        let Some(url) = value.as_str() else {
-            return Step::Ready(Err(format!(
-                "OIDC discovery document's {field} must be a URL string"
-            )));
+        let url = match doc.member(field) {
+            None | Some(Member::Absent) => return Step::Ready(Ok(None)),
+            Some(Member::Text(url)) => url,
+            Some(Member::Other) => {
+                return Step::Ready(Err(format!(
+                    "OIDC discovery document's {field} must be a URL string"
+                )));
+            }
         };
 
         if let Some(setting) = discovered_setting(field) {
@@ -779,7 +981,8 @@ impl OidcModule {
             AuthVerdict::Identify(principal) => {
                 // One identity, shared by the answer and the cache: no copy of its strings.
                 let principal = std::sync::Arc::new(principal);
-                self.verdicts.hold(token, &principal, now_unix, generation);
+                self.verdicts
+                    .hold(token, &principal, now_unix, now_mono, generation);
                 Judged::Identify(principal)
             }
             AuthVerdict::Pass => Judged::Pass,
@@ -883,7 +1086,27 @@ impl OidcModule {
         now: Instant,
         io: &mut dyn Fetch,
     ) -> Step<Result<LoginOutcome, String>> {
-        let Some(nonce) = req.nonce.as_deref().filter(|n| !n.is_empty()) else {
+        self.begin_parts(
+            &BeginParts {
+                redirect_uri: &req.redirect_uri,
+                state: &req.state,
+                code_challenge: &req.code_challenge,
+                nonce: req.nonce.as_deref(),
+                scopes: &req.scopes,
+            },
+            now,
+            io,
+        )
+    }
+
+    /// [`Self::begin_login`] over the request as the door lends it, borrowed.
+    pub fn begin_parts(
+        &self,
+        req: &BeginParts<'_>,
+        now: Instant,
+        io: &mut dyn Fetch,
+    ) -> Step<Result<LoginOutcome, String>> {
+        let Some(nonce) = req.nonce.filter(|n| !n.is_empty()) else {
             tracing::warn!(
                 module = "oidc",
                 "begin_login carries no nonce; browser login refused"
@@ -906,10 +1129,10 @@ impl OidcModule {
         Step::Ready(Ok(LoginOutcome::Authorize(authorize_url(
             &self.cfg,
             &endpoint,
-            &req.scopes,
-            &req.redirect_uri,
-            &req.state,
-            &req.code_challenge,
+            req.scopes,
+            req.redirect_uri,
+            req.state,
+            req.code_challenge,
             Some(nonce),
         ))))
     }

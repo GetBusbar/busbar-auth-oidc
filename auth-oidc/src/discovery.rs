@@ -9,12 +9,12 @@
 //! own `issuer` must equal the issuer it was requested from (RFC 8414 §3.3), so a poisoned response
 //! cannot repoint `jwks_uri`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use busbar_contract::abi::mechanism::ticket::Ticket;
-use serde_json::Value;
+use serde::Deserialize;
 
 use crate::fetch::{Doc, Fetch};
 use crate::flight::{Flight, Step};
@@ -22,10 +22,115 @@ use crate::OidcConfig;
 
 /// Where the discovery document of `cfg`'s issuer is served.
 pub fn discovery_url(cfg: &OidcConfig) -> String {
-    format!(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the url is built once per instance from the configured issuer, on its first fetch, and kept"
+    )]
+    let url = format!(
         "{}/.well-known/openid-configuration",
         cfg.issuer.trim_end_matches('/')
-    )
+    );
+    url
+}
+
+/// One member of the discovery document, as far as this module reads it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Member {
+    /// Not named by the document.
+    #[default]
+    Absent,
+    /// A string.
+    Text(String),
+    /// Named, but not a string (a number, `null`, an object, ...).
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Member {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Member;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Member, E> {
+                Ok(Member::Text(v.into()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Member, E> {
+                Ok(Member::Text(v))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Member, E> {
+                Ok(Member::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Member, E> {
+                Ok(Member::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Member, E> {
+                Ok(Member::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Member, E> {
+                Ok(Member::Other)
+            }
+            fn visit_unit<E>(self) -> Result<Member, E> {
+                Ok(Member::Other)
+            }
+            fn visit_none<E>(self) -> Result<Member, E> {
+                Ok(Member::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Member, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Member::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Member, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(Member::Other)
+            }
+        }
+        d.deserialize_any(Read)
+    }
+}
+
+/// The discovery document: the members this module reads, each as it arrived.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct DiscoveryDoc {
+    #[serde(default)]
+    issuer: Member,
+    #[serde(default)]
+    jwks_uri: Member,
+    #[serde(default)]
+    authorization_endpoint: Member,
+    #[serde(default)]
+    token_endpoint: Member,
+}
+
+impl DiscoveryDoc {
+    /// The member named `field` (one of the three endpoint members); `None` for any other name.
+    pub fn member(&self, field: &str) -> Option<&Member> {
+        match field {
+            "jwks_uri" => Some(&self.jwks_uri),
+            "authorization_endpoint" => Some(&self.authorization_endpoint),
+            "token_endpoint" => Some(&self.token_endpoint),
+            _ => None,
+        }
+    }
+
+    /// The string member `field` names, `None` when it is absent or not a string.
+    #[cfg(test)]
+    pub fn text(&self, field: &str) -> Option<&str> {
+        match self.member(field) {
+            Some(Member::Text(url)) => Some(url),
+            _ => None,
+        }
+    }
 }
 
 /// The discovery document `fetched` from `url`, validated against `cfg`'s issuer.
@@ -33,34 +138,64 @@ pub fn check_document(
     cfg: &OidcConfig,
     url: &str,
     fetched: Result<String, String>,
-) -> Result<Value, String> {
+) -> Result<DiscoveryDoc, String> {
     let url = &crate::fetch::shown(url);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal text is built only for a failed fetch"
+    )]
     let body = fetched.map_err(|e| {
         format!(
             "OIDC discovery fetch failed ({url}): {e}; configure the required endpoints explicitly"
         )
     })?;
-    let doc: Value = serde_json::from_str(&body).map_err(
-        busbar_contract::abi::sdk::auth_kit::json_error("OIDC discovery document is not JSON"),
-    )?;
-    match doc.get("issuer").and_then(Value::as_str) {
-        Some(doc_issuer) if doc_issuer == cfg.issuer => {
-            if cfg.jwks_url.is_none() && !doc.get("jwks_uri").is_some_and(Value::is_string) {
-                return Err(format!(
+    // A body that is JSON but not an object names no member, so it is refused below as one
+    // that names no issuer.
+    let parsed = if crate::is_json_object(body.as_bytes()) {
+        serde_json::from_str::<DiscoveryDoc>(&body)
+    } else {
+        serde_json::from_str::<serde::de::IgnoredAny>(&body).map(|_| DiscoveryDoc::default())
+    };
+    let doc = parsed.map_err(busbar_contract::abi::sdk::auth_kit::json_error(
+        "OIDC discovery document is not JSON",
+    ))?;
+    match &doc.issuer {
+        Member::Text(doc_issuer) if *doc_issuer == cfg.issuer => {
+            if cfg.jwks_url.is_none() && !matches!(doc.jwks_uri, Member::Text(_)) {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal text is built only for a refused document"
+                )]
+                let refused = format!(
                     "OIDC discovery document names no jwks_uri ({url}); configure jwks_url explicitly"
-                ));
+                );
+                return Err(refused);
             }
             Ok(doc)
         }
-        Some(other) => Err(format!(
-            "OIDC discovery document's issuer '{}' does not match the configured issuer '{}' \
-             ({url}); refusing to trust its endpoints",
-            crate::untrusted(other),
-            cfg.issuer
-        )),
-        None => Err(format!(
-            "OIDC discovery document has no 'issuer' ({url}); refusing to trust its endpoints"
-        )),
+        Member::Text(other) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal text is built only for a refused document"
+            )]
+            let refused = format!(
+                "OIDC discovery document's issuer '{}' does not match the configured issuer '{}' \
+                 ({url}); refusing to trust its endpoints",
+                crate::untrusted(other),
+                cfg.issuer
+            );
+            Err(refused)
+        }
+        Member::Absent | Member::Other => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal text is built only for a refused document"
+            )]
+            let refused = format!(
+                "OIDC discovery document has no 'issuer' ({url}); refusing to trust its endpoints"
+            );
+            Err(refused)
+        }
     }
 }
 
@@ -73,12 +208,12 @@ enum State {
     /// Never fetched.
     Idle,
     /// A caller's fetch is in flight, and the document it re-discovers (served meanwhile), if any.
-    Flight(Flight, Option<Arc<Value>>),
+    Flight(Flight, Option<Arc<DiscoveryDoc>>),
     /// Fetched and valid; asked for again after `due`'s elapsed duration (`None`: at its next use,
     /// after a `refresh`). Keeping the start and duration avoids overflowing `Instant` for an
     /// accepted retry interval as large as `u64::MAX` seconds.
     Done {
-        doc: Arc<Value>,
+        doc: Arc<DiscoveryDoc>,
         due: Option<(Instant, Duration)>,
     },
     /// The last fetch failed at `at`, with `error`, and there was no document to keep.
@@ -89,6 +224,8 @@ enum State {
 pub struct Discovery {
     /// How long a failure is answered before the issuer is asked again.
     retry: Duration,
+    /// Where the issuer's document is served, built on the first fetch.
+    url: OnceLock<String>,
     /// Where the document stands, and the ops waiting on its fetch (woken when it resolves).
     state: Mutex<(State, Vec<Ticket>)>,
 }
@@ -98,6 +235,7 @@ impl Discovery {
     pub fn new(retry: Duration) -> Self {
         Self {
             retry,
+            url: OnceLock::new(),
             state: Mutex::new((State::Idle, Vec::new())),
         }
     }
@@ -125,8 +263,8 @@ impl Discovery {
         cfg: &OidcConfig,
         now: Instant,
         io: &mut dyn Fetch,
-    ) -> Step<Result<Arc<Value>, String>> {
-        let url = discovery_url(cfg);
+    ) -> Step<Result<Arc<DiscoveryDoc>, String>> {
+        let url = self.url.get_or_init(|| discovery_url(cfg));
         let me = io.caller();
         {
             let mut guard = self.lock();
@@ -209,7 +347,7 @@ impl Discovery {
             (Err(error), State::Flight(fl, prev)) if fl.mine(me) => {
                 let answer = match prev.clone() {
                     Some(prev) => {
-                        kept = Some(error.clone());
+                        kept = Some(error);
                         *state = State::Done {
                             doc: Arc::clone(&prev),
                             due: Some((now, self.retry)),

@@ -73,10 +73,15 @@ impl<T: Clone> Striped<T> {
     /// `value` in `count` stripes (`count` a power of two).
     fn with_stripes(value: T, count: usize) -> Self {
         debug_assert!(count.is_power_of_two());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the stripes are built once, when the instance opens"
+        )]
+        let stripes = std::iter::repeat_n(value, count)
+            .map(|v| Stripe(RwLock::new(v)))
+            .collect();
         Self {
-            stripes: (0..count)
-                .map(|_| Stripe(RwLock::new(value.clone())))
-                .collect(),
+            stripes,
             writer: Mutex::new(()),
         }
     }

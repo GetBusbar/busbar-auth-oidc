@@ -470,7 +470,7 @@ fn a_rediscovered_document_without_jwks_uri_keeps_the_previous_good_one() {
     d.expire();
     idp.set_body(serde_json::json!({ "issuer": ISSUER }).to_string());
     let got = ready(d.document(&c, now, &mut idp.at_once(Some(ME)))).expect("previous kept");
-    assert_eq!(got["jwks_uri"], "https://idp.example/keys");
+    assert_eq!(got.text("jwks_uri"), Some("https://idp.example/keys"));
 }
 
 /// An op whose discovery answer is `body`, delivered only after another op has taken over its
@@ -527,11 +527,12 @@ fn a_late_success_from_an_abandoned_flight_does_not_replace_the_live_document() 
     };
     let got = ready(d.document(&c, late, &mut a)).expect("a document");
     assert_eq!(
-        got["jwks_uri"], "https://idp.example/keys",
+        got.text("jwks_uri"),
+        Some("https://idp.example/keys"),
         "the taker's fresh document wins over the late answer"
     );
     let held = ready(d.document(&c, late, &mut idp.at_once(Some(ME)))).expect("held");
-    assert_eq!(held["jwks_uri"], "https://idp.example/keys");
+    assert_eq!(held.text("jwks_uri"), Some("https://idp.example/keys"));
 }
 
 #[test]
