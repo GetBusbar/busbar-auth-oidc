@@ -175,7 +175,9 @@ fn host_is_loopback(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     let h = h.strip_suffix('.').unwrap_or(h);
     h.eq_ignore_ascii_case("localhost")
-        || h.to_ascii_lowercase().ends_with(".localhost")
+        || h.len() >= ".localhost".len()
+            && h.is_char_boundary(h.len() - ".localhost".len())
+            && h[h.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost")
         || h.parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
 }
