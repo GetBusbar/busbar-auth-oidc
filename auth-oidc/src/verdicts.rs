@@ -153,15 +153,14 @@ impl State {
 
     /// Both orders, rebuilt from the entries alone.
     fn rebuild(&mut self) {
-        let mut order: Vec<(u64, [u8; 32])> =
+        let order: std::collections::BTreeSet<(u64, [u8; 32])> =
             self.entries.iter().map(|(k, e)| (e.inserted, *k)).collect();
-        order.sort();
         self.expiry = self
             .entries
             .iter()
             .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k)))
             .collect();
-        self.order = order.into();
+        self.order = order.into_iter().collect();
     }
 
     /// Hold `entry` under `key`, recorded in both orders.
