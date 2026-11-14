@@ -3,6 +3,8 @@
 
 //! Shared by this crate's integration tests (`e2e.rs`, `conformance.rs`):
 
+#![allow(dead_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
