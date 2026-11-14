@@ -29,8 +29,9 @@ fn check(cases: &[(Value, bool)]) {
     );
     for (settings, accepted) in cases {
         let bytes = serde_json::to_vec(settings).expect("settings JSON");
+        let instance = settings_profile::instance(&bytes).expect("settings instance");
         assert_eq!(
-            validator.is_valid(settings),
+            validator.is_valid(&instance),
             *accepted,
             "schema: {settings}"
         );
@@ -148,7 +149,7 @@ fn settings_schema_integer_tokens_match_native_parser() {
             (format!("{integer}E+0"), false),
         ] {
             let text = template.replace("TOKEN", &token);
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let value = settings_profile::instance(text.as_bytes()).unwrap();
             assert!(
                 standard.is_valid(&value),
                 "standard mathematical integer: {text}"
@@ -172,7 +173,7 @@ fn settings_schema_integer_tokens_match_native_parser() {
             "18446744073709551616",
         ] {
             let text = template.replace("TOKEN", token);
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let value = settings_profile::instance(text.as_bytes()).unwrap();
             assert_eq!(
                 profile.is_valid(&value),
                 <Oidc as Life>::validate(text.as_bytes()).is_ok(),
