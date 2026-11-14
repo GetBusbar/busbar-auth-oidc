@@ -9,8 +9,8 @@
 //! go, then the oldest-inserted. A flush drops everything, and a verdict reached before a flush
 //! never outlives it.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use foldhash::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,10 @@ const SWEEP_GRACE: Duration = Duration::from_secs(120);
 #[derive(Default)]
 struct State {
     entries: HashMap<[u8; 32], Entry>,
+    /// `(expires_at, inserted)` to key: the expired entries, soonest first, without a sweep.
+    expiry: BTreeMap<(i64, u64), [u8; 32]>,
+    /// `inserted` to key: the oldest-inserted entry first.
+    order: BTreeMap<u64, [u8; 32]>,
     /// Monotonic insert counter: the eviction order.
     seq: u64,
     /// Bumped by every flush, in the critical section that clears the map.
@@ -195,6 +199,40 @@ fn key(credential: &str) -> [u8; 32] {
     k
 }
 
+impl State {
+    /// Drop `k` and its rows in both indexes.
+    fn forget(&mut self, k: &[u8; 32]) {
+        if let Some(e) = self.entries.remove(k) {
+            self.expiry.remove(&(e.expires_at, e.inserted));
+            self.order.remove(&e.inserted);
+        }
+    }
+
+    /// Drop every entry no longer served at `now` (`expires_at <= now`), soonest first: only the
+    /// expired ones are visited.
+    fn purge_expired(&mut self, now: i64) {
+        while let Some(first) = self.expiry.first_entry() {
+            if first.key().0 > now {
+                break;
+            }
+            let (_, k) = first.remove_entry();
+            if let Some(e) = self.entries.remove(&k) {
+                self.order.remove(&e.inserted);
+            }
+        }
+    }
+
+    /// Drop the oldest-inserted entry.
+    fn evict_oldest(&mut self) {
+        if let Some(first) = self.order.first_entry() {
+            let k = first.remove();
+            if let Some(e) = self.entries.remove(&k) {
+                self.expiry.remove(&(e.expires_at, e.inserted));
+            }
+        }
+    }
+}
+
 impl Entry {
     /// Whether it may be served at `now`: unexpired, and not further from expiry than its TTL.
     fn servable(&self, now: i64) -> bool {
@@ -253,7 +291,7 @@ impl VerdictCache {
         }
         let mut state = self.lock();
         if state.entries.get(&k).is_some_and(|e| !e.servable(now)) {
-            state.entries.remove(&k);
+            state.forget(&k);
         }
         None
     }
@@ -288,27 +326,25 @@ impl VerdictCache {
             return;
         }
         if state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&k) {
-            // The expired ones go, then the oldest-inserted: each found through its order, not
-            // by a scan of every entry under the write lock.
-            state.drop_expired(now);
+            state.purge_expired(now);
             if state.entries.len() >= MAX_ENTRIES {
-                state.drop_oldest();
+                state.evict_oldest();
             }
         }
         state.seq += 1;
-        let held_until = Instant::now()
-            .checked_add(Duration::from_secs(ttl).saturating_add(SWEEP_GRACE))
-            .unwrap_or_else(|| Instant::now() + SWEEP_GRACE);
-        let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
         let inserted = state.seq;
-        state.insert(
+        let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
+        let expires_at = now.saturating_add(ttl);
+        state.forget(&k);
+        state.expiry.insert((expires_at, inserted), k);
+        state.order.insert(inserted, k);
+        state.entries.insert(
             k,
             Entry {
-                expires_at: now.saturating_add(ttl),
+                expires_at,
                 ttl,
                 inserted,
-                held_until,
-                principal: Arc::clone(principal),
+                principal: Arc::new(principal.clone()),
             },
         );
     }
@@ -348,7 +384,9 @@ impl VerdictCache {
         let mut state = self.lock();
         state.flushes += 1;
         let n = state.entries.len();
-        state.clear();
+        state.entries.clear();
+        state.expiry.clear();
+        state.order.clear();
         n
     }
 }

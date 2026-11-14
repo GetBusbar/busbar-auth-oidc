@@ -433,7 +433,7 @@ fn an_op_is_busy_elsewhere_only_while_another_urls_exchange_is_in_flight() {
     };
     let state = IoState {
         current: Some((
-            URL.to_string(),
+            url_key(URL),
             Exchange::request(get_request(&in_flight)).expect("a GET exchange"),
         )),
         ..IoState::default()

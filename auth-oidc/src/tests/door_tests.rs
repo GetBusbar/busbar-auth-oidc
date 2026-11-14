@@ -228,7 +228,7 @@ fn a_kept_identity_serves_only_its_own_state_and_code() {
 #[test]
 fn a_full_reached_map_evicts_only_the_oldest() {
     let at = |n: u32| u64::from(n) * 1_000_000;
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let max = u32::try_from(REACHED_MAX).expect("fits");
     for n in 1..=max {
         keep(&mut map, REACHED_MAX, ticket(n), kept_for(n, at(n)));
@@ -252,7 +252,7 @@ fn a_full_reached_map_evicts_only_the_oldest() {
 #[test]
 fn a_ticket_kept_again_does_not_evict() {
     let t0 = 0;
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     keep(&mut map, 2, ticket(1), kept_for(1, t0));
     keep(&mut map, 2, ticket(2), kept_for(2, t0));
     keep(&mut map, 2, ticket(2), kept_for(2, t0));
@@ -263,7 +263,7 @@ fn a_ticket_kept_again_does_not_evict() {
 #[test]
 fn a_kept_identity_older_than_ten_minutes_goes() {
     let t0 = 0;
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     keep(&mut map, REACHED_MAX, ticket(1), kept_for(1, t0));
     keep(
         &mut map,

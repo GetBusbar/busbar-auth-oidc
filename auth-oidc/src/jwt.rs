@@ -10,6 +10,7 @@
 use crate::jwks::{Jwk, KeyMaterial};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
+use std::borrow::Cow;
 
 /// The two JWS algorithms this verifier accepts — the ones OIDC IdPs actually sign ID/access tokens
 /// with. Named once here so the match arms and the error text can't drift apart.
@@ -90,40 +91,33 @@ pub(crate) fn decode_wiped(
 
 /// Split and base64url-decode a compact JWT (`header.payload.signature`), decoding the header enough
 /// to select verification. Does NOT verify — that is [`verify_signature`]. Rejects a token that
-/// isn't exactly three segments.
-#[cfg(test)]
-pub fn split(token: &str) -> Result<Parts<'_>, String> {
-    split_with(token, true)
-}
-
-/// [`split`] for a token whose payload the caller has already decoded ([`payload`]): the header
-/// and signature are decoded and checked exactly as there, the payload segment is not decoded a
-/// second time, and [`Parts::payload`] is left empty.
-pub fn split_signed(token: &str) -> Result<Parts<'_>, String> {
-    split_with(token, false)
-}
-
-fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, String> {
+/// isn't exactly three segments. The refusals that name nothing of the token are static text.
+pub fn split(token: &str) -> Result<Parts<'_>, Cow<'static, str>> {
     let mut it = token.split('.');
     let (h, p, s) = match (it.next(), it.next(), it.next(), it.next()) {
         (Some(h), Some(p), Some(s), None) => (h, p, s),
-        _ => return Err("malformed JWT: expected three dot-separated segments".to_string()),
+        _ => {
+            return Err(Cow::Borrowed(
+                "malformed JWT: expected three dot-separated segments",
+            ))
+        }
     };
     let header_bytes =
-        decode_wiped(h).map_err(|_| "malformed JWT: header is not base64url".to_string())?;
+        decode_wiped(h).map_err(|_| Cow::Borrowed("malformed JWT: header is not base64url"))?;
     if !crate::is_json_object(&header_bytes) {
-        return Err("malformed JWT header: it is not a JSON object (RFC 7515 §4)".to_string());
+        return Err(Cow::Borrowed(
+            "malformed JWT header: it is not a JSON object (RFC 7515 §4)",
+        ));
     }
-    let header: Header = serde_json::from_slice(&header_bytes).map_err(
-        busbar_contract::abi::sdk::auth_kit::json_error("malformed JWT header"),
-    )?;
-    let mut payload = if decode_payload {
-        decode_wiped(p).map_err(|_| "malformed JWT: payload is not base64url".to_string())?
-    } else {
-        zeroize::Zeroizing::new(Vec::new())
-    };
+    let header: Header = serde_json::from_slice(&header_bytes)
+        .map_err(busbar_contract::abi::sdk::auth_kit::json_error(
+            "malformed JWT header",
+        ))
+        .map_err(Cow::Owned)?;
+    let mut payload =
+        decode_wiped(p).map_err(|_| Cow::Borrowed("malformed JWT: payload is not base64url"))?;
     let mut signature =
-        decode_wiped(s).map_err(|_| "malformed JWT: signature is not base64url".to_string())?;
+        decode_wiped(s).map_err(|_| Cow::Borrowed("malformed JWT: signature is not base64url"))?;
 
     // The signing input ends where the signature segment starts: `s` is the last segment.
     let signing_input = &token[..token.len() - s.len() - 1];
@@ -135,38 +129,106 @@ fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, String> {
     })
 }
 
+/// Why a key cannot verify a token: what [`verify_signature`] found, before it is worded. Naming
+/// the finding costs nothing; the words are built once, for the one refusal that is reported.
+enum Why<'a> {
+    /// The header names critical extensions (RFC 7515 §4.1.11).
+    Crit(&'a [String]),
+    /// The key is encryption-only.
+    EncryptionOnly,
+    /// The key is for another alg than the token's.
+    KeyAlg { key: &'a str, token: &'a str },
+    /// The key's `key_ops` does not name `verify`.
+    KeyOps,
+    /// The token's `alg` needs another key type.
+    Kty { alg: &'static str, kty: &'a str },
+    /// ES256 needs P-256.
+    Curve(Option<&'a str>),
+    /// The key material was unusable, with the deferred error.
+    Material(&'a str),
+    /// The key material is not the kind its `kty` names.
+    MaterialKind,
+    /// The signature does not verify.
+    Signature,
+    /// The token's alg is not one this verifier accepts.
+    Alg(&'a str),
+}
+
+impl Why<'_> {
+    /// The refusal's words.
+    fn words(&self) -> String {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal text is built only for a token that was refused"
+        )]
+        let words = match self {
+            Self::Crit(crit) => {
+                let named: Vec<String> = crit.iter().map(|c| crate::untrusted(c)).collect();
+                format!(
+                    "JWT header names critical extension(s) [{}] (RFC 7515 §4.1.11) that this \
+                     verifier does not implement; refusing to process the token",
+                    named.join(", ")
+                )
+            }
+            Self::EncryptionOnly => {
+                "JWKS key has \"use\": \"enc\" (encryption-only) and must not verify signatures"
+                    .to_string()
+            }
+            Self::KeyAlg { key, token } => format!(
+                "JWKS key is for alg {} but the token is signed {} (RFC 7517 §4.4); it must not \
+                 verify this token",
+                crate::untrusted(key),
+                crate::untrusted(token)
+            ),
+            Self::KeyOps => "JWKS key's key_ops does not name \"verify\" (RFC 7517 §4.3); it must \
+                             not verify signatures"
+                .to_string(),
+            Self::Kty { alg, kty } => format!(
+                "token alg {alg} but JWKS key kty is {} (alg/key-type mismatch)",
+                crate::untrusted(kty)
+            ),
+            Self::Curve(crv) => format!(
+                "{ALG_ES256} requires curve P-256, JWKS key has crv {}",
+                crv.map_or_else(|| "(none)".to_string(), crate::untrusted)
+            ),
+            Self::Material(msg) => (*msg).to_string(),
+            Self::MaterialKind => "JWKS key material does not match its kty".to_string(),
+            Self::Signature => "JWT signature verification failed".to_string(),
+            Self::Alg(alg) => format!(
+                "unsupported/forbidden JWT alg '{}': only {ALG_RS256} and {ALG_ES256} are accepted",
+                crate::untrusted(alg)
+            ),
+        };
+        words
+    }
+}
+
 /// Verify the JWS signature of `parts` against the JWKS key `key`, enforcing that the token's `alg`
 /// matches the key type (RS256 with RSA, ES256 with EC), the alg-confusion guard. Returns `Ok(())`
 /// on a valid signature and a precise `Err` otherwise.
 pub fn verify_signature(parts: &Parts, key: &Jwk) -> Result<(), String> {
+    check_signature(parts, key).map_err(|why| why.words())
+}
+
+fn check_signature<'a>(parts: &'a Parts, key: &'a Jwk) -> Result<(), Why<'a>> {
     if let Some(crit) = &parts.header.crit {
         if !crit.is_empty() {
-            let named: Vec<String> = crit.iter().map(|c| crate::untrusted(c)).collect();
-            return Err(format!(
-                "JWT header names critical extension(s) [{}] (RFC 7515 §4.1.11) that this \
-                 verifier does not implement; refusing to process the token",
-                named.join(", ")
-            ));
+            return Err(Why::Crit(crit));
         }
     }
 
     if key.key_use.as_deref() == Some("enc") {
-        return Err(
-            "JWKS key has \"use\": \"enc\" (encryption-only) and must not verify signatures"
-                .to_string(),
-        );
+        return Err(Why::EncryptionOnly);
     }
     let alg = parts.header.alg.as_str();
 
     let accepted = alg == ALG_RS256 || alg == ALG_ES256;
     if let Some(key_alg) = key.alg.as_deref().filter(|_| accepted) {
         if key_alg != alg {
-            return Err(format!(
-                "JWKS key is for alg {} but the token is signed {} (RFC 7517 §4.4); it must not \
-                 verify this token",
-                crate::untrusted(key_alg),
-                crate::untrusted(alg)
-            ));
+            return Err(Why::KeyAlg {
+                key: key_alg,
+                token: alg,
+            });
         }
     }
 
@@ -176,26 +238,20 @@ pub fn verify_signature(parts: &Parts, key: &Jwk) -> Result<(), String> {
             .as_ref()
             .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
     {
-        return Err(
-            "JWKS key's key_ops does not name \"verify\" (RFC 7517 §4.3); it must not verify \
-             signatures"
-                .to_string(),
-        );
+        return Err(Why::KeyOps);
     }
     if alg == ALG_RS256 {
         if key.kty != "RSA" {
-            return Err(format!(
-                "token alg {ALG_RS256} but JWKS key kty is {} (alg/key-type mismatch)",
-                crate::untrusted(&key.kty)
-            ));
+            return Err(Why::Kty {
+                alg: ALG_RS256,
+                kty: &key.kty,
+            });
         }
 
         let (n, e) = match key.material() {
             KeyMaterial::Rsa { n, e } => (n, e),
-            KeyMaterial::Unusable(msg) => return Err(msg.clone()),
-            KeyMaterial::Ec { .. } => {
-                return Err("JWKS key material does not match its kty".to_string());
-            }
+            KeyMaterial::Unusable(msg) => return Err(Why::Material(msg)),
+            KeyMaterial::Ec { .. } => return Err(Why::MaterialKind),
         };
         let pubkey = ring::signature::RsaPublicKeyComponents { n, e };
         pubkey
@@ -204,29 +260,22 @@ pub fn verify_signature(parts: &Parts, key: &Jwk) -> Result<(), String> {
                 parts.signing_input.as_bytes(),
                 &parts.signature,
             )
-            .map_err(|_| "JWT signature verification failed".to_string())
+            .map_err(|_| Why::Signature)
     } else if alg == ALG_ES256 {
         if key.kty != "EC" {
-            return Err(format!(
-                "token alg {ALG_ES256} but JWKS key kty is {} (alg/key-type mismatch)",
-                crate::untrusted(&key.kty)
-            ));
+            return Err(Why::Kty {
+                alg: ALG_ES256,
+                kty: &key.kty,
+            });
         }
         if key.crv.as_deref() != Some("P-256") {
-            return Err(format!(
-                "{ALG_ES256} requires curve P-256, JWKS key has crv {}",
-                key.crv
-                    .as_deref()
-                    .map_or("(none)".to_string(), crate::untrusted)
-            ));
+            return Err(Why::Curve(key.crv.as_deref()));
         }
 
         let point = match key.material() {
             KeyMaterial::Ec { point } => point,
-            KeyMaterial::Unusable(msg) => return Err(msg.clone()),
-            KeyMaterial::Rsa { .. } => {
-                return Err("JWKS key material does not match its kty".to_string());
-            }
+            KeyMaterial::Unusable(msg) => return Err(Why::Material(msg)),
+            KeyMaterial::Rsa { .. } => return Err(Why::MaterialKind),
         };
         let pubkey = ring::signature::UnparsedPublicKey::new(
             &ring::signature::ECDSA_P256_SHA256_FIXED,
@@ -234,12 +283,9 @@ pub fn verify_signature(parts: &Parts, key: &Jwk) -> Result<(), String> {
         );
         pubkey
             .verify(parts.signing_input.as_bytes(), &parts.signature)
-            .map_err(|_| "JWT signature verification failed".to_string())
+            .map_err(|_| Why::Signature)
     } else {
-        Err(format!(
-            "unsupported/forbidden JWT alg '{}': only {ALG_RS256} and {ALG_ES256} are accepted",
-            crate::untrusted(alg)
-        ))
+        Err(Why::Alg(alg))
     }
 }
 

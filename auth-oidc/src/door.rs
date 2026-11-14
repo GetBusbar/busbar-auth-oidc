@@ -13,15 +13,11 @@
 //! dropped-in `cdylib` (`busbar-auth-oidc-plugin`) exports the same door as its one symbol.
 
 use foldhash::HashMap;
-// The door tests build their maps with `HashMap::new()` through `use super::*`.
-#[cfg(test)]
-use foldhash::HashMapExt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
-use std::time::Instant;
 
 use busbar_contract::abi::auth::{
     AuthPoints, AuthTail, BeginLoginIn, BeginLoginOut, CompleteLoginIn, FieldsIn, FieldsOut,
@@ -48,16 +44,13 @@ use busbar_contract::abi::sdk::door::{abi_str, alias, statement, AbiIn, AbiOut};
 use busbar_contract::abi::sdk::lent::HostBuf;
 use busbar_contract::abi::sdk::life::{Counted, Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
-#[cfg(test)]
-use busbar_contract::auth::AuthVerdict;
-use busbar_contract::auth::{BeginLogin, LoginHttpResponse, LoginOutcome, Principal};
+use busbar_contract::auth::{AuthVerdict, LoginHttpResponse, LoginOutcome, Principal};
 use zeroize::Zeroizing;
 
 use crate::fetch::{Fetch, HostIo, IoState, NEEDS};
 use crate::flight::FLIGHT_MAX;
 use crate::open::{config, module};
-use crate::stripes::Striped;
-use crate::{OidcModule, Step};
+use crate::{BeginParts, OidcModule, Step};
 
 /// The plugin's name: the manifest name its release packs it under.
 pub const NAME: &str = "busbar-auth-oidc";
@@ -171,6 +164,10 @@ fn fresh(at: u64, now: u64) -> bool {
 
 /// Drop every kept answer older than [`REACHED_TTL`] at `now`.
 fn expire(map: &mut HashMap<Ticket, Reached>, now: u64) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the sweep runs only when a login answer did not fit the host's buffer and is held for its one re-call"
+    )]
     map.retain(|_, r| fresh(r.at, now));
 }
 
@@ -207,18 +204,24 @@ fn wait_until(
 
 /// The words of an op that cannot arm its backstop wake ([`wait_until`]).
 fn cannot_wait(e: &ConnFailure) -> Refusal {
-    Refusal::failed(format!(
-        "oidc: cannot wait for the fetch another call is making: {e}"
-    ))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for an op that cannot arm its backstop wake"
+    )]
+    let words = format!("oidc: cannot wait for the fetch another call is making: {e}");
+    Refusal::failed(words)
 }
 
 /// The client secret `secrets` lends: its first entry, an empty one being none (the host lends an
 /// empty entry for a provider with no `browser_login.client_secret`).
 fn lent_secret(secrets: &[&[u8]]) -> Option<Cred> {
-    secrets
-        .first()
-        .filter(|s| !s.is_empty())
-        .map(|s| Cred::captured(Zeroizing::new(s.to_vec())))
+    let lent = secrets.first().filter(|s| !s.is_empty());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: the lent secret is copied into its wiped holder once, when the instance opens"
+    )]
+    let secret = lent.map(|s| Cred::captured(Zeroizing::new(s.to_vec())));
+    secret
 }
 
 /// One opened module: what `open` built from one settings blob and its lent secrets.
@@ -238,10 +241,15 @@ impl Opened {
         if secret.as_ref().is_some_and(|s| !s.is_text()) {
             return Err(Refusal::failed("secrets: `client_secret` is not UTF-8"));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the settings are kept, as bytes, once when the instance opens"
+        )]
+        let settings = settings.to_vec();
         Ok(Self {
             module,
             secret,
-            settings: settings.to_vec(),
+            settings,
         })
     }
 
@@ -257,7 +265,7 @@ impl Opened {
         answer: &mut Option<LoginHttpResponse>,
         io: &mut HostIo<'_>,
     ) -> Step<Login> {
-        let now = Instant::now();
+        let now = io.instant();
         if answer.is_none() {
             let secret = self.secret.as_ref();
             let request = match step!(self.module.token_exchange(
@@ -296,10 +304,14 @@ impl Opened {
                 Ok(LoginOutcome::Identify(p)) => Login::Identity(p),
 
                 Ok(LoginOutcome::Reject) => Login::Bad,
-                Ok(LoginOutcome::Outage { retry_after_secs }) => Login::Outage(
-                    "the identity provider is unavailable".to_string(),
-                    retry_after_secs.or_else(|| io.retry_after_secs()),
-                ),
+                Ok(LoginOutcome::Outage { retry_after_secs }) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the outage text is built only when the identity provider is unavailable"
+                    )]
+                    let why = "the identity provider is unavailable".to_string();
+                    Login::Outage(why, retry_after_secs.or_else(|| io.retry_after_secs()))
+                }
                 Ok(LoginOutcome::SecurityCheckFailed) => Login::SecurityCheck,
                 Ok(
                     LoginOutcome::Authorize(_)
@@ -335,7 +347,15 @@ impl Reached {
     /// Whether it was kept for the callback naming `state` and `code`: both compared in constant
     /// time, and both always compared.
     fn serves(&self, state: &[u8], code: &[u8]) -> bool {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the held answer is compared only on the re-call of a short login answer"
+        )]
         let state = self.state == cred::Held::new(state.to_vec());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the held answer is compared only on the re-call of a short login answer"
+        )]
         let code = self.code == cred::Held::new(code.to_vec());
         state & code
     }
@@ -410,18 +430,18 @@ fn hold_short_login(
             },
         );
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the answer did not fit the host's buffer, so the callback's state and code are kept for its one re-call"
+    )]
+    let held = Reached {
+        at: now,
+        state: cred::Held::new(short.state.to_vec()),
+        code: cred::Held::new(short.code.to_vec()),
+        principal: short.principal,
+    };
     let mut reached = oidc.reached.lock().unwrap_or_else(PoisonError::into_inner);
-    keep(
-        &mut reached,
-        REACHED_MAX,
-        ticket,
-        Reached {
-            at: now,
-            state: cred::Held::new(short.state.to_vec()),
-            code: cred::Held::new(short.code.to_vec()),
-            principal: short.principal,
-        },
-    );
+    keep(&mut reached, REACHED_MAX, ticket, held);
     Ok(marker)
 }
 
@@ -626,8 +646,8 @@ impl Oidc {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&ticket)
             .unwrap_or_default();
-        let mut io = HostIo::new(Some(host), ticket, state);
-        let readied = opened.module.ready(Instant::now(), &mut io);
+        let mut io = HostIo::new(Some(host), ticket, state, opened.module.anchored());
+        let readied = opened.module.ready(io.instant(), &mut io);
         if let Some(out) = out {
             raise_refusals(&opened.module, &mut io, out);
             // Waiting on another op's fetch: its settle wakes this ticket, and the backstop
@@ -665,18 +685,18 @@ impl Oidc {
         ticket: Ticket,
         opened: Arc<Opened>,
         state: IoState,
-        epoch: Arc<()>,
+        epoch: &Arc<()>,
         out: &mut Out<'_, O>,
     ) -> Outcome {
-        let mut io = HostIo::new(host, ticket, state);
-        let refreshed = opened.module.refresh_ahead(Instant::now(), &mut io);
+        let mut io = HostIo::new(host, ticket, state, opened.module.anchored());
+        let refreshed = opened.module.refresh_ahead(io.instant(), &mut io);
         raise_refusals(&opened.module, &mut io, out);
         match refreshed {
             Step::Pending => {
                 // Published only while its refresh epoch is current; what it replaces, or the
                 // state of a fetch a refresh has since discarded, drops after the lock.
                 let mut driver = self.driving.lock().unwrap_or_else(PoisonError::into_inner);
-                if !Arc::ptr_eq(&driver.epoch, &epoch) {
+                if !Arc::ptr_eq(&driver.epoch, epoch) {
                     return Outcome::Ready;
                 }
                 let previous = driver.pending.replace((ticket, opened, io.into_state()));
@@ -900,6 +920,11 @@ fn str_text(s: Lent<'_, AbiStr>) -> Option<&str> {
     (!s.ptr.is_null()).then(|| s.as_str().ok()).flatten()
 }
 
+/// A string's text; `None` when it is not UTF-8.
+fn utf8_text(s: Lent<'_, AbiStr>) -> Option<&str> {
+    s.as_str().ok()
+}
+
 const ABSENT: Span = Span {
     offset: SPAN_ABSENT,
     len: 0,
@@ -999,6 +1024,7 @@ fn answer(
 }
 
 /// The immutable verdict fields passed together from judgment to SHORT retention.
+#[derive(Clone, Copy)]
 struct VerifyAnswer<'a> {
     principal: Option<&'a Principal>,
     ttl: Option<u64>,
@@ -1054,6 +1080,10 @@ fn verify_answer(
         .verified
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the sweep runs only when a verify answer did not fit the host's buffer and is held for its one re-call"
+    )]
     verified.retain(|_, v| fresh(v.at, now));
     if verified.len() >= REACHED_MAX || verified.contains_key(&key) {
         out.set(|o| &o.needed_bytes, 0);
@@ -1063,6 +1093,10 @@ fn verify_answer(
     }
     // Reserve under the bound, but never call lease code while holding this map's lock:
     // releasing the lease invokes ReleaseVerify, which takes the same lock.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the answer did not fit the host's buffer, so the credential is kept, wiped, for its one re-call"
+    )]
     verified.insert(
         key,
         Verified {
@@ -1151,6 +1185,10 @@ impl SafeSlot for Verify {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(now) = now {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the sweep runs only on the re-call of a short verify answer"
+                    )]
                     verified.retain(|_, v| fresh(v.at, now));
                 }
                 let key = if instance.ticket().is_none() {
@@ -1254,7 +1292,7 @@ impl SafeSlot for Verify {
         }
         let judged = opened
             .module
-            .judge(token, request_now, Instant::now(), &mut io);
+            .judge(token, request_now, io.instant(), &mut io);
         raise_refusals(&opened.module, &mut io, &mut out);
         let verdict = match judged {
             Step::Ready(_) | Step::Pending | Step::Wait if ticketless && io.wanted_io() => {
@@ -1305,24 +1343,23 @@ impl SafeSlot for Begin {
         let Some(h) = instance.get() else {
             return Outcome::Fault;
         };
-        let field = |s: Lent<'_, AbiStr>| s.as_str().map(str::to_string);
-        let (Ok(redirect_uri), Ok(state), Ok(code_challenge)) = (
-            field(input.field(|i| &i.redirect_uri)),
-            field(input.field(|i| &i.state)),
-            field(input.field(|i| &i.code_challenge)),
+        let (Some(redirect_uri), Some(state), Some(code_challenge)) = (
+            utf8_text(input.field(|i| &i.redirect_uri)),
+            utf8_text(input.field(|i| &i.state)),
+            utf8_text(input.field(|i| &i.code_challenge)),
         ) else {
             return out.fail(Refusal::failed("oidc: a begin_login field is not UTF-8"));
         };
 
-        let begin = BeginLogin {
+        let begin = BeginParts {
             redirect_uri,
             state,
             code_challenge,
-            nonce: str_text(input.field(|i| &i.nonce)).map(str::to_string),
-            scopes: Vec::new(),
+            nonce: str_text(input.field(|i| &i.nonce)),
+            scopes: &[],
         };
         let (opened, mut io, parked) = resume(&instance, h);
-        let begun = opened.module.begin_login(&begin, Instant::now(), &mut io);
+        let begun = opened.module.begin_parts(&begin, io.instant(), &mut io);
         raise_refusals(&opened.module, &mut io, &mut out);
         match begun {
             Step::Ready(Ok(LoginOutcome::Authorize(url))) => {
@@ -1386,12 +1423,12 @@ impl SafeSlot for Complete {
             _ => {}
         }
         let now = reached_now(h.host(), instance.ticket());
-        let mut reached = oidc.reached.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(now) = now {
-            expire(&mut reached, now);
-        }
-        let held = reached.remove(&instance.ticket());
-        drop(reached);
+        let held = oidc
+            .reached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&instance.ticket())
+            .filter(|r| now.is_none_or(|now| fresh(r.at, now)));
         let kept = match recall(held, now, state, code_bytes) {
             Ok(kept) => kept,
             Err(why) => return out.fail(Refusal::failed(why)),
@@ -1538,14 +1575,14 @@ impl SafeSlot for Tick {
         };
         match parked {
             Some((owner, parked, state)) => {
-                oidc.refresh_ahead(h.host(), owner, parked, state, epoch, &mut out)
+                oidc.refresh_ahead(h.host(), owner, parked, state, &epoch, &mut out)
             }
             None => oidc.refresh_ahead(
                 h.host(),
                 ticket,
                 opened,
                 IoState::default(),
-                epoch,
+                &epoch,
                 &mut out,
             ),
         }
@@ -1575,7 +1612,7 @@ impl SafeSlot for Drive {
         };
         match parked {
             Some((ticket, opened, state)) => {
-                oidc.refresh_ahead(h.host(), ticket, opened, state, epoch, &mut out)
+                oidc.refresh_ahead(h.host(), ticket, opened, state, &epoch, &mut out)
             }
             None => Outcome::Ready,
         }
