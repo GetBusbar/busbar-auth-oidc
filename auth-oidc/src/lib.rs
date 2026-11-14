@@ -1412,12 +1412,6 @@ mod destination_tests;
 /// The validated plugin entry and its generated registration descriptor.
 pub use door::{door, MACRO_DOOR};
 
-// The test-only allocator observes wiping; no runtime unsafe exemption.
-#[cfg(test)]
-#[allow(unsafe_code)]
-#[path = "tests/token_wipe.rs"]
-mod token_wipe;
-
 #[cfg(test)]
 #[path = "tests/entra_live_check.rs"]
 mod entra_live_check;

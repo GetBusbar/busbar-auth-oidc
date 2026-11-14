@@ -36,13 +36,18 @@ impl TokenResponse {
             busbar_contract::abi::sdk::cred::json_text_members(body.as_bytes(), MEMBERS)
                 .map_err(|error| format!("token response: {error}"))?;
         Ok(Self {
-            id_token,
+            id_token: id_token.map(adopt),
             #[cfg(test)]
-            access_token: _access_token,
+            access_token: _access_token.map(adopt),
             #[cfg(test)]
-            refresh_token: _refresh_token,
+            refresh_token: _refresh_token.map(adopt),
         })
     }
+}
+
+/// A decoded member moved (not copied) into the holder [`TokenResponse`] keeps it in.
+fn adopt(text: busbar_contract::secure::SecureString) -> Zeroizing<String> {
+    Zeroizing::new(text.into_string())
 }
 
 #[cfg(test)]
