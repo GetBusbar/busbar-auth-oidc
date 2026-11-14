@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! JWT parsing + **signature verification** over `ring` (the workspace's single, already-vendored
-//! crypto backend, so no new crypto dependency). Supports the two algorithms OIDC identity
+//! JWT parsing + **signature verification** over the crypto facade
+//! (`busbar_contract::crypto`, so no crypto dependency of its own). Supports the two algorithms OIDC identity
 //! providers actually sign ID/access tokens with: `RS256` (RSA-PKCS1-SHA256) and `ES256`
 //! (ECDSA-P256-SHA256). This module is pure: it verifies a token against an already-fetched key and
 //! returns the decoded claims, or a precise error.
@@ -219,14 +219,14 @@ fn check_signature<'a>(parts: &'a Parts, key: &'a Jwk) -> Result<(), Why<'a>> {
             KeyMaterial::Unusable(msg) => return Err(Why::Material(msg)),
             KeyMaterial::Ec { .. } => return Err(Why::MaterialKind),
         };
-        let pubkey = ring::signature::RsaPublicKeyComponents { n, e };
-        pubkey
-            .verify(
-                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-                parts.signing_input.as_bytes(),
-                &parts.signature,
-            )
-            .map_err(|_| Why::Signature)
+        busbar_contract::crypto::rsa::verify_components(
+            busbar_contract::crypto::rsa::Scheme::Pkcs1Sha256,
+            &n,
+            &e,
+            parts.signing_input.as_bytes(),
+            &parts.signature,
+        )
+        .map_err(|_| Why::Signature)
     } else if alg == ALG_ES256 {
         if key.kty != "EC" {
             return Err(Why::Kty {
@@ -243,13 +243,12 @@ fn check_signature<'a>(parts: &'a Parts, key: &'a Jwk) -> Result<(), Why<'a>> {
             KeyMaterial::Unusable(msg) => return Err(Why::Material(msg)),
             KeyMaterial::Rsa { .. } => return Err(Why::MaterialKind),
         };
-        let pubkey = ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ECDSA_P256_SHA256_FIXED,
-            point,
-        );
-        pubkey
-            .verify(parts.signing_input.as_bytes(), &parts.signature)
-            .map_err(|_| Why::Signature)
+        busbar_contract::crypto::ecdsa_p256::verify_fixed(
+            &point,
+            parts.signing_input.as_bytes(),
+            &parts.signature,
+        )
+        .map_err(|_| Why::Signature)
     } else {
         Err(Why::Alg(alg))
     }

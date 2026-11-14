@@ -18,11 +18,10 @@ workspace = true
 # `.busbar-ref`; a busbar build that links this crate `[patch]`es the busbar git source to its own
 # tree, so ONE copy of the contract links.
 busbar-contract = { workspace = true }
+# Signature verification and the verdict-cache key go through its crypto facade
+# (`busbar_contract::crypto`, #173): NO jsonwebtoken/rsa (RUSTSEC-2023-0071), no second crypto stack.
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-# Signature verification on the workspace's existing crypto backend — NO jsonwebtoken/rsa (avoids
-# RUSTSEC-2023-0071 and a second crypto stack). ring is already in the graph (rustls' backend).
-ring = { workspace = true }
 # base64url for the JWT segments and JWKS key material; already in the graph.
 base64 = { workspace = true }
 foldhash = { workspace = true }

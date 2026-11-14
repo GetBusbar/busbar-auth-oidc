@@ -7,7 +7,7 @@
 //! `iss`/`aud`/`exp`/`nbf`, and read the configured role claim (`groups` by default, or `roles` for
 //! Entra app-roles) into the principal's ROLES. busbar's own `auth.role_bindings:` config then
 //! resolves those roles to governance grants and admin scope; the module asserts identity only,
-//! never policy. Signature verification runs on `ring`. A browser login is served through the
+//! never policy. Signature verification runs on the crypto facade (`busbar_contract::crypto`). A browser login is served through the
 //! module's door ([`door::door`]).
 
 #![deny(unsafe_code)]

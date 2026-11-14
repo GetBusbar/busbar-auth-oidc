@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! JWKS (JSON Web Key Set) model + verifying-key extraction. Pure data + `ring` key material; no I/O
+//! JWKS (JSON Web Key Set) model + verifying-key extraction. Pure data + facade key material; no I/O
 //! (the fetch/cache lives in [`crate::cache`]). A JWKS is the provider's set of PUBLIC signing
 //! keys, each tagged by `kid`; a JWT's header `kid` selects which one verified it.
 

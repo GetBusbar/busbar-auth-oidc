@@ -186,10 +186,7 @@ pub struct VerdictCache {
 }
 
 fn key(credential: &str) -> [u8; 32] {
-    let digest = ring::digest::digest(&ring::digest::SHA256, credential.as_bytes());
-    let mut k = [0_u8; 32];
-    k.copy_from_slice(digest.as_ref());
-    k
+    busbar_contract::crypto::sha256(credential.as_bytes())
 }
 
 impl Entry {
