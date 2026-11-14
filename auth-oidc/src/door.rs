@@ -653,7 +653,10 @@ impl Oidc {
             .remove(&ticket)
             .unwrap_or_default();
         let mut io = HostIo::new(Some(host), ticket, state);
-        let readied = opened.module.ready(Instant::now(), &mut io);
+        let readied = opened.module.ready(
+            crate::fetch::instant_of(reached_now(Some(host), ticket)),
+            &mut io,
+        );
         if let Some(out) = out {
             raise_refusals(&opened.module, &mut io, out);
             // Waiting on another op's fetch: its settle wakes this ticket, and the backstop
@@ -695,7 +698,9 @@ impl Oidc {
         out: &mut Out<'_, O>,
     ) -> Outcome {
         let mut io = HostIo::new(host, ticket, state);
-        let refreshed = opened.module.refresh_ahead(Instant::now(), &mut io);
+        let refreshed = opened
+            .module
+            .refresh_ahead(crate::fetch::instant_of(reached_now(host, ticket)), &mut io);
         raise_refusals(&opened.module, &mut io, out);
         match refreshed {
             Step::Pending => {

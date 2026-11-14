@@ -362,7 +362,7 @@ static LAST_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 /// An `Instant` for the host's monotonic reading `mono_ns` (`None`: the clock could not be read,
 /// which answers the latest reading again). The host's clock is the kernel's one clock; the plugin
 /// reads no clock of its own, it places the host's reading on one `Instant` base.
-fn instant_of(mono_ns: Option<u64>) -> Instant {
+pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
     let base = match BASE.get() {
         Some(base) => *base,
         None => {

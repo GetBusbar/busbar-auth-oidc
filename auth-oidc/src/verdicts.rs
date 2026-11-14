@@ -5,8 +5,8 @@
 //! OIDC identity verified, so a repeat bearer is answered without a second decode, parse and
 //! signature check. The key is the SHA-256 of the credential bytes (the credential itself is never
 //! stored). An identity is held for its own `ttl_secs`, absent = 300 s and never past 3600 s. A
-//! REJECT or a PASS is never cached. At most 4096 entries are held (`quick_cache`, O(1) eviction);
-//! an expired one is never served and goes when it is next read. A flush drops everything, and a verdict reached before a flush
+//! REJECT or a PASS is never cached. At most 4096 entries are held: at capacity the expired ones
+//! go, then the oldest-inserted. A flush drops everything, and a verdict reached before a flush
 //! never outlives it.
 
 use std::cmp::Reverse;
@@ -79,7 +79,6 @@ pub struct Hit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generation(u64);
 
-#[derive(Clone)]
 struct Entry {
     /// UNIX seconds; served while `expires_at > now`.
     expires_at: i64,
@@ -101,10 +100,6 @@ const SWEEP_GRACE: Duration = Duration::from_secs(120);
 #[derive(Default)]
 struct State {
     entries: HashMap<[u8; 32], Entry>,
-    /// `(expires_at, inserted)` to key: the expired entries, soonest first, without a sweep.
-    expiry: BTreeMap<(i64, u64), [u8; 32]>,
-    /// `inserted` to key: the oldest-inserted entry first.
-    order: BTreeMap<u64, [u8; 32]>,
     /// Monotonic insert counter: the eviction order.
     seq: u64,
     /// Bumped by every flush, in the critical section that clears the map.
@@ -203,40 +198,6 @@ fn key(credential: &str) -> [u8; 32] {
     k
 }
 
-impl State {
-    /// Drop `k` and its rows in both indexes.
-    fn forget(&mut self, k: &[u8; 32]) {
-        if let Some(e) = self.entries.remove(k) {
-            self.expiry.remove(&(e.expires_at, e.inserted));
-            self.order.remove(&e.inserted);
-        }
-    }
-
-    /// Drop every entry no longer served at `now` (`expires_at <= now`), soonest first: only the
-    /// expired ones are visited.
-    fn purge_expired(&mut self, now: i64) {
-        while let Some(first) = self.expiry.first_entry() {
-            if first.key().0 > now {
-                break;
-            }
-            let (_, k) = first.remove_entry();
-            if let Some(e) = self.entries.remove(&k) {
-                self.order.remove(&e.inserted);
-            }
-        }
-    }
-
-    /// Drop the oldest-inserted entry.
-    fn evict_oldest(&mut self) {
-        if let Some(first) = self.order.first_entry() {
-            let k = first.remove();
-            if let Some(e) = self.entries.remove(&k) {
-                self.expiry.remove(&(e.expires_at, e.inserted));
-            }
-        }
-    }
-}
-
 impl Entry {
     /// Whether it may be served at `now`: unexpired, and not further from expiry than its TTL.
     fn servable(&self, now: i64) -> bool {
@@ -245,9 +206,23 @@ impl Entry {
 }
 
 impl VerdictCache {
+    fn read(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many identities are held.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.read().entries.len()
+    }
+
     /// The current flush generation: capture it BEFORE judging a credential.
     pub fn generation(&self) -> Generation {
-        Generation(*self.flushes.read().unwrap_or_else(PoisonError::into_inner))
+        Generation(self.read().flushes)
     }
 
     /// The identity cached for `credential` at UNIX second `now`, with the TTL it has left; an
@@ -287,9 +262,8 @@ impl VerdictCache {
         }
         let mut state = self.lock();
         if state.entries.get(&k).is_some_and(|e| !e.servable(now)) {
-            state.forget(&k);
+            state.entries.remove(&k);
         }
-        self.entries.remove_if(&k, |e| !e.servable(now));
         None
     }
 
@@ -297,23 +271,16 @@ impl VerdictCache {
     /// landed since `generation` was captured.
     #[cfg(test)]
     pub fn put(&self, credential: &str, principal: &Principal, now: i64, generation: Generation) {
-        self.hold(
-            credential,
-            &Arc::new(principal.clone()),
-            now,
-            Instant::now(),
-            generation,
-        );
+        self.hold(credential, &Arc::new(principal.clone()), now, generation);
     }
 
     /// [`Self::put`] of an identity already shared: the cache holds another reference to it, no
-    /// copy. `now_mono` is the op's one monotonic reading, the clock [`Self::sweep`] is run on.
+    /// copy.
     pub fn hold(
         &self,
         credential: &str,
         principal: &Arc<Principal>,
         now: i64,
-        now_mono: Instant,
         generation: Generation,
     ) {
         let ttl = principal
@@ -325,9 +292,8 @@ impl VerdictCache {
             return;
         }
         let k = key(credential);
-        let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
-        let flushes = self.flushes.read().unwrap_or_else(PoisonError::into_inner);
-        if *flushes != generation.0 {
+        let mut state = self.lock();
+        if state.flushes != generation.0 {
             return;
         }
         if state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&k) {
@@ -339,15 +305,15 @@ impl VerdictCache {
             }
         }
         state.seq += 1;
-        let held_until = now_mono
+        let held_until = Instant::now()
             .checked_add(Duration::from_secs(ttl).saturating_add(SWEEP_GRACE))
-            .unwrap_or_else(|| now_mono + SWEEP_GRACE);
+            .unwrap_or_else(|| Instant::now() + SWEEP_GRACE);
         let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
         let inserted = state.seq;
         state.insert(
             k,
             Entry {
-                expires_at,
+                expires_at: now.saturating_add(ttl),
                 ttl,
                 inserted,
                 held_until,
@@ -393,12 +359,6 @@ impl VerdictCache {
         let n = state.entries.len();
         state.clear();
         n
-    }
-
-    /// How many entries are held.
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 

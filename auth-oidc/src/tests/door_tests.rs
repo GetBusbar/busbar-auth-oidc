@@ -6,6 +6,7 @@
 use super::*;
 use crate::script::{ready, Idp, ME};
 use crate::tests::{base_claims, TestKey, AUDIENCE, ISSUER};
+use std::time::Instant;
 
 fn settings() -> Vec<u8> {
     serde_json::json!({
