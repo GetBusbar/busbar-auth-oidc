@@ -18,7 +18,7 @@ fn an_identity_is_held_for_its_ttl_and_never_past_the_ceiling() {
     c.put("cred-a", &principal(None), t, c.generation());
     assert!(c.get("cred-a", t + 299).is_some(), "the 300 s default");
     assert!(c.get("cred-a", t + 300).is_none(), "expired is a miss");
-    assert!(c.lock().entries.is_empty(), "and goes");
+    assert!(c.len() == 0, "and goes");
 
     c.put("cred-b", &principal(Some(10)), t, c.generation());
     assert!(c.get("cred-b", t + 9).is_some());
@@ -120,7 +120,7 @@ fn a_clock_stepped_back_past_the_stored_ttl_is_a_miss() {
     let t = 1_700_000_000;
     c.put("cred-a", &principal(Some(300)), t, c.generation());
     assert!(c.get("cred-a", t - 3000).is_none(), "left would be 3300 s");
-    assert!(c.lock().entries.is_empty(), "and goes");
+    assert!(c.len() == 0, "and goes");
 }
 
 #[test]

@@ -12,6 +12,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# The verdict cache: bounded, O(1) eviction (DEPENDENCY-LADDER R9); TTL and the flush generation
+# stay beside it.
+quick_cache = { workspace = true }
 # The ONE busbar crate a plugin names (#40: contract only). Pinned by git rev to the busbar commit in
 # `.busbar-ref`; a busbar build that links this crate `[patch]`es the busbar git source to its own
 # tree, so ONE copy of the contract links.

@@ -5,12 +5,13 @@
 //! OIDC identity verified, so a repeat bearer is answered without a second decode, parse and
 //! signature check. The key is the SHA-256 of the credential bytes (the credential itself is never
 //! stored). An identity is held for its own `ttl_secs`, absent = 300 s and never past 3600 s. A
-//! REJECT or a PASS is never cached. At most 4096 entries are held: at capacity the expired ones
-//! go, then the oldest-inserted. A flush drops everything, and a verdict reached before a flush
+//! REJECT or a PASS is never cached. At most 4096 entries are held (`quick_cache`, O(1) eviction);
+//! an expired one is never served and goes when it is next read. A flush drops everything, and a verdict reached before a flush
 //! never outlives it.
 
-use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use quick_cache::sync::Cache;
 
 use busbar_contract::auth::Principal;
 
@@ -74,30 +75,34 @@ pub struct Hit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generation(u64);
 
+#[derive(Clone)]
 struct Entry {
     /// UNIX seconds; served while `expires_at > now`.
     expires_at: i64,
     /// The TTL it was stored with, seconds: no hit has more than this left (a clock stepped back
     /// would otherwise serve it past the ceiling).
     ttl: i64,
-    inserted: u64,
     principal: Arc<Principal>,
 }
 
-#[derive(Default)]
-struct State {
-    entries: HashMap<[u8; 32], Entry>,
-    /// Monotonic insert counter: the eviction order.
-    seq: u64,
-    /// Bumped by every flush, in the critical section that clears the map.
-    flushes: u64,
+/// The cache of identities this module verified: a `quick_cache` bounded at [`MAX_ENTRIES`]
+/// (O(1) eviction under its own policy), with each entry's TTL and the flush generation kept
+/// beside it. A hit takes one shard's lock and an `Arc` clone.
+pub struct VerdictCache {
+    entries: Cache<[u8; 32], Entry>,
+    /// The flush counter. A put holds it shared across its generation check and insert, and a
+    /// flush holds it exclusively across the bump and the clear, so a verdict reached before a
+    /// flush never lands after it.
+    flushes: RwLock<u64>,
 }
 
-/// The cache of identities this module verified. A hit takes the read lock and an `Arc` clone, so
-/// concurrent hits never serialise.
-#[derive(Default)]
-pub struct VerdictCache {
-    state: RwLock<State>,
+impl Default for VerdictCache {
+    fn default() -> Self {
+        Self {
+            entries: Cache::new(MAX_ENTRIES),
+            flushes: RwLock::new(0),
+        }
+    }
 }
 
 fn key(credential: &str) -> [u8; 32] {
@@ -115,17 +120,9 @@ impl Entry {
 }
 
 impl VerdictCache {
-    fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.state.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn lock(&self) -> RwLockWriteGuard<'_, State> {
-        self.state.write().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The current flush generation: capture it BEFORE judging a credential.
     pub fn generation(&self) -> Generation {
-        Generation(self.read().flushes)
+        Generation(*self.flushes.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The identity cached for `credential` at UNIX second `now`, with the TTL it has left; an
@@ -136,21 +133,15 @@ impl VerdictCache {
             return None;
         }
         let k = key(credential);
-        match self.read().entries.get(&k) {
-            Some(e) if e.servable(now) => {
-                let left = u64::try_from(e.expires_at.saturating_sub(now)).unwrap_or(0);
-                return Some(Hit {
-                    principal: Arc::clone(&e.principal),
-                    ttl_secs: e.principal.ttl_secs.map(|_| left),
-                });
-            }
-            Some(_) => {}
-            None => return None,
+        let e = self.entries.get(&k)?;
+        if e.servable(now) {
+            let left = u64::try_from(e.expires_at.saturating_sub(now)).unwrap_or(0);
+            return Some(Hit {
+                ttl_secs: e.principal.ttl_secs.map(|_| left),
+                principal: e.principal,
+            });
         }
-        let mut state = self.lock();
-        if state.entries.get(&k).is_some_and(|e| !e.servable(now)) {
-            state.entries.remove(&k);
-        }
+        self.entries.remove_if(&k, |e| !e.servable(now));
         None
     }
 
@@ -166,31 +157,16 @@ impl VerdictCache {
             return;
         }
         let k = key(credential);
-        let mut state = self.lock();
-        if state.flushes != generation.0 {
+        let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
+        let flushes = self.flushes.read().unwrap_or_else(PoisonError::into_inner);
+        if *flushes != generation.0 {
             return;
         }
-        let State { entries, seq, .. } = &mut *state;
-        if entries.len() >= MAX_ENTRIES && !entries.contains_key(&k) {
-            entries.retain(|_, e| e.expires_at > now);
-            if entries.len() >= MAX_ENTRIES {
-                if let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.inserted)
-                    .map(|(k, _)| *k)
-                {
-                    entries.remove(&oldest);
-                }
-            }
-        }
-        *seq += 1;
-        let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
-        entries.insert(
+        self.entries.insert(
             k,
             Entry {
                 expires_at: now.saturating_add(ttl),
                 ttl,
-                inserted: *seq,
                 principal: Arc::new(principal.clone()),
             },
         );
@@ -198,11 +174,17 @@ impl VerdictCache {
 
     /// Drop every entry (the admin flush, every `refresh`): how many there were.
     pub fn flush(&self) -> usize {
-        let mut state = self.lock();
-        state.flushes += 1;
-        let n = state.entries.len();
-        state.entries.clear();
+        let mut flushes = self.flushes.write().unwrap_or_else(PoisonError::into_inner);
+        *flushes += 1;
+        let n = self.entries.len();
+        self.entries.clear();
         n
+    }
+
+    /// How many entries are held.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
