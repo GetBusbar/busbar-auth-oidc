@@ -103,13 +103,14 @@ fn a_refused_refresh_keeps_the_module_and_cached_verdict() {
     let key = TestKey::generate("k1");
     let idp = Idp::new(key.jwks());
     let current = settings();
+    let issued = crate::tests::now_unix();
     for (next, secret) in [
         (b"{}".as_slice(), b"".as_slice()),
         (current.as_slice(), b"\xff".as_slice()),
     ] {
         let oidc = Oidc::open(&settings(), &lent(b""), 1).expect("opens");
         let before = oidc.now();
-        let token = key.mint(&base_claims(crate::tests::now_unix()));
+        let token = key.mint(&base_claims(issued));
         assert!(matches!(
             verify(&oidc, &idp, &token),
             AuthVerdict::Identify(_)
