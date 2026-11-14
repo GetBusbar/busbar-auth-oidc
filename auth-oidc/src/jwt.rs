@@ -146,7 +146,7 @@ fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, Cow<'stati
 
 /// Why a key cannot verify a token: what [`verify_signature`] found, before it is worded. Naming
 /// the finding costs nothing; the words are built once, for the one refusal that is reported.
-enum Why<'a> {
+pub(crate) enum Why<'a> {
     /// The header names critical extensions (RFC 7515 §4.1.11).
     Crit(&'a [String]),
     /// The key is encryption-only.
@@ -169,60 +169,11 @@ enum Why<'a> {
     Alg(&'a str),
 }
 
-impl Why<'_> {
-    /// The refusal's words.
-    fn words(&self) -> String {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only for a token that was refused"
-        )]
-        let words = match self {
-            Self::Crit(crit) => {
-                let named: Vec<String> = crit.iter().map(|c| crate::untrusted(c)).collect();
-                format!(
-                    "JWT header names critical extension(s) [{}] (RFC 7515 §4.1.11) that this \
-                     verifier does not implement; refusing to process the token",
-                    named.join(", ")
-                )
-            }
-            Self::EncryptionOnly => {
-                "JWKS key has \"use\": \"enc\" (encryption-only) and must not verify signatures"
-                    .to_string()
-            }
-            Self::KeyAlg { key, token } => format!(
-                "JWKS key is for alg {} but the token is signed {} (RFC 7517 §4.4); it must not \
-                 verify this token",
-                crate::untrusted(key),
-                crate::untrusted(token)
-            ),
-            Self::KeyOps => "JWKS key's key_ops does not name \"verify\" (RFC 7517 §4.3); it must \
-                             not verify signatures"
-                .to_string(),
-            Self::Kty { alg, kty } => format!(
-                "token alg {alg} but JWKS key kty is {} (alg/key-type mismatch)",
-                crate::untrusted(kty)
-            ),
-            Self::Curve(crv) => format!(
-                "{ALG_ES256} requires curve P-256, JWKS key has crv {}",
-                crv.map_or_else(|| "(none)".to_string(), crate::untrusted)
-            ),
-            Self::Material(msg) => (*msg).to_string(),
-            Self::MaterialKind => "JWKS key material does not match its kty".to_string(),
-            Self::Signature => "JWT signature verification failed".to_string(),
-            Self::Alg(alg) => format!(
-                "unsupported/forbidden JWT alg '{}': only {ALG_RS256} and {ALG_ES256} are accepted",
-                crate::untrusted(alg)
-            ),
-        };
-        words
-    }
-}
-
 /// Verify the JWS signature of `parts` against the JWKS key `key`, enforcing that the token's `alg`
 /// matches the key type (RS256 with RSA, ES256 with EC), the alg-confusion guard. Returns `Ok(())`
 /// on a valid signature and a precise `Err` otherwise.
 pub fn verify_signature(parts: &Parts, key: &Jwk) -> Result<(), String> {
-    check_signature(parts, key).map_err(|why| why.words())
+    check_signature(parts, key).map_err(|why| crate::cold::why_words(&why))
 }
 
 fn check_signature<'a>(parts: &'a Parts, key: &'a Jwk) -> Result<(), Why<'a>> {

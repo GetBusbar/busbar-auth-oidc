@@ -167,11 +167,7 @@ fn fresh(at: u64, now: u64) -> bool {
 
 /// Drop every kept answer older than [`REACHED_TTL`] at `now`.
 fn expire(map: &mut HashMap<Ticket, Reached>, now: u64) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the sweep runs only when a login answer did not fit the host's buffer and is held for its one re-call"
-    )]
-    map.retain(|_, r| fresh(r.at, now));
+    crate::cold::retain_where(map, |_, r| fresh(r.at, now));
 }
 
 /// The short-answer cache uses the host's monotonic clock. An unreadable clock permits neither
@@ -207,12 +203,7 @@ fn wait_until(
 
 /// The words of an op that cannot arm its backstop wake ([`wait_until`]).
 fn cannot_wait(e: &ConnFailure) -> Refusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for an op that cannot arm its backstop wake"
-    )]
-    let words = format!("oidc: cannot wait for the fetch another call is making: {e}");
-    Refusal::failed(words)
+    Refusal::failed(crate::cold::cannot_wait(e))
 }
 
 /// The client secret `secrets` lends: its first entry, an empty one being none (the host lends an
@@ -307,14 +298,10 @@ impl Opened {
                 Ok(LoginOutcome::Identify(p)) => Login::Identity(p),
 
                 Ok(LoginOutcome::Reject) => Login::Bad,
-                Ok(LoginOutcome::Outage { retry_after_secs }) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the outage text is built only when the identity provider is unavailable"
-                    )]
-                    let why = "the identity provider is unavailable".to_string();
-                    Login::Outage(why, retry_after_secs.or_else(|| io.retry_after_secs()))
-                }
+                Ok(LoginOutcome::Outage { retry_after_secs }) => Login::Outage(
+                    crate::cold::idp_unavailable(),
+                    retry_after_secs.or_else(|| io.retry_after_secs()),
+                ),
                 Ok(LoginOutcome::SecurityCheckFailed) => Login::SecurityCheck,
                 Ok(
                     LoginOutcome::Authorize(_)
@@ -1083,11 +1070,7 @@ fn verify_answer(
         .verified
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the sweep runs only when a verify answer did not fit the host's buffer and is held for its one re-call"
-    )]
-    verified.retain(|_, v| fresh(v.at, now));
+    crate::cold::retain_where(&mut *verified, |_, v| fresh(v.at, now));
     if verified.len() >= REACHED_MAX || verified.contains_key(&key) {
         out.set(|o| &o.needed_bytes, 0);
         out.set(|o| &o.needed_groups, 0);
@@ -1188,11 +1171,7 @@ impl SafeSlot for Verify {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(now) = now {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the sweep runs only on the re-call of a short verify answer"
-                    )]
-                    verified.retain(|_, v| fresh(v.at, now));
+                    crate::cold::retain_where(&mut *verified, |_, v| fresh(v.at, now));
                 }
                 let key = if instance.ticket().is_none() {
                     verified.iter().find_map(|(key, v)| {

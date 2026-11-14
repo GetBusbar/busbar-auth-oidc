@@ -33,37 +33,18 @@ use crate::{check_jwks_url, OidcConfig, OidcModule};
 /// Invalid settings, blank strings (a `scopes` entry included), an issuer with surrounding
 /// whitespace, a zero refetch interval, or a disallowed endpoint scheme.
 pub fn config(cfg: &str) -> Result<OidcConfig, String> {
-    // TODO(cold): word these settings refusals through the central cold module.
     if cfg.trim().is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only for rejected settings"
-        )]
-        return Err(
-            "settings: none provided; the oidc plugin requires issuer and audience".to_string(),
-        );
+        return Err(crate::cold::settings_none());
     }
     let cfg: OidcConfig = serde_json::from_str(cfg)
         .map_err(busbar_contract::abi::sdk::auth_kit::json_error("settings"))?;
     for (key, value) in [("issuer", &cfg.issuer), ("audience", &cfg.audience)] {
         if value.trim().is_empty() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for rejected settings"
-            )]
-            return Err(format!(
-                "settings.{key}: is blank; it must name the token {key}"
-            ));
+            return Err(crate::cold::settings_blank_required(key));
         }
     }
     if cfg.ca_cert_pem.is_some() {
-        return Err(
-            "settings.ca_cert_pem: BUSBAR-3415: retired: list the IdP's CA in busbar's \
-             trust store (advanced.tls.destinations for the issuer's host and every host its \
-             discovery document names, or advanced.tls.trust_anchors for a corporate root); \
-             busbar --migrate-config moves it"
-                .to_string(),
-        );
+        return Err(crate::cold::ca_cert_retired());
     }
     for (key, value) in [
         ("jwks_url", cfg.jwks_url.as_deref()),
@@ -76,31 +57,14 @@ pub fn config(cfg: &str) -> Result<OidcConfig, String> {
         ("token_endpoint", cfg.token_endpoint.as_deref()),
     ] {
         if value.is_some_and(|v| v.trim().is_empty()) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for rejected settings"
-            )]
-            return Err(format!(
-                "settings.{key}: is blank; omit it or provide a non-blank value"
-            ));
+            return Err(crate::cold::settings_blank_optional(key));
         }
     }
     if let Some(at) = cfg.scopes.iter().position(|s| s.trim().is_empty()) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only for rejected settings"
-        )]
-        return Err(format!(
-            "settings.scopes[{at}]: is blank; a scope-token is never empty (RFC 6749 §3.3), so \
-             omit the entry"
-        ));
+        return Err(crate::cold::settings_scope_blank(at));
     }
     if cfg.jwks_min_refetch_secs == 0 {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only for rejected settings"
-        )]
-        return Err("settings.jwks_min_refetch_secs: must be greater than zero".to_string());
+        return Err(crate::cold::settings_refetch_zero());
     }
     configured_url("issuer", &cfg.issuer, false)?;
     if let Some(url) = &cfg.authorization_endpoint {
@@ -115,35 +79,17 @@ pub fn config(cfg: &str) -> Result<OidcConfig, String> {
 /// Keep the existing plaintext exceptions: local issuer/browser URLs, and private or loopback
 /// token endpoints. Destination authorization remains the host's.
 fn configured_url(key: &str, value: &str, token: bool) -> Result<(), String> {
-    // TODO(cold): word these settings refusals through the central cold module.
     // The issuer is matched EXACTLY against every token's `iss`; `Url::parse` would accept a
     // padded one that then matches no token.
     if key == "issuer" && value.trim() != value {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only for rejected settings"
-        )]
-        return Err(format!(
-            "settings.{key}: has leading or trailing whitespace"
-        ));
+        return Err(crate::cold::settings_padded(key));
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is built only for rejected settings"
-    )]
-    let parsed =
-        url::Url::parse(value).map_err(|_| format!("settings.{key}: must be a valid URL"))?;
+    let parsed = url::Url::parse(value).map_err(|_| crate::cold::settings_bad_url(key))?;
     if value.chars().any(char::is_control)
         || (key == "issuer" && (parsed.query().is_some() || parsed.fragment().is_some()))
         || (key == "authorization_endpoint" && parsed.fragment().is_some())
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only for rejected settings"
-        )]
-        return Err(format!(
-            "settings.{key}: contains a forbidden control character, query or fragment"
-        ));
+        return Err(crate::cold::settings_forbidden_url_part(key));
     }
     if parsed.scheme() == "https"
         || (parsed.scheme() == "http"
@@ -160,13 +106,7 @@ fn configured_url(key: &str, value: &str, token: bool) -> Result<(), String> {
     } else {
         "loopback"
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is built only for rejected settings"
-    )]
-    let refused =
-        format!("settings.{key}: must be an https URL (plain http only to a {exception} host)");
-    Err(refused)
+    Err(crate::cold::settings_https_only(key, exception))
 }
 
 /// The module `open` builds from its parsed settings and HTTPS-only explicit JWKS URL.
