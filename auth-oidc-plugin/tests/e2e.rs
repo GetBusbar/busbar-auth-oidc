@@ -11,6 +11,7 @@ fn plugin_path() -> std::path::PathBuf {
 
 #[path = "support/fresh_namespace.rs"]
 mod fresh_namespace;
+#[path = "support/e2e.rs"]
 mod support;
 use support::{Arm, Idp, Issuer};
 
