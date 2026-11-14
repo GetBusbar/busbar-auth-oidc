@@ -41,7 +41,7 @@ needless_update = "allow"
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
 "busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
-"busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "09823892a8751fc5a5c14b1058d3cb82aa8905dc" }
+"busbar-transport-http" = { "git" = "https://github.com/GetBusbar/busbar-transport-http", "rev" = "16fc86ef3759b840b81ebb3723d7f97745c8049c" }
 "busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "df4852895f92f0282b895fdcaf889943dcfd9785" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
