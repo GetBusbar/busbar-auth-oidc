@@ -193,29 +193,21 @@ pub fn plaintext_allowed(need: u32, url: &str) -> bool {
 /// The words every refused IdP destination starts with: what the door finds a refusal by.
 pub const REFUSED: &str = "oidc: IdP destination refused";
 
+// TODO(cold): word the refusals and failure texts below through the central cold module.
+
 /// THE REFUSAL'S WORDS: the fixed prefix, the URL's host and the rule. Never the URL's path or query
 /// (a discovered URL is remote input, and a URL may carry a tenant or a token in either).
 pub fn refusal(host: &str, rule: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is built only for a refused destination"
-    )]
-    let words = format!("{REFUSED}: host '{}' {rule}", crate::untrusted(host));
-    words
+    format!("{REFUSED}: host '{}' {rule}", crate::untrusted(host))
 }
 
 /// The host `url` names, as the URL client reads it (brackets kept on an IPv6 literal); `?` when it
 /// names none.
 pub fn host_of(url: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the host is copied out only to word a refusal"
-    )]
-    let host = url::Url::parse(url)
+    url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "?".to_string());
-    host
+        .unwrap_or_else(|| "?".to_string())
 }
 
 /// The rule the destination guard holds an IdP dial to, as a refusal names it.
@@ -232,10 +224,6 @@ pub fn guard_refusal(url: &str) -> String {
 /// `url` as an error or a log line names it: userinfo removed, then the existing untrusted-string
 /// display policy escapes and caps it.
 pub fn shown(url: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the url is copied out only to word an error or a log line"
-    )]
     let scrubbed = match url::Url::parse(url) {
         Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
             let _ = u.set_username("");
@@ -260,12 +248,7 @@ pub fn shown(url: &str) -> String {
 
 /// A request to `url` that got no answer: a fixed prefix, then why.
 pub fn failed(url: &str, why: impl Display) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a request that got no answer"
-    )]
-    let words = format!("request to {} failed: {why}", shown(url));
-    words
+    format!("request to {} failed: {why}", shown(url))
 }
 
 /// A GET's answer as the document it carries: a non-2xx status is refused naming the status as
@@ -285,30 +268,18 @@ fn document_for(need: u32, url: &str, status: u16, body: Vec<u8>) -> Result<Stri
 
 /// The text for a non-2xx `status` from `url`.
 fn refused_status(url: &str, status: u16) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a refused status"
-    )]
-    let words = {
-        let shown = http::StatusCode::from_u16(status)
-            .map_or_else(|_| status.to_string(), |s| s.to_string());
-        format!("{} returned HTTP {shown}", self::shown(url))
-    };
-    words
+    let shown =
+        http::StatusCode::from_u16(status).map_or_else(|_| status.to_string(), |s| s.to_string());
+    format!("{} returned HTTP {shown}", self::shown(url))
 }
 
 /// The text for a body past `cap` bytes.
 fn over_cap(need: u32, url: &str, cap: usize) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for an over-cap body"
-    )]
-    let words = format!(
+    format!(
         "{} {} body exceeds the {cap}-byte cap",
         shown(url),
         body_name(need)
-    );
-    words
+    )
 }
 
 fn body_name(need: u32) -> &'static str {
@@ -321,12 +292,8 @@ fn body_name(need: u32) -> &'static str {
 
 /// The text for a body that is not UTF-8.
 fn not_utf8(need: u32, url: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a body that is not UTF-8"
-    )]
-    let words = format!("{} {} body is not UTF-8", shown(url), body_name(need));
-    words
+    // TODO(cold): word it through the central cold module.
+    format!("{} {} body is not UTF-8", shown(url), body_name(need))
 }
 
 /// `body` as text, refusing anything over `cap` bytes or not UTF-8.
@@ -370,17 +337,8 @@ static LAST_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 /// which answers the latest reading again). The host's clock is the kernel's one clock; the plugin
 /// reads no clock of its own, it places the host's reading on one `Instant` base.
 pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
-    let base = match BASE.get() {
-        Some(base) => *base,
-        None => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the process's one Instant is taken once, on first use; every later reading is the host's"
-            )]
-            let first = Instant::now();
-            *BASE.get_or_init(|| first)
-        }
-    };
+    // The process's one `Instant::now`, taken once on first use; every later reading is the host's.
+    let base = *BASE.get_or_init(Instant::now);
     let offset = match mono_ns {
         Some(ns) => {
             let offset = ns.saturating_sub(*FIRST_NS.get_or_init(|| ns));
@@ -393,28 +351,19 @@ pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
         .unwrap_or(base)
 }
 
-/// A byte string an outbound request owns: the contract's `Request` holds owned bytes.
-fn owned(bytes: &[u8]) -> Vec<u8> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: an outbound request is built once per key-set or discovery refresh and owns its bytes"
-    )]
-    let copy = bytes.to_vec();
-    copy
-}
-
 /// The path and query a request to `url` names.
 fn head_target(url: &url::Url) -> Vec<u8> {
-    let target = &url[url::Position::BeforePath..url::Position::AfterQuery];
-    owned(target.as_bytes())
+    url[url::Position::BeforePath..url::Position::AfterQuery]
+        .as_bytes()
+        .to_vec()
 }
 
 /// The GET of `url`.
 pub fn get_request(url: &url::Url) -> Request {
     Request {
-        method: owned(b"GET"),
+        method: b"GET".to_vec(),
         target: head_target(url),
-        fields: vec![(owned(b"accept"), owned(b"*/*"))],
+        fields: vec![(b"accept".to_vec(), b"*/*".to_vec())],
         body: Vec::new(),
         timeout_ms: FETCH_TIMEOUT_MS,
     }
@@ -424,22 +373,19 @@ pub fn get_request(url: &url::Url) -> Request {
 /// sealed client secret written there and nowhere else, wiped with the request), the form's
 /// content-type then the client's `accept`.
 pub fn post_exchange(url: &url::Url, form: &FormBody) -> Result<Exchange, ConnFailure> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a form that cannot be encoded"
-    )]
+    // TODO(cold): word the encoding failure through the central cold module.
     let body = form
         .encoded()
         .map_err(|e| ConnFailure::Failed(e.to_string()))?;
     let request = Request {
-        method: owned(b"POST"),
+        method: b"POST".to_vec(),
         target: head_target(url),
         fields: vec![
             (
-                owned(b"content-type"),
-                owned(b"application/x-www-form-urlencoded"),
+                b"content-type".to_vec(),
+                b"application/x-www-form-urlencoded".to_vec(),
             ),
-            (owned(b"accept"), owned(b"*/*")),
+            (b"accept".to_vec(), b"*/*".to_vec()),
         ],
         body: Vec::new(),
         timeout_ms: FETCH_TIMEOUT_MS,
@@ -684,12 +630,8 @@ impl Fetch for HostIo<'_> {
     }
 
     fn refused(&mut self, why: &str) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal is kept, as text, only for a refused destination"
-        )]
-        let kept = why.to_string();
-        self.refusals.push(kept);
+        // TODO(cold): keep the refusal through the central cold module.
+        self.refusals.push(why.to_string());
     }
 
     fn wake(&self, waiters: &[Ticket]) {

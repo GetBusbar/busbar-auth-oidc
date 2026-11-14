@@ -39,6 +39,7 @@ impl KeyMaterial {
     /// problem becomes [`KeyMaterial::Unusable`] so it surfaces at verify time with an exact
     /// message (a P-256 key whose `x`/`y` are not 32 bytes is `Unusable` too).
     fn from_jwk(jwk: &Jwk) -> Self {
+        // TODO(cold): word the deferred key errors through the central cold module.
         match jwk.kty.as_str() {
             "RSA" => {
                 let n = match b64(jwk.n.as_deref(), "RSA modulus n") {
@@ -52,8 +53,7 @@ impl KeyMaterial {
                 Self::Rsa { n, e }
             }
             "EC" => {
-                // The x coordinate; grown in place into the SEC1 point below.
-                let mut point = match b64(jwk.x.as_deref(), "EC coordinate x") {
+                let x = match b64(jwk.x.as_deref(), "EC coordinate x") {
                     Ok(v) => v,
                     Err(e) => return Self::Unusable(e),
                 };
@@ -62,51 +62,34 @@ impl KeyMaterial {
                     Err(e) => return Self::Unusable(e),
                 };
                 // RFC 7518 sections 6.2.1.2 and 6.2.1.3: each P-256 coordinate is exactly 32 octets.
-                if jwk.crv.as_deref() == Some("P-256") && (point.len() != 32 || y.len() != 32) {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the deferred error text is built only for a malformed key"
-                    )]
+                if jwk.crv.as_deref() == Some("P-256") && (x.len() != 32 || y.len() != 32) {
                     return Self::Unusable(
                         "JWKS key EC coordinates x and y must each be 32 bytes for P-256"
                             .to_string(),
                     );
                 }
 
-                point.insert(0, 0x04);
+                let mut point = Vec::with_capacity(1 + x.len() + y.len());
+                point.push(0x04);
+                point.extend_from_slice(&x);
                 point.extend_from_slice(&y);
                 Self::Ec { point }
             }
-            other => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the deferred error text is built only for an unsupported key"
-                )]
-                let why = format!("JWKS key has unsupported kty {}", crate::untrusted(other));
-                Self::Unusable(why)
-            }
+            other => Self::Unusable(format!(
+                "JWKS key has unsupported kty {}",
+                crate::untrusted(other)
+            )),
         }
     }
 }
 
 /// base64url-decode a required JWK field, with a naming error on absence/format.
 fn b64(field: Option<&str>, what: &str) -> Result<Vec<u8>, String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the naming error is built only for a malformed field"
-    )]
+    // TODO(cold): word the key refusals through the central cold module.
     let s = field.ok_or_else(|| format!("JWKS key missing {what}"))?;
-    match URL_SAFE_NO_PAD.decode(s) {
-        Ok(bytes) => Ok(bytes),
-        Err(_) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the naming error is built only for a malformed field"
-            )]
-            let why = format!("JWKS key {what} is not base64url");
-            Err(why)
-        }
-    }
+    URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|_| format!("JWKS key {what} is not base64url"))
 }
 
 /// One JSON Web Key, the subset busbar's supported algorithms need. Unknown fields are ignored
@@ -217,18 +200,14 @@ impl JwkSet {
     /// no keys is authoritative: the provider may have withdrawn every signing key. A nonempty
     /// document whose entries are all malformed is still an error.
     pub fn parse(body: &str) -> Result<Self, String> {
+        // TODO(cold): word these document refusals through the central cold module.
         if !crate::is_json_object(body.as_bytes()) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for a malformed document"
-            )]
             return Err("invalid JWKS document: it is not a JSON object (RFC 7517 §5)".to_string());
         }
         let raw: RawSet = serde_json::from_str(body).map_err(
             busbar_contract::abi::sdk::auth_kit::json_error("invalid JWKS document"),
         )?;
         let entries = raw.keys.len();
-        // busbar:expect(bp::fresh_buffer, reason = "config: the key list is built once per fetched JWKS document, never per request")
         let mut keys = Vec::with_capacity(entries);
         for entry in &raw.keys {
             if !crate::is_json_object(entry.get().as_bytes()) {
@@ -248,10 +227,6 @@ impl JwkSet {
             );
         }
         if set.keys.is_empty() && entries > 0 {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for a document with no usable key"
-            )]
             return Err(format!(
                 "JWKS document contains no keys this verifier can use (all {entries} entries were \
                  skipped); refusing to replace the cached key set with an empty one"

@@ -153,20 +153,15 @@ impl State {
 
     /// Both orders, rebuilt from the entries alone.
     fn rebuild(&mut self) {
-        // Both rebuilt in the buffers they already hold.
-        let mut order = std::mem::take(&mut self.order);
-        order.clear();
-        order.extend(self.entries.iter().map(|(k, e)| (e.inserted, *k)));
-        order.make_contiguous().sort_unstable();
-        self.order = order;
-        let mut expiry = std::mem::take(&mut self.expiry).into_vec();
-        expiry.clear();
-        expiry.extend(
-            self.entries
-                .iter()
-                .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k))),
-        );
-        self.expiry = BinaryHeap::from(expiry);
+        let mut order: Vec<(u64, [u8; 32])> =
+            self.entries.iter().map(|(k, e)| (e.inserted, *k)).collect();
+        order.sort_unstable();
+        self.expiry = self
+            .entries
+            .iter()
+            .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k)))
+            .collect();
+        self.order = order.into();
     }
 
     /// Hold `entry` under `key`, recorded in both orders.
@@ -339,11 +334,7 @@ impl VerdictCache {
         }
         let mut state = self.lock();
         let before = state.entries.len();
-        // The tick's expiry: the entries still held move into a map sized for them alone.
-        let held = std::mem::take(&mut state.entries);
-        state
-            .entries
-            .extend(held.into_iter().filter(|(_, e)| e.held_until > now));
+        state.entries.retain(|_, e| e.held_until > now);
         let swept = before - state.entries.len();
         if swept == 0 {
             return 0;
@@ -358,8 +349,6 @@ impl VerdictCache {
         } else {
             state.entries.shrink_to_fit();
             state.rebuild();
-            state.order.shrink_to_fit();
-            state.expiry.shrink_to_fit();
         }
         swept
     }

@@ -19,7 +19,7 @@ fn reference(body: &str) -> [Option<String>; 3] {
 
 fn read(body: &str) -> [Option<String>; 3] {
     let r = TokenResponse::parse(body).expect("a well-formed token response parses");
-    [&r.id_token, &r._access_token, &r._refresh_token].map(|t| t.as_deref().cloned())
+    [&r.id_token, &r.access_token, &r.refresh_token].map(|t| t.as_deref().cloned())
 }
 
 #[test]

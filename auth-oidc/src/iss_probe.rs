@@ -175,12 +175,7 @@ impl<'de> Visitor<'de> for IssValue {
         Ok(Some(Cow::Borrowed(s)))
     }
     fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: only an issuer the payload escapes is copied out, an iss no conforming issuer mints escaped"
-        )]
-        let iss = s.to_owned();
-        Ok(Some(Cow::Owned(iss)))
+        Ok(Some(Cow::Owned(s.to_owned())))
     }
     fn visit_string<E>(self, s: String) -> Result<Self::Value, E> {
         Ok(Some(Cow::Owned(s)))

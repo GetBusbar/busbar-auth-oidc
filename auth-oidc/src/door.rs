@@ -173,10 +173,6 @@ fn fresh(at: u64, now: u64) -> bool {
 
 /// Drop every kept answer older than [`REACHED_TTL`] at `now`.
 fn expire(map: &mut HashMap<Ticket, Reached>, now: u64) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the sweep runs only when a login answer did not fit the host's buffer and is held for its one re-call"
-    )]
     map.retain(|_, r| fresh(r.at, now));
 }
 
@@ -213,24 +209,19 @@ fn wait_until(
 
 /// The words of an op that cannot arm its backstop wake ([`wait_until`]).
 fn cannot_wait(e: &ConnFailure) -> Refusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for an op that cannot arm its backstop wake"
-    )]
-    let words = format!("oidc: cannot wait for the fetch another call is making: {e}");
-    Refusal::failed(words)
+    // TODO(cold): word the refusal through the central cold module.
+    Refusal::failed(format!(
+        "oidc: cannot wait for the fetch another call is making: {e}"
+    ))
 }
 
 /// The client secret `secrets` lends: its first entry, an empty one being none (the host lends an
 /// empty entry for a provider with no `browser_login.client_secret`).
 fn lent_secret(secrets: &[&[u8]]) -> Option<Cred> {
-    let lent = secrets.first().filter(|s| !s.is_empty());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the lent secret is copied into its wiped holder once, when the instance opens"
-    )]
-    let secret = lent.map(|s| Cred::captured(Zeroizing::new(s.to_vec())));
-    secret
+    secrets
+        .first()
+        .filter(|s| !s.is_empty())
+        .map(|s| Cred::captured(Zeroizing::new(s.to_vec())))
 }
 
 /// One opened module: what `open` built from one settings blob and its lent secrets.
@@ -250,15 +241,10 @@ impl Opened {
         if secret.as_ref().is_some_and(|s| !s.is_text()) {
             return Err(Refusal::failed("secrets: `client_secret` is not UTF-8"));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the settings are kept, as bytes, once when the instance opens"
-        )]
-        let settings = settings.to_vec();
         Ok(Self {
             module,
             secret,
-            settings,
+            settings: settings.to_vec(),
         })
     }
 
@@ -313,14 +299,11 @@ impl Opened {
                 Ok(LoginOutcome::Identify(p)) => Login::Identity(p),
 
                 Ok(LoginOutcome::Reject) => Login::Bad,
-                Ok(LoginOutcome::Outage { retry_after_secs }) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the outage text is built only when the identity provider is unavailable"
-                    )]
-                    let why = "the identity provider is unavailable".to_string();
-                    Login::Outage(why, retry_after_secs.or_else(|| io.retry_after_secs()))
-                }
+                // TODO(cold): word the outage through the central cold module.
+                Ok(LoginOutcome::Outage { retry_after_secs }) => Login::Outage(
+                    "the identity provider is unavailable".to_string(),
+                    retry_after_secs.or_else(|| io.retry_after_secs()),
+                ),
                 Ok(LoginOutcome::SecurityCheckFailed) => Login::SecurityCheck,
                 Ok(
                     LoginOutcome::Authorize(_)
@@ -356,15 +339,7 @@ impl Reached {
     /// Whether it was kept for the callback naming `state` and `code`: both compared in constant
     /// time, and both always compared.
     fn serves(&self, state: &[u8], code: &[u8]) -> bool {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the held answer is compared only on the re-call of a short login answer"
-        )]
         let state = self.state == cred::Held::new(state.to_vec());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the held answer is compared only on the re-call of a short login answer"
-        )]
         let code = self.code == cred::Held::new(code.to_vec());
         state & code
     }
@@ -439,18 +414,18 @@ fn hold_short_login(
             },
         );
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the answer did not fit the host's buffer, so the callback's state and code are kept for its one re-call"
-    )]
-    let held = Reached {
-        at: now,
-        state: cred::Held::new(short.state.to_vec()),
-        code: cred::Held::new(short.code.to_vec()),
-        principal: short.principal,
-    };
     let mut reached = oidc.reached.lock().unwrap_or_else(PoisonError::into_inner);
-    keep(&mut reached, REACHED_MAX, ticket, held);
+    keep(
+        &mut reached,
+        REACHED_MAX,
+        ticket,
+        Reached {
+            at: now,
+            state: cred::Held::new(short.state.to_vec()),
+            code: cred::Held::new(short.code.to_vec()),
+            principal: short.principal,
+        },
+    );
     Ok(marker)
 }
 
@@ -1095,10 +1070,6 @@ fn verify_answer(
         .verified
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the sweep runs only when a verify answer did not fit the host's buffer and is held for its one re-call"
-    )]
     verified.retain(|_, v| fresh(v.at, now));
     if verified.len() >= REACHED_MAX || verified.contains_key(&key) {
         out.set(|o| &o.needed_bytes, 0);
@@ -1108,10 +1079,6 @@ fn verify_answer(
     }
     // Reserve under the bound, but never call lease code while holding this map's lock:
     // releasing the lease invokes ReleaseVerify, which takes the same lock.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the answer did not fit the host's buffer, so the credential is kept, wiped, for its one re-call"
-    )]
     verified.insert(
         key,
         Verified {
@@ -1200,10 +1167,6 @@ impl SafeSlot for Verify {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(now) = now {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the sweep runs only on the re-call of a short verify answer"
-                    )]
                     verified.retain(|_, v| fresh(v.at, now));
                 }
                 let key = if instance.ticket().is_none() {

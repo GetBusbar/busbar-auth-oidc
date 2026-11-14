@@ -22,15 +22,10 @@ use crate::OidcConfig;
 
 /// Where the discovery document of `cfg`'s issuer is served.
 pub fn discovery_url(cfg: &OidcConfig) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the url is built once per instance from the configured issuer, on its first fetch, and kept"
-    )]
-    let url = format!(
+    format!(
         "{}/.well-known/openid-configuration",
         cfg.issuer.trim_end_matches('/')
-    );
-    url
+    )
 }
 
 /// One member of the discovery document, as far as this module reads it.
@@ -54,7 +49,7 @@ impl<'de> Deserialize<'de> for Member {
                 f.write_str("any JSON value")
             }
             fn visit_str<E>(self, v: &str) -> Result<Member, E> {
-                Ok(Member::Text(v.into()))
+                Ok(Member::Text(v.to_owned()))
             }
             fn visit_string<E>(self, v: String) -> Result<Member, E> {
                 Ok(Member::Text(v))
@@ -140,10 +135,7 @@ pub fn check_document(
     fetched: Result<String, String>,
 ) -> Result<DiscoveryDoc, String> {
     let url = &crate::fetch::shown(url);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is built only for a failed fetch"
-    )]
+    // TODO(cold): word these discovery refusals through the central cold module.
     let body = fetched.map_err(|e| {
         format!(
             "OIDC discovery fetch failed ({url}): {e}; configure the required endpoints explicitly"
@@ -162,40 +154,21 @@ pub fn check_document(
     match &doc.issuer {
         Member::Text(doc_issuer) if *doc_issuer == cfg.issuer => {
             if cfg.jwks_url.is_none() && !matches!(doc.jwks_uri, Member::Text(_)) {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal text is built only for a refused document"
-                )]
-                let refused = format!(
+                return Err(format!(
                     "OIDC discovery document names no jwks_uri ({url}); configure jwks_url explicitly"
-                );
-                return Err(refused);
+                ));
             }
             Ok(doc)
         }
-        Member::Text(other) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for a refused document"
-            )]
-            let refused = format!(
-                "OIDC discovery document's issuer '{}' does not match the configured issuer '{}' \
-                 ({url}); refusing to trust its endpoints",
-                crate::untrusted(other),
-                cfg.issuer
-            );
-            Err(refused)
-        }
-        Member::Absent | Member::Other => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for a refused document"
-            )]
-            let refused = format!(
-                "OIDC discovery document has no 'issuer' ({url}); refusing to trust its endpoints"
-            );
-            Err(refused)
-        }
+        Member::Text(other) => Err(format!(
+            "OIDC discovery document's issuer '{}' does not match the configured issuer '{}' \
+             ({url}); refusing to trust its endpoints",
+            crate::untrusted(other),
+            cfg.issuer
+        )),
+        Member::Absent | Member::Other => Err(format!(
+            "OIDC discovery document has no 'issuer' ({url}); refusing to trust its endpoints"
+        )),
     }
 }
 
