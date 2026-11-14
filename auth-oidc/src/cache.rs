@@ -156,15 +156,7 @@ impl JwksCache {
         };
 
         let Some(set) = keys else {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the outage message is formatted only when no key set can be had"
-            )]
-            return Step::Ready(Err(KeyError::Unavailable(format!(
-                "no JWKS has been fetched from {} yet (the last fetch attempt failed and the \
-                 refetch rate limit is holding off the next one); cannot verify any token",
-                crate::fetch::shown(url)
-            ))));
+            return Step::Ready(Err(KeyError::Unavailable(crate::cold::no_jwks_yet(url))));
         };
 
         if let Some(result) = Self::try_all(&set, kid, alg, &f) {
@@ -241,38 +233,16 @@ impl JwksCache {
         if let Some(result) = keys.and_then(|set| Self::try_all(set, kid, alg, f)) {
             return result.map_err(KeyError::Mismatch);
         }
-        // TODO(cold): word these key refusals through the central cold module.
         if self.lock().failing {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the outage message is formatted only when the latest fetch failed"
-            )]
-            return Err(KeyError::Unavailable(format!(
-                "no cached JWKS key matches the token's kid '{}' and the latest fetch of the key \
-                 set from {} failed, so the token cannot be judged",
-                crate::untrusted(kid),
-                crate::fetch::shown(url)
+            return Err(KeyError::Unavailable(crate::cold::latest_fetch_failed(
+                kid, url,
             )));
         }
 
         if kid.is_empty() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the mismatch message is built only for a refused token"
-            )]
-            return Err(KeyError::Mismatch(
-                "the token has no kid and the JWKS does not select exactly one usable signing key"
-                    .to_string(),
-            ));
+            return Err(KeyError::Mismatch(crate::cold::token_has_no_kid()));
         }
-        #[expect(clippy::disallowed_methods, reason = "error: the mismatch message is built only for a refused token")]
-        let unknown = format!(
-            "no JWKS key matches the token's kid '{}' (a rotation refetch is bounded by \
-             jwks_min_refetch_secs, so the key set may not have been refetched for this token); the \
-             signing key is unknown to the provider's key set",
-            crate::untrusted(kid)
-        );
-        Err(KeyError::Mismatch(unknown))
+        Err(KeyError::Mismatch(crate::cold::unknown_kid(kid)))
     }
 
     /// Try `f` against every key in `set` selected for `kid` and `alg` ([`JwkSet::select`]),
@@ -464,18 +434,7 @@ impl JwksCache {
         now: Instant,
     ) -> Result<Option<Arc<JwkSet>>, String> {
         if self.past_ceiling(inner, now) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the ceiling message is formatted only when the key set is refused"
-            )]
-            let past = format!(
-                "cached JWKS from {} is past the absolute staleness ceiling ({:?}) while every \
-                 refetch attempt is failing or rate-limited; refusing to verify against a key set \
-                 the provider may have rotated out because it was compromised",
-                crate::fetch::shown(url),
-                self.max_stale
-            );
-            Err(past)
+            Err(crate::cold::past_ceiling(url, self.max_stale))
         } else {
             Ok(inner.keys.clone())
         }

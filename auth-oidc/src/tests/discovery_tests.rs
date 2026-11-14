@@ -453,7 +453,7 @@ fn an_op_with_its_own_exchange_in_flight_is_not_made_to_refetch_discovery() {
 #[test]
 fn a_document_without_a_usable_jwks_uri_is_refused_unless_jwks_url_is_configured() {
     let bare = serde_json::json!({ "issuer": ISSUER }).to_string();
-    let url = discovery_url(&cfg(None));
+    let url = cfg(None).discovery_url();
     let err = check_document(&cfg(None), &url, Ok(bare.clone())).expect_err("no jwks_uri");
     assert!(err.contains("no jwks_uri"), "{err}");
     let numeric = serde_json::json!({ "issuer": ISSUER, "jwks_uri": 5 }).to_string();

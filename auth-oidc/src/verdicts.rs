@@ -153,14 +153,9 @@ impl State {
 
     /// Both orders, rebuilt from the entries alone.
     fn rebuild(&mut self) {
-        let order: std::collections::BTreeSet<(u64, [u8; 32])> =
-            self.entries.iter().map(|(k, e)| (e.inserted, *k)).collect();
-        self.expiry = self
-            .entries
-            .iter()
-            .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k)))
-            .collect();
-        self.order = order.into_iter().collect();
+        let (order, expiry) = crate::cold::orders(&self.entries, |e| e.inserted, |e| e.expires_at);
+        self.order = order;
+        self.expiry = expiry;
     }
 
     /// Hold `entry` under `key`, recorded in both orders.
@@ -339,7 +334,7 @@ impl VerdictCache {
         }
         let mut state = self.lock();
         let before = state.entries.len();
-        state.entries.retain(|_, e| e.held_until > now);
+        crate::cold::retain_where(&mut state.entries, |_, e| e.held_until > now);
         let swept = before - state.entries.len();
         if swept == 0 {
             return 0;

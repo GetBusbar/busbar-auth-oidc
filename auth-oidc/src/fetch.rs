@@ -3,7 +3,6 @@
 
 //! The module's way out, through the host (no plugin opens a socket, dials, binds or does TLS).
 
-use std::fmt::Display;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -184,32 +183,7 @@ fn host_is_loopback(host: &str) -> bool {
 /// The words every refused IdP destination starts with: what the door finds a refusal by.
 pub const REFUSED: &str = "oidc: IdP destination refused";
 
-// TODO(cold): word the refusals and failure texts below through the central cold module.
-
-/// THE REFUSAL'S WORDS: the fixed prefix, the URL's host and the rule. Never the URL's path or query
-/// (a discovered URL is remote input, and a URL may carry a tenant or a token in either).
-pub fn refusal(host: &str, rule: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is built only for a refused destination"
-    )]
-    let words = format!("{REFUSED}: host '{}' {rule}", crate::untrusted(host));
-    words
-}
-
-/// The host `url` names, as the URL client reads it (brackets kept on an IPv6 literal); `?` when it
-/// names none.
-pub fn host_of(url: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the host is copied out only to word a refusal"
-    )]
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "?".to_string());
-    host
-}
+pub use crate::cold::{failed, host_of, refusal, shown};
 
 /// The rule the destination guard holds an IdP dial to, as a refusal names it.
 const GUARD_RULE: &str = "was refused by the destination guard: an identity provider on a \
@@ -222,45 +196,6 @@ pub fn guard_refusal(url: &str) -> String {
     refusal(&host_of(url), GUARD_RULE)
 }
 
-/// `url` as an error or a log line names it: userinfo removed, then the existing untrusted-string
-/// display policy escapes and caps it.
-pub fn shown(url: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the url is copied out only to word an error or a log line"
-    )]
-    let scrubbed = match url::Url::parse(url) {
-        Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
-            let _ = u.set_username("");
-            let _ = u.set_password(None);
-            u.to_string()
-        }
-        Ok(_) => url.to_string(),
-
-        Err(_) => match url.split_once("://") {
-            Some((scheme, rest)) => {
-                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                match rest[..end].rfind('@') {
-                    Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-                    None => url.to_string(),
-                }
-            }
-            None => url.to_string(),
-        },
-    };
-    crate::untrusted(&scrubbed)
-}
-
-/// A request to `url` that got no answer: a fixed prefix, then why.
-pub fn failed(url: &str, why: impl Display) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a request that got no answer"
-    )]
-    let words = format!("request to {} failed: {why}", shown(url));
-    words
-}
-
 /// A GET's answer as the document it carries: a non-2xx status is refused naming the status as
 /// the HTTP client prints it (`404 Not Found`), then the body is capped to
 /// the JWKS reply limit.
@@ -271,37 +206,9 @@ pub fn document(url: &str, status: u16, body: Vec<u8>) -> Result<String, String>
 
 fn document_for(need: u32, url: &str, status: u16, body: Vec<u8>) -> Result<String, String> {
     if !(200..300).contains(&status) {
-        return Err(refused_status(url, status));
+        return Err(crate::cold::refused_status(url, status));
     }
     capped_for(need, url, body, reply_cap(need))
-}
-
-/// The text for a non-2xx `status` from `url`.
-fn refused_status(url: &str, status: u16) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a refused status"
-    )]
-    let words = {
-        let shown = http::StatusCode::from_u16(status)
-            .map_or_else(|_| status.to_string(), |s| s.to_string());
-        format!("{} returned HTTP {shown}", self::shown(url))
-    };
-    words
-}
-
-/// The text for a body past `cap` bytes.
-fn over_cap(need: u32, url: &str, cap: usize) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for an over-cap body"
-    )]
-    let words = format!(
-        "{} {} body exceeds the {cap}-byte cap",
-        shown(url),
-        body_name(need)
-    );
-    words
 }
 
 fn body_name(need: u32) -> &'static str {
@@ -312,36 +219,26 @@ fn body_name(need: u32) -> &'static str {
     }
 }
 
-/// The text for a body that is not UTF-8.
-fn not_utf8(need: u32, url: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a body that is not UTF-8"
-    )]
-    let words = format!("{} {} body is not UTF-8", shown(url), body_name(need));
-    words
-}
-
 /// `body` as text, refusing anything over `cap` bytes or not UTF-8.
 fn capped_for(need: u32, url: &str, body: Vec<u8>, cap: usize) -> Result<String, String> {
     if need == NEED_TOKEN {
         let mut body = zeroize::Zeroizing::new(body);
         if body.len() > cap {
-            return Err(over_cap(need, url, cap));
+            return Err(crate::cold::over_cap(body_name(need), url, cap));
         }
         // The text is the held buffer itself, moved out: no second copy of the token is made.
         return match String::from_utf8(std::mem::take(&mut *body)) {
             Ok(text) => Ok(text),
             Err(refused) => {
                 drop(zeroize::Zeroizing::new(refused.into_bytes()));
-                Err(not_utf8(need, url))
+                Err(crate::cold::not_utf8(body_name(need), url))
             }
         };
     }
     if body.len() > cap {
-        return Err(over_cap(need, url, cap));
+        return Err(crate::cold::over_cap(body_name(need), url, cap));
     }
-    String::from_utf8(body).map_err(|_| not_utf8(need, url))
+    String::from_utf8(body).map_err(|_| crate::cold::not_utf8(body_name(need), url))
 }
 
 /// What an in-flight exchange is matched to its url by: the url's hash under the process's one
@@ -417,13 +314,9 @@ pub fn get_request(url: &url::Url) -> Request {
 /// sealed client secret written there and nowhere else, wiped with the request), the form's
 /// content-type then the client's `accept`.
 pub fn post_exchange(url: &url::Url, form: &FormBody) -> Result<Exchange, ConnFailure> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for a form that cannot be encoded"
-    )]
     let body = form
         .encoded()
-        .map_err(|e| ConnFailure::Failed(e.to_string()))?;
+        .map_err(|e| ConnFailure::Failed(crate::cold::text_of(&e)))?;
     let request = Request {
         method: owned(b"POST"),
         target: head_target(url),
@@ -642,8 +535,10 @@ impl<'h> HostIo<'h> {
                                 .head_status()
                                 .filter(|s| need != NEED_TOKEN && !(200..300).contains(s))
                             {
-                                Some(status) => refused_status(url, status),
-                                None => over_cap(need, url, reply_cap(need)),
+                                Some(status) => crate::cold::refused_status(url, status),
+                                None => {
+                                    crate::cold::over_cap(body_name(need), url, reply_cap(need))
+                                }
                             }
                         }
                         e => failed(url, e),
@@ -672,12 +567,7 @@ impl Fetch for HostIo<'_> {
     }
 
     fn refused(&mut self, why: &str) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal is kept, as text, only for a refused destination"
-        )]
-        let kept = why.to_string();
-        self.refusals.push(kept);
+        self.refusals.push(crate::cold::text_of(&why));
     }
 
     fn wake(&self, waiters: &[Ticket]) {

@@ -14,7 +14,9 @@
 #![deny(missing_docs)]
 
 use busbar_contract::abi::sdk::cred::{Cred, FormBody};
-use busbar_contract::auth::{AuthVerdict, BeginLogin, LoginHttpResponse, LoginOutcome, Principal};
+#[cfg(test)]
+use busbar_contract::auth::BeginLogin;
+use busbar_contract::auth::{AuthVerdict, LoginHttpResponse, LoginOutcome, Principal};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -161,6 +163,7 @@ mod open;
 pub(crate) mod stripes;
 mod token_response;
 // busbar:request-path
+mod cold;
 #[cfg_attr(
     not(test),
     deny(
@@ -262,6 +265,17 @@ pub(crate) struct OidcConfig {
     /// fails closed.
     #[serde(default)]
     pub token_endpoint: Option<String>,
+}
+
+impl OidcConfig {
+    /// Where the discovery document of this issuer is served. Built once per instance, from the
+    /// configured issuer, when the document is first fetched.
+    pub(crate) fn discovery_url(&self) -> String {
+        format!(
+            "{}/.well-known/openid-configuration",
+            self.issuer.trim_end_matches('/')
+        )
+    }
 }
 
 /// The prefix of every principal id this module issues, ahead of the issuer namespace.
@@ -1021,6 +1035,7 @@ impl OidcModule {
     /// Start browser login: the CORE has already minted PKCE `state`/`code_challenge` and the
     /// `nonce`; answer the IdP authorize URL to redirect to. Fails closed (`Reject`) when no
     /// `authorization_endpoint` is configured or discovered.
+    #[cfg(test)]
     pub fn begin_login(
         &self,
         req: &BeginLogin,

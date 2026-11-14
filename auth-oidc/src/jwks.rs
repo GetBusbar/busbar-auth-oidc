@@ -39,7 +39,6 @@ impl KeyMaterial {
     /// problem becomes [`KeyMaterial::Unusable`] so it surfaces at verify time with an exact
     /// message (a P-256 key whose `x`/`y` are not 32 bytes is `Unusable` too).
     fn from_jwk(jwk: &Jwk) -> Self {
-        // TODO(cold): word the deferred key errors through the central cold module.
         match jwk.kty.as_str() {
             "RSA" => {
                 let n = match b64(jwk.n.as_deref(), "RSA modulus n") {
@@ -64,49 +63,24 @@ impl KeyMaterial {
                 };
                 // RFC 7518 sections 6.2.1.2 and 6.2.1.3: each P-256 coordinate is exactly 32 octets.
                 if jwk.crv.as_deref() == Some("P-256") && (point.len() != 32 || y.len() != 32) {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the deferred error text is built only for a malformed key"
-                    )]
-                    return Self::Unusable(
-                        "JWKS key EC coordinates x and y must each be 32 bytes for P-256"
-                            .to_string(),
-                    );
+                    return Self::Unusable(crate::cold::ec_coordinates());
                 }
 
                 point.insert(0, 0x04);
                 point.extend_from_slice(&y);
                 Self::Ec { point }
             }
-            other => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the deferred error text is built only for an unsupported key"
-                )]
-                let why = format!("JWKS key has unsupported kty {}", crate::untrusted(other));
-                Self::Unusable(why)
-            }
+            other => Self::Unusable(crate::cold::unsupported_kty(other)),
         }
     }
 }
 
 /// base64url-decode a required JWK field, with a naming error on absence/format.
 fn b64(field: Option<&str>, what: &str) -> Result<Vec<u8>, String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the naming error is built only for a malformed field"
-    )]
-    let s = field.ok_or_else(|| format!("JWKS key missing {what}"))?;
+    let s = field.ok_or_else(|| crate::cold::jwk_missing(what))?;
     match URL_SAFE_NO_PAD.decode(s) {
         Ok(bytes) => Ok(bytes),
-        Err(_) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the naming error is built only for a malformed field"
-            )]
-            let why = format!("JWKS key {what} is not base64url");
-            Err(why)
-        }
+        Err(_) => Err(crate::cold::jwk_not_base64(what)),
     }
 }
 
@@ -218,29 +192,22 @@ impl JwkSet {
     /// no keys is authoritative: the provider may have withdrawn every signing key. A nonempty
     /// document whose entries are all malformed is still an error.
     pub fn parse(body: &str) -> Result<Self, String> {
-        // TODO(cold): word these document refusals through the central cold module.
         if !crate::is_json_object(body.as_bytes()) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for a malformed document"
-            )]
-            return Err("invalid JWKS document: it is not a JSON object (RFC 7517 §5)".to_string());
+            return Err(crate::cold::jwks_not_object());
         }
         let raw: RawSet = serde_json::from_str(body).map_err(
             busbar_contract::abi::sdk::auth_kit::json_error("invalid JWKS document"),
         )?;
         let entries = raw.keys.len();
-        // busbar:expect(bp::fresh_buffer, reason = "config: the key list is built once per fetched JWKS document, never per request")
-        let mut keys = Vec::with_capacity(entries);
+        let mut set = Self::with_capacity(entries);
         for entry in &raw.keys {
             if !crate::is_json_object(entry.get().as_bytes()) {
                 continue;
             }
             if let Ok(key) = serde_json::from_str::<Jwk>(entry.get()) {
-                keys.push(key);
+                set.add(key);
             }
         }
-        let set = Self::indexed(keys);
         let skipped = entries - set.keys.len();
         if skipped > 0 {
             tracing::warn!(
@@ -250,44 +217,39 @@ impl JwkSet {
             );
         }
         if set.keys.is_empty() && entries > 0 {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text is built only for a document with no usable key"
-            )]
-            return Err(format!(
-                "JWKS document contains no keys this verifier can use (all {entries} entries were \
-                 skipped); refusing to replace the cached key set with an empty one"
-            ));
+            return Err(crate::cold::jwks_no_usable_keys(entries));
         }
         Ok(set)
     }
 
-    /// `keys` with the lookups a verify needs built once, here, so a request never scans the set:
-    /// the keys under the hash of their kid, and the one key that signs each accepted alg.
-    fn indexed(keys: Vec<Jwk>) -> Self {
-        let hasher = foldhash::fast::RandomState::default();
-        let mut by_kid: foldhash::HashMap<u64, Vec<u32>> = foldhash::HashMap::default();
-        let mut solo = [Solo::None, Solo::None];
-        for (at, key) in (0_u32..).zip(&keys) {
-            by_kid
-                .entry(hasher.hash_one(kid_of(key)))
-                .or_default()
-                .push(at);
-            for (slot, alg) in solo.iter_mut().zip(ACCEPTED) {
-                if key.signs(alg) {
-                    *slot = match slot {
-                        Solo::None => Solo::One([at]),
-                        Solo::One(_) | Solo::Many => Solo::Many,
-                    };
-                }
+    /// An empty set with room for `capacity` keys, to be filled by [`Self::add`], which builds the
+    /// lookups a verify needs, here and once per document, so a request never scans the set: the
+    /// keys under the hash of their kid, and the one key that signs each accepted alg.
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            keys: Vec::with_capacity(capacity),
+            hasher: foldhash::fast::RandomState::default(),
+            by_kid: foldhash::HashMap::default(),
+            solo: [Solo::None, Solo::None],
+        }
+    }
+
+    /// Hold `key`, indexed under the hash of its kid and as the sole signer of each alg it signs.
+    fn add(&mut self, key: Jwk) {
+        let at = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
+        self.by_kid
+            .entry(self.hasher.hash_one(kid_of(&key)))
+            .or_default()
+            .push(at);
+        for (slot, alg) in self.solo.iter_mut().zip(ACCEPTED) {
+            if key.signs(alg) {
+                *slot = match slot {
+                    Solo::None => Solo::One([at]),
+                    Solo::One(_) | Solo::Many => Solo::Many,
+                };
             }
         }
-        Self {
-            keys,
-            hasher,
-            by_kid,
-            solo,
-        }
+        self.keys.push(key);
     }
 
     /// The keys a token naming `kid`, signed with `alg`, is tried against: every key whose `kid`
