@@ -14,7 +14,9 @@
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -43,12 +45,15 @@ use busbar_contract::abi::sdk::door::{abi_str, alias, statement, AbiIn, AbiOut};
 use busbar_contract::abi::sdk::lent::HostBuf;
 use busbar_contract::abi::sdk::life::{Counted, Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
-use busbar_contract::auth::{AuthVerdict, BeginLogin, LoginHttpResponse, LoginOutcome, Principal};
+#[cfg(test)]
+use busbar_contract::auth::AuthVerdict;
+use busbar_contract::auth::{BeginLogin, LoginHttpResponse, LoginOutcome, Principal};
 use zeroize::Zeroizing;
 
 use crate::fetch::{Fetch, HostIo, IoState, NEEDS};
 use crate::flight::FLIGHT_MAX;
 use crate::open::{config, module};
+use crate::stripes::Striped;
 use crate::{OidcModule, Step};
 
 /// The plugin's name: the manifest name its release packs it under.
@@ -479,7 +484,74 @@ enum VerifyKey {
     // The marker's allocation stays alive under both the result and its release guard.
     Ticketless(usize),
 }
-type VerifiedMap = Mutex<HashMap<VerifyKey, Verified>>;
+type VerifiedMap = Hinted<HashMap<VerifyKey, Verified>>;
+
+/// A MAP WHOSE EMPTINESS IS READ WITHOUT ITS LOCK: every guard records, as it is released,
+/// whether it left the map empty. A fresh verify asks whether a SHORT answer is held for its
+/// ticket, and almost never is; with nothing held anywhere it takes no lock and writes no shared
+/// line. A ticket's entry is inserted only by an earlier call on that ticket, which answered
+/// SHORT before the host called again, so the later call reads a record no older than the
+/// insert: an empty record means its ticket holds nothing.
+struct Hinted<T> {
+    map: Mutex<T>,
+    occupied: AtomicBool,
+}
+
+/// A held [`Hinted`] map; releasing it records whether it is empty.
+struct HintedGuard<'a, T> {
+    guard: MutexGuard<'a, HashMap<VerifyKey, T>>,
+    occupied: &'a AtomicBool,
+}
+
+impl<T> Default for Hinted<HashMap<VerifyKey, T>> {
+    fn default() -> Self {
+        Self {
+            map: Mutex::default(),
+            occupied: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<T> Hinted<HashMap<VerifyKey, T>> {
+    /// The map, locked (as [`Mutex::lock`]).
+    fn lock(&self) -> LockResult<HintedGuard<'_, T>> {
+        let occupied = &self.occupied;
+        match self.map.lock() {
+            Ok(guard) => Ok(HintedGuard { guard, occupied }),
+            Err(poisoned) => Err(PoisonError::new(HintedGuard {
+                guard: poisoned.into_inner(),
+                occupied,
+            })),
+        }
+    }
+
+    /// The last guard released left the map empty.
+    fn surely_empty(&self) -> bool {
+        !self.occupied.load(Ordering::Acquire)
+    }
+}
+
+impl<T> Deref for HintedGuard<'_, T> {
+    type Target = HashMap<VerifyKey, T>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for HintedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for HintedGuard<'_, T> {
+    fn drop(&mut self) {
+        // Stored while the lock is still held (the guard field drops after this body), so the
+        // records follow the lock's order.
+        self.occupied
+            .store(!self.guard.is_empty(), Ordering::Release);
+    }
+}
 
 struct ReleaseVerify {
     key: VerifyKey,
@@ -509,7 +581,9 @@ impl Drop for ReleaseVerify {
 /// THE INSTANCE: the opened module (replaced whole by a `refresh` with new settings) and the
 /// identities kept for a short-buffer re-call.
 pub struct Oidc {
-    now: RwLock<Arc<Opened>>,
+    /// The opened module, one copy per thread stripe: every verify reads it, only `refresh`
+    /// replaces it.
+    now: Striped<Arc<Opened>>,
     reached: Arc<ReachedMap>,
     verified: Arc<VerifiedMap>,
     login_cursors: Arc<LoginCursors>,
@@ -576,10 +650,7 @@ impl Oidc {
     }
 
     fn now(&self) -> Arc<Opened> {
-        self.now
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        Arc::clone(&self.now.read())
     }
 
     /// The tick's refresh ahead of the TTL on `opened`, over `host`'s connector on the driver
@@ -636,7 +707,7 @@ impl Life for Oidc {
 
     fn open(settings: &[u8], secrets: &[&[u8]], _generation: u64) -> Result<Self, Refusal> {
         Ok(Self {
-            now: RwLock::new(Arc::new(Opened::new(settings, secrets)?)),
+            now: Striped::new(Arc::new(Opened::new(settings, secrets)?)),
             reached: Arc::default(),
             verified: Arc::default(),
             login_cursors: Arc::default(),
@@ -677,7 +748,7 @@ impl Life for Oidc {
         let driving = {
             let mut driver = self.driving.lock().unwrap_or_else(PoisonError::into_inner);
             match reopened {
-                Some(opened) => *self.now.write().unwrap_or_else(PoisonError::into_inner) = opened,
+                Some(opened) => self.now.update(|now| *now = Arc::clone(&opened)),
 
                 None => now.module.rediscover(),
             }
@@ -1068,6 +1139,7 @@ impl SafeSlot for Verify {
         // A ticket identifies the logical call even when the host's fresh retry carries no
         // continuation extension. Ticketless recalls use the loader's private lease marker.
         let retained = !instance.ticket().is_none()
+            && !h.life().verified.surely_empty()
             && h.life()
                 .verified
                 .lock()
@@ -1150,25 +1222,38 @@ impl SafeSlot for Verify {
         let timestamp = input.field(|i| &i.request).timestamp;
         let request_now = crate::clock_or_fail_closed(i64::try_from(timestamp).unwrap_or(i64::MAX));
         let ticketless = instance.ticket().is_none();
-        let (opened, mut io, parked) = resume(&instance, h);
-
-        let hit = (!io.in_flight())
-            .then(|| token.and_then(|t| opened.module.cached(t, request_now)))
-            .flatten();
-        if let Some(hit) = hit {
-            return verify_answer(
-                h,
-                instance.ticket(),
-                VerifyAnswer {
-                    principal: Some(&*hit.principal),
-                    ttl: hit.ttl_secs,
-                    credential: token.map(str::as_bytes),
-                    decision: DECISION_CONTINUE,
-                    verdict: VERDICT_IDENTITY,
-                },
-                input,
-                &mut out,
-            );
+        let resumed = instance.resume::<Parked>();
+        // A cached identity is answered from the identity the cache holds, under its read lock,
+        // on the module read under this thread's stripe: no reference is taken on either.
+        let cached = |module: &OidcModule, out: &mut Out<'_, IdentifyOut>| {
+            let token = token?;
+            module.cached_with(token, request_now, |principal, ttl| {
+                verify_answer(
+                    h,
+                    instance.ticket(),
+                    VerifyAnswer {
+                        principal: Some(&**principal),
+                        ttl,
+                        credential: Some(token.as_bytes()),
+                        decision: DECISION_CONTINUE,
+                        verdict: VERDICT_IDENTITY,
+                    },
+                    input,
+                    out,
+                )
+            })
+        };
+        let fresh = resumed.is_none();
+        if fresh {
+            if let Some(answered) = cached(&h.life().now.read().module, &mut out) {
+                return answered;
+            }
+        }
+        let (opened, mut io, parked) = resume_after(&instance, h, None, resumed);
+        if !fresh && !io.in_flight() {
+            if let Some(answered) = cached(&opened.module, &mut out) {
+                return answered;
+            }
         }
         let judged = opened
             .module
@@ -1187,9 +1272,9 @@ impl SafeSlot for Verify {
         };
 
         let (p, verdict, decision) = match &verdict {
-            AuthVerdict::Identify(p) => (Some(p), VERDICT_IDENTITY, DECISION_CONTINUE),
-            AuthVerdict::Pass => (None, VERDICT_PASS, DECISION_CONTINUE),
-            AuthVerdict::Reject => (None, VERDICT_REJECT, DECISION_STOP),
+            crate::Judged::Identify(p) => (Some(&**p), VERDICT_IDENTITY, DECISION_CONTINUE),
+            crate::Judged::Pass => (None, VERDICT_PASS, DECISION_CONTINUE),
+            crate::Judged::Reject => (None, VERDICT_REJECT, DECISION_STOP),
         };
         verify_answer(
             h,
@@ -1443,6 +1528,8 @@ impl SafeSlot for Tick {
         let opened = oidc.now();
         let period = u64::try_from(opened.module.tick_period().as_nanos()).unwrap_or(u64::MAX);
         out.set(|o| &o.next_tick_ns, input.now_ns.saturating_add(period));
+        // The verdict cache gives back what a burst of identities grew it to.
+        opened.module.sweep_verdicts(Instant::now());
         let ticket = instance.ticket();
         if ticket.is_none() {
             return Outcome::Ready;

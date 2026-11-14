@@ -220,18 +220,30 @@ impl JwkSet {
     /// matches ([`Self::find_all`]); for a token naming no kid with its `alg` known, the set's
     /// single usable signing key for that alg if there is exactly one, else none. `alg` `None`
     /// selects by `kid` alone.
+    #[cfg(test)]
     pub fn select<'a>(&'a self, kid: &'a str, alg: Option<&str>) -> Vec<&'a Jwk> {
-        match alg {
+        self.selected(kid, alg).collect()
+    }
+
+    /// [`Self::select`], in the same order, as an iterator: the per-token key lookup collects
+    /// nothing.
+    pub fn selected<'a>(
+        &'a self,
+        kid: &'a str,
+        alg: Option<&str>,
+    ) -> impl Iterator<Item = &'a Jwk> + 'a {
+        let (only, by_kid) = match alg {
             Some(alg) if kid.is_empty() => {
-                let usable: Vec<&Jwk> = self.keys.iter().filter(|k| k.signs(alg)).collect();
-                if usable.len() == 1 {
-                    usable
-                } else {
-                    Vec::new()
-                }
+                let mut usable = self.keys.iter().filter(|k| k.signs(alg));
+                let only = match (usable.next(), usable.next()) {
+                    (Some(one), None) => Some(one),
+                    _ => None,
+                };
+                (only, None)
             }
-            _ => self.find_all(kid).collect(),
-        }
+            _ => (None, Some(self.find_all(kid))),
+        };
+        only.into_iter().chain(by_kid.into_iter().flatten())
     }
 
     /// Find ALL keys whose `kid` matches `kid`. A JWT header names the `kid` that signed it; selecting

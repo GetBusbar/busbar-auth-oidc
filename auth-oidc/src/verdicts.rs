@@ -9,8 +9,10 @@
 //! go, then the oldest-inserted. A flush drops everything, and a verdict reached before a flush
 //! never outlives it.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use busbar_contract::auth::Principal;
 
@@ -62,6 +64,7 @@ fn serialized_len(p: &Principal) -> usize {
 
 /// A cache hit: the identity held, and the TTL it has LEFT at the hit (`None` when its module
 /// suggested none, as when it was first answered).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct Hit {
     /// The identity held.
@@ -81,8 +84,16 @@ struct Entry {
     /// would otherwise serve it past the ceiling).
     ttl: i64,
     inserted: u64,
+    /// Past this instant (the process clock) the entry is surely no longer servable: its TTL and
+    /// [`SWEEP_GRACE`] have run out since it was held. A [`VerdictCache::sweep`] then drops it.
+    held_until: Instant,
     principal: Arc<Principal>,
 }
+
+/// How long past its TTL (by the process clock) an entry is kept before a sweep drops it: a
+/// request stamped before the entry expired may still be in flight, and the host's clock and the
+/// process clock may drift apart by a little.
+const SWEEP_GRACE: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct State {
@@ -91,7 +102,85 @@ struct State {
     seq: u64,
     /// Bumped by every flush, in the critical section that clears the map.
     flushes: u64,
+    /// Every insert as `(inserted, key)`, oldest first: the eviction order, read without a scan.
+    /// A record whose key no longer holds the entry of that insert is stale and skipped.
+    order: VecDeque<(u64, [u8; 32])>,
+    /// Every insert as `(expires_at, inserted, key)`, soonest expiry on top: the expired entries
+    /// a full cache drops, found without a scan. Stale records are skipped as in `order`.
+    expiry: BinaryHeap<Reverse<(i64, u64, [u8; 32])>>,
 }
+
+impl State {
+    /// Whether the record of insert `seq` under `key` is the entry the map holds.
+    fn live(&self, seq: u64, key: &[u8; 32]) -> bool {
+        self.entries.get(key).is_some_and(|e| e.inserted == seq)
+    }
+
+    /// Drop every entry expired at `now` (`expires_at <= now`), soonest first.
+    fn drop_expired(&mut self, now: i64) {
+        while let Some(Reverse((expires_at, seq, key))) = self.expiry.peek().copied() {
+            if expires_at > now {
+                break;
+            }
+            self.expiry.pop();
+            if self.live(seq, &key) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// Drop the oldest-inserted entry held.
+    fn drop_oldest(&mut self) {
+        while let Some((seq, key)) = self.order.pop_front() {
+            if self.live(seq, &key) {
+                self.entries.remove(&key);
+                return;
+            }
+        }
+    }
+
+    /// Rebuild both orders from the entries once stale records in either outnumber the live ones, so
+    /// neither grows past twice the entries (plus a constant) however often keys are replaced.
+    fn compact(&mut self) {
+        let bound = 2 * self.entries.len() + COMPACT_SLACK;
+        if self.order.len() <= bound && self.expiry.len() <= bound {
+            return;
+        }
+        self.rebuild();
+    }
+
+    /// Both orders, rebuilt from the entries alone.
+    fn rebuild(&mut self) {
+        let mut order: Vec<(u64, [u8; 32])> =
+            self.entries.iter().map(|(k, e)| (e.inserted, *k)).collect();
+        order.sort_unstable();
+        self.expiry = self
+            .entries
+            .iter()
+            .map(|(k, e)| Reverse((e.expires_at, e.inserted, *k)))
+            .collect();
+        self.order = order.into();
+    }
+
+    /// Hold `entry` under `key`, recorded in both orders.
+    fn insert(&mut self, key: [u8; 32], entry: Entry) {
+        self.order.push_back((entry.inserted, key));
+        self.expiry
+            .push(Reverse((entry.expires_at, entry.inserted, key)));
+        self.entries.insert(key, entry);
+        self.compact();
+    }
+
+    /// Drop everything held, and the memory that held it: a flushed cache is back at idle.
+    fn clear(&mut self) {
+        self.entries = HashMap::new();
+        self.order = VecDeque::new();
+        self.expiry = BinaryHeap::new();
+    }
+}
+
+/// Stale order records tolerated past twice the entries before both orders are rebuilt.
+const COMPACT_SLACK: usize = 64;
 
 /// The cache of identities this module verified. A hit takes the read lock and an `Arc` clone, so
 /// concurrent hits never serialise.
@@ -130,22 +219,38 @@ impl VerdictCache {
 
     /// The identity cached for `credential` at UNIX second `now`, with the TTL it has left; an
     /// expired entry is a miss and goes.
+    #[cfg(test)]
     pub fn get(&self, credential: &str, now: i64) -> Option<Hit> {
+        self.with_hit(credential, now, |principal, ttl_secs| Hit {
+            principal: Arc::clone(principal),
+            ttl_secs,
+        })
+    }
+
+    /// [`Self::get`], answered by `f` over the identity held and the TTL it has left, under the
+    /// read lock: a hit takes no reference count on the identity (a shared line every core
+    /// serving the same bearer would write). `f` must not reach this cache.
+    pub fn with_hit<R>(
+        &self,
+        credential: &str,
+        now: i64,
+        f: impl FnOnce(&Arc<Principal>, Option<u64>) -> R,
+    ) -> Option<R> {
         if now == i64::MAX {
             // The fail-closed clock: nothing is served, nothing is evicted.
             return None;
         }
         let k = key(credential);
-        match self.read().entries.get(&k) {
-            Some(e) if e.servable(now) => {
-                let left = u64::try_from(e.expires_at.saturating_sub(now)).unwrap_or(0);
-                return Some(Hit {
-                    principal: Arc::clone(&e.principal),
-                    ttl_secs: e.principal.ttl_secs.map(|_| left),
-                });
+        {
+            let state = self.read();
+            match state.entries.get(&k) {
+                Some(e) if e.servable(now) => {
+                    let left = u64::try_from(e.expires_at.saturating_sub(now)).unwrap_or(0);
+                    return Some(f(&e.principal, e.principal.ttl_secs.map(|_| left)));
+                }
+                Some(_) => {}
+                None => return None,
             }
-            Some(_) => {}
-            None => return None,
         }
         let mut state = self.lock();
         if state.entries.get(&k).is_some_and(|e| !e.servable(now)) {
@@ -156,7 +261,20 @@ impl VerdictCache {
 
     /// Hold `principal`, the identity `credential` verified as at UNIX second `now`, unless a flush
     /// landed since `generation` was captured.
+    #[cfg(test)]
     pub fn put(&self, credential: &str, principal: &Principal, now: i64, generation: Generation) {
+        self.hold(credential, &Arc::new(principal.clone()), now, generation);
+    }
+
+    /// [`Self::put`] of an identity already shared: the cache holds another reference to it, no
+    /// copy.
+    pub fn hold(
+        &self,
+        credential: &str,
+        principal: &Arc<Principal>,
+        now: i64,
+        generation: Generation,
+    ) {
         let ttl = principal
             .ttl_secs
             .unwrap_or(DEFAULT_TTL_SECS)
@@ -170,30 +288,60 @@ impl VerdictCache {
         if state.flushes != generation.0 {
             return;
         }
-        let State { entries, seq, .. } = &mut *state;
-        if entries.len() >= MAX_ENTRIES && !entries.contains_key(&k) {
-            entries.retain(|_, e| e.expires_at > now);
-            if entries.len() >= MAX_ENTRIES {
-                if let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.inserted)
-                    .map(|(k, _)| *k)
-                {
-                    entries.remove(&oldest);
-                }
+        if state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&k) {
+            // The expired ones go, then the oldest-inserted: each found through its order, not
+            // by a scan of every entry under the write lock.
+            state.drop_expired(now);
+            if state.entries.len() >= MAX_ENTRIES {
+                state.drop_oldest();
             }
         }
-        *seq += 1;
+        state.seq += 1;
+        let held_until = Instant::now()
+            .checked_add(Duration::from_secs(ttl).saturating_add(SWEEP_GRACE))
+            .unwrap_or_else(|| Instant::now() + SWEEP_GRACE);
         let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
-        entries.insert(
+        let inserted = state.seq;
+        state.insert(
             k,
             Entry {
                 expires_at: now.saturating_add(ttl),
                 ttl,
-                inserted: *seq,
-                principal: Arc::new(principal.clone()),
+                inserted,
+                held_until,
+                principal: Arc::clone(principal),
             },
         );
+    }
+
+    /// THE RETURN TO IDLE (every `tick`): drop the entries whose TTL ran out a while ago
+    /// ([`Entry::held_until`]), which no request could be served from, and give back the memory a
+    /// burst of identities grew the cache to. Without it an expired entry is held until its
+    /// credential is presented again or the cache fills. How many went.
+    pub fn sweep(&self, now: Instant) -> usize {
+        // Look first under the read lock: a sweep that finds nothing blocks no verify.
+        if !self.read().entries.values().any(|e| e.held_until <= now) {
+            return 0;
+        }
+        let mut state = self.lock();
+        let before = state.entries.len();
+        state.entries.retain(|_, e| e.held_until > now);
+        let swept = before - state.entries.len();
+        if swept == 0 {
+            return 0;
+        }
+        if state.entries.is_empty() {
+            let (seq, flushes) = (state.seq, state.flushes);
+            *state = State {
+                seq,
+                flushes,
+                ..State::default()
+            };
+        } else {
+            state.entries.shrink_to_fit();
+            state.rebuild();
+        }
+        swept
     }
 
     /// Drop every entry (the admin flush, every `refresh`): how many there were.
@@ -201,7 +349,7 @@ impl VerdictCache {
         let mut state = self.lock();
         state.flushes += 1;
         let n = state.entries.len();
-        state.entries.clear();
+        state.clear();
         n
     }
 }
