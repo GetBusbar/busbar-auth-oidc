@@ -174,7 +174,7 @@ impl OidcVerifier {
 
     /// The browser-login `id_token` verifier: as [`Self::new`] with the OAuth `client_id` as the
     /// audience, plus OIDC Core 1.0 §3.1.3.7's authorized-party rules against it.
-    pub fn for_id_token(
+    pub(crate) fn for_id_token(
         issuer: impl Into<String>,
         client_id: impl Into<String>,
         role_claim: impl Into<String>,
