@@ -91,12 +91,10 @@ pub(crate) struct OidcConfig {
     /// JWKS cache TTL (seconds). Default 3600.
     #[serde(default = "default_ttl_secs")]
     pub jwks_ttl_secs: u64,
-    /// An ADDITIONAL trusted root CA certificate (PEM), layered on top of the built-in public root
-    /// store, for a self-hosted/internal-CA OIDC provider whose JWKS/discovery endpoint doesn't chain
-    /// to a public root (e.g. an on-prem Keycloak signed by a corporate CA). Optional; absent means
-    /// only the built-in public roots are trusted. Every need names it as its `trust_from`: the
-    /// host's connector does the TLS, never this module. Certificate validation is never disabled
-    /// by this — it only widens the trusted-root set.
+    /// RETIRED: an IdP behind an internal CA (an on-prem Keycloak signed by a corporate CA) is
+    /// trusted through busbar's trust store (`advanced.tls.destinations` for the issuer's host and
+    /// any host its discovery document names, or `advanced.tls.trust_anchors` for a corporate
+    /// root). A value here is refused (BUSBAR-3415); `busbar --migrate-config` moves it.
     #[serde(default)]
     pub ca_cert_pem: Option<String>,
 
@@ -553,15 +551,6 @@ impl OidcModule {
             Step::Wait => return Step::Wait,
         };
         self.jwks.refresh_ahead(&url, self.tick_period(), now, io)
-    }
-
-    /// Whether the settings name an operator CA (`ca_cert_pem`, non-empty): the module's requests
-    /// then go out on the needs that trust it, else on the public set.
-    pub fn anchored(&self) -> bool {
-        self.cfg
-            .ca_cert_pem
-            .as_deref()
-            .is_some_and(|p| !p.is_empty())
     }
 
     /// The JWKS url: the configured `jwks_url`, or the discovery document's `jwks_uri`.

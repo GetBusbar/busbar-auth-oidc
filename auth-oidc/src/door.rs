@@ -626,7 +626,7 @@ impl Oidc {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&ticket)
             .unwrap_or_default();
-        let mut io = HostIo::new(Some(host), ticket, state, opened.module.anchored());
+        let mut io = HostIo::new(Some(host), ticket, state);
         let readied = opened.module.ready(Instant::now(), &mut io);
         if let Some(out) = out {
             raise_refusals(&opened.module, &mut io, out);
@@ -668,7 +668,7 @@ impl Oidc {
         epoch: Arc<()>,
         out: &mut Out<'_, O>,
     ) -> Outcome {
-        let mut io = HostIo::new(host, ticket, state, opened.module.anchored());
+        let mut io = HostIo::new(host, ticket, state);
         let refreshed = opened.module.refresh_ahead(Instant::now(), &mut io);
         raise_refusals(&opened.module, &mut io, out);
         match refreshed {
@@ -862,13 +862,7 @@ fn resume_after<'h>(
         |p| *p,
     );
     let opened = Arc::clone(&parked.opened);
-    let anchored = opened.module.anchored();
-    let io = HostIo::new(
-        h.host(),
-        instance.ticket(),
-        std::mem::take(&mut parked.io),
-        anchored,
-    );
+    let io = HostIo::new(h.host(), instance.ticket(), std::mem::take(&mut parked.io));
     (opened, io, parked)
 }
 
