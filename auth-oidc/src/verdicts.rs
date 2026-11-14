@@ -155,7 +155,7 @@ impl State {
     fn rebuild(&mut self) {
         let mut order: Vec<(u64, [u8; 32])> =
             self.entries.iter().map(|(k, e)| (e.inserted, *k)).collect();
-        order.sort_unstable();
+        order.sort();
         self.expiry = self
             .entries
             .iter()
