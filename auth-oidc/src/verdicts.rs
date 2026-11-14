@@ -139,10 +139,11 @@ impl State {
         }
     }
 
-    /// Rebuild both orders from the entries once stale records outnumber the live ones, so
+    /// Rebuild both orders from the entries once stale records in either outnumber the live ones, so
     /// neither grows past twice the entries (plus a constant) however often keys are replaced.
     fn compact(&mut self) {
-        if self.order.len() <= 2 * self.entries.len() + COMPACT_SLACK {
+        let bound = 2 * self.entries.len() + COMPACT_SLACK;
+        if self.order.len() <= bound && self.expiry.len() <= bound {
             return;
         }
         self.rebuild();
