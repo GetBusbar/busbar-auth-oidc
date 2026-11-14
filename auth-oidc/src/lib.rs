@@ -1146,7 +1146,7 @@ pub(crate) enum Judged {
 impl Judged {
     /// As the [`AuthVerdict`] it is.
     #[cfg(test)]
-    pub fn into_verdict(self) -> AuthVerdict {
+    fn into_verdict(self) -> AuthVerdict {
         match self {
             Self::Identify(p) => AuthVerdict::Identify(std::sync::Arc::unwrap_or_clone(p)),
             Self::Pass => AuthVerdict::Pass,

@@ -26,11 +26,12 @@ fn lent(secret: &[u8]) -> [&[u8]; 1] {
 /// A verify of `token` on the instance's current module.
 fn verify(oidc: &Oidc, idp: &Idp, token: &str) -> AuthVerdict {
     let now = crate::tests::now_unix();
-    ready(
-        oidc.now()
-            .module
-            .verify(Some(token), now, Instant::now(), &mut idp.at_once(Some(ME))),
-    )
+    ready(oidc.now().module.verify(
+        Some(token),
+        now,
+        crate::tests::base_instant(),
+        &mut idp.at_once(Some(ME)),
+    ))
     .expect("the jwks_url is configured")
 }
 

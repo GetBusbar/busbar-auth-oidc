@@ -26,11 +26,16 @@ fn present_but_nonstring_discovery_endpoints_are_errors() {
             let module = OidcModule::new(&cfg(None));
             let mut io = idp.at_once(Some(ME));
             let error = match field {
-                "jwks_uri" => ready(module.jwks_url(Instant::now(), &mut io)).map(|_| ()),
-                "authorization_endpoint" => {
-                    ready(module.authorization_endpoint(Instant::now(), &mut io)).map(|_| ())
+                "jwks_uri" => {
+                    ready(module.jwks_url(crate::tests::base_instant(), &mut io)).map(|_| ())
                 }
-                _ => ready(module.token_endpoint(Instant::now(), &mut io)).map(|_| ()),
+                "authorization_endpoint" => {
+                    ready(module.authorization_endpoint(crate::tests::base_instant(), &mut io))
+                        .map(|_| ())
+                }
+                _ => {
+                    ready(module.token_endpoint(crate::tests::base_instant(), &mut io)).map(|_| ())
+                }
             }
             .expect_err("a malformed endpoint is not absent");
             assert!(error.contains(field));
@@ -56,7 +61,7 @@ fn doc() -> String {
 fn a_caller_arriving_during_the_fetch_waits_and_takes_the_claimer_s_document() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     let (mut a, mut b) = (idp.pending(ticket(1)), idp.pending(ticket(2)));
     assert_eq!(d.document(&c, now, &mut a), Step::Pending);
     assert_eq!(d.document(&c, now, &mut b), Step::Wait);
@@ -74,7 +79,7 @@ fn a_caller_arriving_during_the_fetch_waits_and_takes_the_claimer_s_document() {
 #[test]
 fn ready_resolves_the_jwks_url_at_boot_and_an_explicit_one_skips_it() {
     let idp = Idp::new(doc());
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     let m = OidcModule::new(&cfg(Some("https://idp.example/explicit")));
     assert_eq!(ready(m.ready(now, &mut idp.at_once(Some(ME)))), Ok(()));
     assert_eq!(
@@ -137,7 +142,7 @@ impl Fetch for TakenOver<'_> {
 fn a_late_failure_from_an_abandoned_flight_does_not_overwrite_the_live_one() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let late = t0 + crate::flight::FLIGHT_MAX + Duration::from_secs(1);
     let mut a = idp.pending(ticket(1));
     assert_eq!(d.document(&c, t0, &mut a), Step::Pending);
@@ -167,7 +172,7 @@ fn ready_meeting_another_op_s_key_set_fetch_waits_for_it() {
     let idp = Idp::new(
         r#"{"keys":[{"kty":"EC","kid":"a","crv":"P-256","x":"AAAA","y":"BBBB"}]}"#.to_string(),
     );
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     let m = OidcModule::new(&cfg(Some("https://idp.example/explicit")));
     let mut first = idp.pending(ticket(1));
     assert_eq!(m.ready(now, &mut first), Step::Pending);
@@ -187,7 +192,7 @@ fn ready_meeting_another_op_s_key_set_fetch_waits_for_it() {
 fn a_late_failure_after_a_takeover_serves_the_held_document() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let previous = ready(d.document(&c, t0, &mut idp.at_once(Some(ME)))).expect("discovered");
     d.expire();
     let late = t0 + crate::flight::FLIGHT_MAX + Duration::from_secs(1);
@@ -211,7 +216,7 @@ fn a_late_failure_after_a_takeover_serves_the_held_document() {
 fn a_refresh_drops_a_held_discovery_failure() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(3600)));
     let idp = Idp::answering(Err("connection refused".into()));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     assert!(ready(d.document(&c, t0, &mut idp.at_once(Some(ME)))).is_err());
     idp.set_body(doc());
     let later = t0 + Duration::from_secs(1);
@@ -231,7 +236,7 @@ fn a_failed_discovery_logs_one_warn_with_the_error() {
     let idp = Idp::answering(Err("connection refused".into()));
     let cap = crate::tests::diagnostics::WarnCapture::default();
     tracing::subscriber::with_default(cap.subscriber(), || {
-        let now = Instant::now();
+        let now = crate::tests::base_instant();
         assert!(ready(d.document(&c, now, &mut idp.at_once(Some(ME)))).is_err());
         assert!(ready(d.document(&c, now, &mut idp.at_once(Some(ME)))).is_err());
     });
@@ -252,7 +257,7 @@ fn a_failed_discovery_logs_one_warn_with_the_error() {
 fn the_document_is_rediscovered_after_a_day_serving_the_previous_one_meanwhile() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     assert!(ready(d.document(&c, t0, &mut idp.at_once(Some(ME)))).is_ok());
     let within = t0 + Duration::from_secs(24 * 3600 - 1);
     assert!(ready(d.document(&c, within, &mut idp.at_once(Some(ME)))).is_ok());
@@ -299,7 +304,7 @@ fn a_failed_rediscovery_keeps_the_previous_document_for_the_full_retry_interval(
         c.jwks_min_refetch_secs = seconds;
         let d = Discovery::new(Duration::from_secs(c.jwks_min_refetch_secs));
         let idp = Idp::new(doc());
-        let t0 = Instant::now();
+        let t0 = crate::tests::base_instant();
         let previous = ready(d.document(&c, t0, &mut idp.at_once(Some(ME)))).unwrap();
         let failed_at = t0 + REDISCOVER;
         idp.set_answer(Err("rediscovery unavailable".into()));
@@ -380,7 +385,10 @@ fn a_discovered_jwks_failure_scrubs_userinfo_without_changing_the_fetch_url() {
         };
         let capture = crate::tests::diagnostics::WarnCapture::default();
         tracing::subscriber::with_default(capture.subscriber(), || {
-            assert_eq!(ready(module.ready(Instant::now(), &mut io)), Ok(()));
+            assert_eq!(
+                ready(module.ready(crate::tests::base_instant(), &mut io)),
+                Ok(())
+            );
         });
         assert_eq!(io.asked.len(), 2, "discovery then the discovered JWKS");
         assert_eq!(
@@ -429,7 +437,7 @@ impl Fetch for Busy<'_> {
 fn an_op_with_its_own_exchange_in_flight_is_not_made_to_refetch_discovery() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     assert!(ready(d.document(&c, now, &mut idp.at_once(Some(ME)))).is_ok());
     d.expire();
     assert_eq!(idp.calls(), 1);
@@ -465,7 +473,7 @@ fn a_document_without_a_usable_jwks_uri_is_refused_unless_jwks_url_is_configured
 fn a_rediscovered_document_without_jwks_uri_keeps_the_previous_good_one() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     assert!(ready(d.document(&c, now, &mut idp.at_once(Some(ME)))).is_ok());
     d.expire();
     idp.set_body(serde_json::json!({ "issuer": ISSUER }).to_string());
@@ -511,7 +519,7 @@ impl Fetch for LateSuccess<'_> {
 fn a_late_success_from_an_abandoned_flight_does_not_replace_the_live_document() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let late = t0 + crate::flight::FLIGHT_MAX + Duration::from_secs(1);
     let mut a = idp.pending(ticket(1));
     assert_eq!(d.document(&c, t0, &mut a), Step::Pending);
@@ -539,7 +547,7 @@ fn a_late_success_from_an_abandoned_flight_does_not_replace_the_live_document() 
 fn a_ticketless_caller_meeting_another_op_s_first_discovery_cannot_wait() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     assert_eq!(
         d.document(&c, now, &mut idp.pending(ticket(1))),
         Step::Pending
@@ -553,7 +561,7 @@ fn a_ticketless_caller_meeting_another_op_s_first_discovery_cannot_wait() {
 fn a_ticketless_caller_is_served_the_previous_document_when_rediscovery_is_due() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     let previous = ready(d.document(&c, now, &mut idp.at_once(Some(ME)))).expect("discovered");
     d.expire();
     let served = ready(d.document(&c, now, &mut idp.at_once(None))).expect("previous served");
@@ -565,7 +573,7 @@ fn a_ticketless_caller_is_served_the_previous_document_when_rediscovery_is_due()
 fn a_cold_op_busy_with_its_own_exchange_still_discovers() {
     let (c, d) = (cfg(None), Discovery::new(Duration::from_secs(60)));
     let idp = Idp::new(doc());
-    let now = Instant::now();
+    let now = crate::tests::base_instant();
     let mut busy = Busy(idp.pending(ticket(1)), true);
     assert_eq!(
         d.document(&c, now, &mut busy),

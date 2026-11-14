@@ -64,7 +64,7 @@ fn concurrent_verifications_are_not_serialised() {
 fn a_cold_kid_pends_one_fetch_and_every_waiter_takes_its_keys() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let (mut a, mut b, mut d) = (
         idp.pending(ticket(1)),
         idp.pending(ticket(2)),
@@ -101,7 +101,7 @@ fn a_cold_kid_pends_one_fetch_and_every_waiter_takes_its_keys() {
 fn the_fetch_that_lands_wakes_every_waiter_once() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let (mut a, mut b, mut d) = (
         idp.pending(ticket(1)),
         idp.pending(ticket(2)),
@@ -157,7 +157,7 @@ fn the_fetch_that_lands_wakes_every_waiter_once() {
 fn a_due_key_set_is_refreshed_ahead_of_its_ttl_and_not_before() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let lead = Duration::from_secs(60);
     serve(&c, &idp, t0).expect("prime");
     assert_eq!(idp.calls(), 1);
@@ -199,7 +199,7 @@ fn a_fetch_in_flight_does_not_stall_a_caller_that_already_has_the_key() {
     for min_refetch in [Duration::from_secs(60), Duration::ZERO] {
         let c = JwksCache::new(min_refetch, Duration::from_millis(1));
         let idp = Idp::new(jwks("k1"));
-        let t0 = Instant::now();
+        let t0 = crate::tests::base_instant();
         serve(&c, &idp, t0).expect("prime");
 
         let now = t0 + Duration::from_secs(61);
@@ -229,7 +229,7 @@ fn a_fetch_in_flight_does_not_stall_a_caller_that_already_has_the_key() {
 fn a_failing_provider_does_not_produce_a_fetch_storm() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_millis(1));
     let idp = Idp::answering(Err("connection timed out".into()));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     assert_eq!(
         serve(&c, &idp, t0),
         Err("connection timed out".to_string()),
@@ -254,7 +254,7 @@ fn a_failing_provider_does_not_produce_a_fetch_storm() {
 fn stale_usable_keys_rate_limit_a_failing_provider() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(1));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
     idp.set_answer(Err("provider unavailable".to_string()));
     let stale = t0 + Duration::from_secs(61);
@@ -274,7 +274,7 @@ fn stale_usable_keys_rate_limit_a_failing_provider() {
 fn late_success_and_failure_cannot_replace_a_newer_key_set() {
     for late in [Ok(jwks("old")), Err("late failure".to_string())] {
         let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
-        let t0 = Instant::now();
+        let t0 = crate::tests::base_instant();
         let idp = Idp::new(jwks("new"));
         let old = idp.at_once(Some(ticket(1)));
         let new = idp.at_once(Some(ticket(2)));
@@ -309,7 +309,7 @@ fn a_keyless_token_explains_an_ambiguous_set_without_inventing_an_empty_kid() {
         URL,
         "",
         alg,
-        Instant::now(),
+        crate::tests::base_instant(),
         &mut idp.at_once(Some(ME)),
         |_| Ok(()),
     ))
@@ -335,7 +335,7 @@ fn a_keyless_token_explains_an_ambiguous_set_without_inventing_an_empty_kid() {
 fn an_abandoned_fetch_does_not_wake_the_new_owners_waiters() {
     let c = JwksCache::new(Duration::from_secs(1), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let mut old = idp.pending(ticket(1));
     assert_eq!(
         c.with_key_for(URL, "k1", None, t0, &mut old, |_| Ok(())),
@@ -367,7 +367,7 @@ fn an_abandoned_fetch_does_not_wake_the_new_owners_waiters() {
 fn a_fetch_failure_keeps_serving_the_previously_fetched_keys() {
     let c = JwksCache::new(Duration::from_millis(1), Duration::from_millis(1));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
     idp.set_answer(Err("provider unreachable".into()));
     serve(&c, &idp, t0 + Duration::from_secs(10))
@@ -381,7 +381,7 @@ fn a_malformed_jwks_refresh_keeps_the_previous_keys() {
     for body in ["not JSON", "{}", r#"{"keys":[{"kid":"missing-kty"}]}"#] {
         let cache = JwksCache::new(Duration::from_secs(1), Duration::from_secs(1));
         let idp = Idp::new(jwks("k1"));
-        let t0 = Instant::now();
+        let t0 = crate::tests::base_instant();
         serve(&cache, &idp, t0).expect("prime");
         idp.set_body(body.to_string());
         serve(&cache, &idp, t0 + Duration::from_secs(10))
@@ -394,7 +394,7 @@ fn a_malformed_jwks_refresh_keeps_the_previous_keys() {
 fn a_failed_refresh_that_keeps_the_previous_keys_logs_a_warn_with_the_error() {
     let c = JwksCache::new(Duration::from_millis(1), Duration::from_millis(1));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let cap = crate::tests::diagnostics::WarnCapture::default();
     tracing::subscriber::with_default(cap.subscriber(), || {
         serve(&c, &idp, t0).expect("prime");
@@ -467,7 +467,7 @@ fn with_key_for_reports_the_last_error_when_no_key_sharing_a_kid_verifies() {
 fn an_unknown_kid_pends_one_rotation_refetch_and_carries_on_from_it() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("old"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     ready(c.with_key_for(URL, "old", None, t0, &mut idp.at_once(Some(ME)), |_| Ok(())))
         .expect("prime");
     idp.set_body(jwks("new"));
@@ -507,7 +507,7 @@ fn an_unknown_kid_pends_one_rotation_refetch_and_carries_on_from_it() {
 fn a_kid_miss_during_another_op_s_rotation_fetch_is_judged_against_the_set_in_hand() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("old"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     ready(c.with_key_for(URL, "old", None, t0, &mut idp.at_once(Some(ME)), |_| Ok(())))
         .expect("prime");
     idp.set_body(jwks("new"));
@@ -532,7 +532,7 @@ fn a_kid_miss_during_another_op_s_rotation_fetch_is_judged_against_the_set_in_ha
 fn a_permanently_unreachable_provider_stops_serving_keys_past_the_staleness_ceiling() {
     let c = JwksCache::new(Duration::from_millis(1), Duration::from_millis(1));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
     idp.set_answer(Err("provider unreachable".into()));
     serve(&c, &idp, t0 + Duration::from_secs(3600))
@@ -548,7 +548,7 @@ fn a_permanently_unreachable_provider_stops_serving_keys_past_the_staleness_ceil
 fn the_rate_limited_early_return_also_enforces_the_staleness_ceiling() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_millis(1));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
     idp.set_answer(Err("provider unreachable".into()));
 
@@ -565,7 +565,7 @@ fn the_rate_limited_early_return_also_enforces_the_staleness_ceiling() {
 fn snapshot_expired_flag_is_true_at_the_exact_max_stale_boundary() {
     let c = JwksCache::new(Duration::ZERO, Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
     assert!(!c.snapshot(t0 + Duration::from_secs(86400 - 1)).2);
     assert!(c.snapshot(t0 + Duration::from_secs(86400)).2);
@@ -576,7 +576,7 @@ fn snapshot_expired_flag_is_true_at_the_exact_max_stale_boundary() {
 fn max_stale_scales_with_a_long_ttl() {
     let c = JwksCache::new(Duration::from_millis(1), Duration::from_secs(7200));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
     idp.set_answer(Err("provider unreachable".into()));
     serve(&c, &idp, t0 + Duration::from_secs(47 * 3600)).expect("+47h still serves");
@@ -587,7 +587,7 @@ fn max_stale_scales_with_a_long_ttl() {
 fn a_caller_past_the_ceiling_waits_for_the_in_flight_recovery_fetch() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_millis(1));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
 
     let now = t0 + Duration::from_secs(25 * 3600);
@@ -616,7 +616,7 @@ fn a_caller_past_the_ceiling_waits_for_the_in_flight_recovery_fetch() {
 fn a_caller_past_the_ceiling_never_serves_keys_past_the_ceiling() {
     let c = JwksCache::new(Duration::ZERO, Duration::from_millis(1));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
 
     let mut winner = idp.pending(ticket(1));
@@ -657,7 +657,7 @@ fn a_caller_past_the_ceiling_never_serves_keys_past_the_ceiling() {
 fn a_waiter_whose_fetch_failed_fails_closed_inside_the_rate_limit() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_millis(1));
     let idp = Idp::answering(Err("provider unreachable".into()));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let (mut winner, mut waiter) = (idp.pending(ticket(1)), idp.pending(ticket(2)));
     assert_eq!(
         c.with_key_for(URL, "k1", None, t0, &mut winner, |_| Ok(())),
@@ -685,7 +685,7 @@ fn a_waiter_whose_fetch_failed_fails_closed_inside_the_rate_limit() {
 fn a_fetch_running_to_its_own_timeout_is_not_taken_over() {
     let c = JwksCache::new(Duration::from_millis(1), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let mut owner = idp.pending(ticket(1));
     assert_eq!(
         c.with_key_for(URL, "k1", None, t0, &mut owner, |_| Ok(())),
@@ -706,7 +706,7 @@ fn a_fetch_running_to_its_own_timeout_is_not_taken_over() {
 fn an_abandoned_flight_is_taken_over_after_the_fetch_bound() {
     let c = JwksCache::new(Duration::from_millis(1), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let mut gone = idp.pending(ticket(1));
     assert_eq!(
         c.with_key_for(URL, "k1", None, t0, &mut gone, |_| Ok(())),
@@ -736,7 +736,7 @@ fn an_abandoned_flight_is_taken_over_after_the_fetch_bound() {
 fn a_ticketless_caller_never_claims_or_waits() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let err =
         ready(c.with_key_for(URL, "k1", None, t0, &mut idp.at_once(None), |_| Ok(()))).unwrap_err();
     assert_eq!(
@@ -770,7 +770,7 @@ fn a_ticketless_caller_never_claims_or_waits() {
 fn an_abandoned_flight_does_not_keep_the_rate_limit_window_shut_for_a_cold_caller() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     let f = |_: &Jwk| Ok::<_, String>("verified");
     let mut a = idp.pending(ticket(1));
     assert_eq!(
@@ -819,7 +819,7 @@ fn a_cold_fetch_failure_logs_a_warn_with_the_error() {
 fn a_rate_limited_unknown_kid_error_does_not_claim_a_refetch() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     serve(&c, &idp, t0).expect("prime");
     let err = ready(c.with_key_for(
         URL,
@@ -841,7 +841,7 @@ fn a_rate_limited_unknown_kid_error_does_not_claim_a_refetch() {
 fn a_ticketless_kid_miss_cannot_claim_the_rotation_refetch() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("old"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     ready(c.with_key_for(URL, "old", None, t0, &mut idp.at_once(Some(ME)), |_| Ok(())))
         .expect("prime");
     let err = ready(c.with_key_for(
@@ -867,7 +867,7 @@ fn a_ticketless_kid_miss_cannot_claim_the_rotation_refetch() {
 fn warm_up_with_a_fresh_key_set_makes_no_request() {
     let c = JwksCache::new(Duration::from_secs(60), Duration::from_secs(3600));
     let idp = Idp::new(jwks("k1"));
-    let t0 = Instant::now();
+    let t0 = crate::tests::base_instant();
     assert_eq!(ready(c.warm(URL, t0, &mut idp.at_once(Some(ME)))), Ok(()));
     assert_eq!(idp.calls(), 1, "a cold cache fetches once");
     let soon = t0 + Duration::from_secs(30);

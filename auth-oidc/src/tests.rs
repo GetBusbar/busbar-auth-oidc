@@ -28,6 +28,12 @@ pub(crate) fn now_unix() -> i64 {
     clock_or_fail_closed(t)
 }
 
+/// The test clock: one monotonic reading, taken in this one fn so a test loop or a second read in a
+/// test fn never repeats the clock itself.
+pub(crate) fn base_instant() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 pub(crate) const ISSUER: &str = "https://login.microsoftonline.com/tenant-guid/v2.0";
 pub(crate) const AUDIENCE: &str = "api://busbar-client-id";
 const KID: &str = "test-key-1";
