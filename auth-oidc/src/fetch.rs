@@ -26,7 +26,7 @@ use busbar_contract::auth::LoginHttpResponse;
 pub const MAX_JWKS_BYTES: usize = 1024 * 1024;
 
 /// Upper bound on a token endpoint's answer: a token response is a few KiB of JSON.
-pub const MAX_TOKEN_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TOKEN_BYTES: usize = 256 * 1024;
 
 /// The most bytes of an answer read on `need`: [`MAX_TOKEN_BYTES`] for the token exchange,
 /// [`MAX_JWKS_BYTES`] for discovery and the JWKS.
@@ -60,12 +60,12 @@ const CA_CERT_PATH: &str = "settings.ca_cert_pem";
 /// The egress class of the discovery and JWKS needs: `open-web`, over TLS only, a private, loopback
 /// or link-local address refused unless `advanced.allow_destinations` names it, cloud metadata
 /// refused.
-pub const DOCUMENT_CLASS: u32 = EGRESS_OPEN_WEB;
+pub(crate) const DOCUMENT_CLASS: u32 = EGRESS_OPEN_WEB;
 
 /// The egress class of the token exchange's need: the connector's default class, a private,
 /// loopback or link-local address refused unless `advanced.allow_destinations` names it, cloud
 /// metadata refused, the scheme the target's own.
-pub const TOKEN_CLASS: u32 = EGRESS_DEFAULT;
+pub(crate) const TOKEN_CLASS: u32 = EGRESS_DEFAULT;
 
 /// The response head fields every need keeps (KEEP_NAMED): a provider's `Retry-After`, the hint a
 /// login outage carries ([`HostIo::retry_after_secs`]). No other response header is read.
