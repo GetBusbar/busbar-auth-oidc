@@ -10,7 +10,6 @@
 use crate::jwks::{Jwk, KeyMaterial};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
-use serde_json::Value;
 
 /// The two JWS algorithms this verifier accepts — the ones OIDC IdPs actually sign ID/access tokens
 /// with. Named once here so the match arms and the error text can't drift apart.
@@ -71,6 +70,13 @@ pub fn payload(token: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether `token` may be a compact JWS: it has at least two `.` (a compact JWS has exactly
+/// two, as [`payload`] and [`split`] require before decoding anything). Read from both ends, so a
+/// token is not scanned whole.
+pub fn may_be_compact(token: &str) -> bool {
+    matches!((token.find('.'), token.rfind('.')), (Some(first), Some(last)) if first != last)
+}
+
 /// Decode into a preallocated wiped buffer, including on a late base64 error. The encoded
 /// length bounds the decoded length, so decoding never reallocates a partial credential.
 pub(crate) fn decode_wiped(
@@ -85,7 +91,19 @@ pub(crate) fn decode_wiped(
 /// Split and base64url-decode a compact JWT (`header.payload.signature`), decoding the header enough
 /// to select verification. Does NOT verify — that is [`verify_signature`]. Rejects a token that
 /// isn't exactly three segments.
+#[cfg(test)]
 pub fn split(token: &str) -> Result<Parts<'_>, String> {
+    split_with(token, true)
+}
+
+/// [`split`] for a token whose payload the caller has already decoded ([`payload`]): the header
+/// and signature are decoded and checked exactly as there, the payload segment is not decoded a
+/// second time, and [`Parts::payload`] is left empty.
+pub fn split_signed(token: &str) -> Result<Parts<'_>, String> {
+    split_with(token, false)
+}
+
+fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, String> {
     let mut it = token.split('.');
     let (h, p, s) = match (it.next(), it.next(), it.next(), it.next()) {
         (Some(h), Some(p), Some(s), None) => (h, p, s),
@@ -99,13 +117,16 @@ pub fn split(token: &str) -> Result<Parts<'_>, String> {
     let header: Header = serde_json::from_slice(&header_bytes).map_err(
         busbar_contract::abi::sdk::auth_kit::json_error("malformed JWT header"),
     )?;
-    let mut payload =
-        decode_wiped(p).map_err(|_| "malformed JWT: payload is not base64url".to_string())?;
+    let mut payload = if decode_payload {
+        decode_wiped(p).map_err(|_| "malformed JWT: payload is not base64url".to_string())?
+    } else {
+        zeroize::Zeroizing::new(Vec::new())
+    };
     let mut signature =
         decode_wiped(s).map_err(|_| "malformed JWT: signature is not base64url".to_string())?;
 
-    let last_dot = token.rfind('.').expect("token has at least two dots here");
-    let signing_input = &token[..last_dot];
+    // The signing input ends where the signature segment starts: `s` is the last segment.
+    let signing_input = &token[..token.len() - s.len() - 1];
     Ok(Parts {
         header,
         payload: std::mem::take(&mut *payload),
@@ -220,13 +241,6 @@ pub fn verify_signature(parts: &Parts, key: &Jwk) -> Result<(), String> {
             crate::untrusted(alg)
         ))
     }
-}
-
-/// Deserialize the token's claims payload as JSON (the caller requires an object).
-pub fn claims(parts: &Parts) -> Result<Value, String> {
-    serde_json::from_slice(&parts.payload).map_err(busbar_contract::abi::sdk::auth_kit::json_error(
-        "malformed JWT claims",
-    ))
 }
 
 #[cfg(test)]
