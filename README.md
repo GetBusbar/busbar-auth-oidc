@@ -138,8 +138,10 @@ that are present but blank (omit them to select the default), and refuse
 `jwks_min_refetch_secs: 0`. They also check configured URL schemes:
 `issuer` and `authorization_endpoint` require HTTPS or HTTP to loopback;
 `token_endpoint` permits HTTPS or HTTP to a private or loopback host.
-The host still applies its destination guard, and discovery and JWKS
-fetches still require TLS. Response size and UTF-8 errors now identify
+The host still applies its destination guard (`advanced.block_private_addresses`
+with `advanced.allow_destinations`, the one setting that governs every outbound
+connection: an IdP on a private network is reached by listing its host there),
+and discovery and JWKS fetches still require TLS. Response size and UTF-8 errors now identify
 the discovery document, JWKS, or token response whose body failed.
 
 ### Differences from 1.5.5
