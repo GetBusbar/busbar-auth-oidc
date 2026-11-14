@@ -33,6 +33,7 @@ use crate::{check_jwks_url, OidcConfig, OidcModule};
 /// Invalid settings, blank strings (a `scopes` entry included), an issuer with surrounding
 /// whitespace, a zero refetch interval, or a disallowed endpoint scheme.
 pub fn config(cfg: &str) -> Result<OidcConfig, String> {
+    // TODO(cold): word these settings refusals through the central cold module.
     if cfg.trim().is_empty() {
         #[expect(
             clippy::disallowed_methods,
@@ -112,6 +113,7 @@ pub fn config(cfg: &str) -> Result<OidcConfig, String> {
 /// Keep the existing plaintext exceptions: local issuer/browser URLs, and private or loopback
 /// token endpoints. Destination authorization remains the host's.
 fn configured_url(key: &str, value: &str, token: bool) -> Result<(), String> {
+    // TODO(cold): word these settings refusals through the central cold module.
     // The issuer is matched EXACTLY against every token's `iss`; `Url::parse` would accept a
     // padded one that then matches no token.
     if key == "issuer" && value.trim() != value {

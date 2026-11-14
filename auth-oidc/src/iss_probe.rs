@@ -30,12 +30,7 @@ const PRIVATE_KEYS: [&str; 2] = [
 pub(crate) fn iss(payload: &[u8]) -> Option<Option<Cow<'_, str>>> {
     let range = payload.as_ptr() as usize..payload.as_ptr() as usize + payload.len();
     let mut de = serde_json::Deserializer::from_slice(payload);
-    let found = Walk {
-        range: range.clone(),
-        top: true,
-    }
-    .deserialize(&mut de)
-    .ok()?;
+    let found = Walk { range, top: true }.deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some(found)
 }

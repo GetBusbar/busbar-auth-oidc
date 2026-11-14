@@ -30,10 +30,7 @@ impl TokenResponse {
     /// A member read is a string, `null` or absent (`null` and absent are both `None`); any other
     /// type, or the member named twice, is refused. A body that is not one JSON object is refused.
     pub(crate) fn parse(body: &str) -> Result<Self, String> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only for a malformed response"
-        )]
+        // TODO(cold): word the malformed-response refusal through the central cold module.
         let [id_token, access_token, refresh_token] =
             busbar_contract::abi::sdk::cred::json_text_members(body.as_bytes(), MEMBERS)
                 .map_err(|error| format!("token response: {error}"))?;

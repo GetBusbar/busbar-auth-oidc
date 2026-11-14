@@ -922,7 +922,8 @@ impl OidcModule {
             AuthVerdict::Identify(principal) => {
                 // One identity, shared by the answer and the cache: no copy of its strings.
                 let principal = std::sync::Arc::new(principal);
-                self.verdicts.hold(token, &principal, now_unix, generation);
+                self.verdicts
+                    .hold(token, &principal, now_unix, now_mono, generation);
                 Judged::Identify(principal)
             }
             AuthVerdict::Pass => Judged::Pass,

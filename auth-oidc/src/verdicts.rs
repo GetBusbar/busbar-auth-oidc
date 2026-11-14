@@ -292,16 +292,23 @@ impl VerdictCache {
     /// landed since `generation` was captured.
     #[cfg(test)]
     pub fn put(&self, credential: &str, principal: &Principal, now: i64, generation: Generation) {
-        self.hold(credential, &Arc::new(principal.clone()), now, generation);
+        self.hold(
+            credential,
+            &Arc::new(principal.clone()),
+            now,
+            Instant::now(),
+            generation,
+        );
     }
 
     /// [`Self::put`] of an identity already shared: the cache holds another reference to it, no
-    /// copy.
+    /// copy. `now_mono` is the op's one monotonic reading, the clock [`Self::sweep`] is run on.
     pub fn hold(
         &self,
         credential: &str,
         principal: &Arc<Principal>,
         now: i64,
+        now_mono: Instant,
         generation: Generation,
     ) {
         let ttl = principal
@@ -318,7 +325,21 @@ impl VerdictCache {
         if *flushes != generation.0 {
             return;
         }
-        self.entries.insert(
+        if state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&k) {
+            // The expired ones go, then the oldest-inserted: each found through its order, not
+            // by a scan of every entry under the write lock.
+            state.drop_expired(now);
+            if state.entries.len() >= MAX_ENTRIES {
+                state.drop_oldest();
+            }
+        }
+        state.seq += 1;
+        let held_until = now_mono
+            .checked_add(Duration::from_secs(ttl).saturating_add(SWEEP_GRACE))
+            .unwrap_or_else(|| now_mono + SWEEP_GRACE);
+        let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
+        let inserted = state.seq;
+        state.insert(
             k,
             Entry {
                 expires_at,

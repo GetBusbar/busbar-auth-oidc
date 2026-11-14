@@ -18,6 +18,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
+// The door tests read the process clock through `use super::*`.
+#[cfg(test)]
+use std::time::Instant;
 
 use busbar_contract::abi::auth::{
     AuthPoints, AuthTail, BeginLoginIn, BeginLoginOut, CompleteLoginIn, FieldsIn, FieldsOut,
@@ -46,14 +49,14 @@ use busbar_contract::abi::sdk::life::{Counted, Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
 #[cfg(test)]
 use busbar_contract::auth::AuthVerdict;
-use busbar_contract::auth::{BeginLogin, LoginHttpResponse, LoginOutcome, Principal};
+use busbar_contract::auth::{LoginHttpResponse, LoginOutcome, Principal};
 use zeroize::Zeroizing;
 
 use crate::fetch::{Fetch, HostIo, IoState, NEEDS};
 use crate::flight::FLIGHT_MAX;
 use crate::open::{config, module};
 use crate::stripes::Striped;
-use crate::{OidcModule, Step};
+use crate::{BeginParts, OidcModule, Step};
 
 /// The plugin's name: the manifest name its release packs it under.
 pub const NAME: &str = "busbar-auth-oidc";
@@ -207,12 +210,10 @@ fn wait_until(
 
 /// The words of an op that cannot arm its backstop wake ([`wait_until`]).
 fn cannot_wait(e: &ConnFailure) -> Refusal {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text is built only for an op that cannot arm its backstop wake"
-    )]
-    let words = format!("oidc: cannot wait for the fetch another call is making: {e}");
-    Refusal::failed(words)
+    // TODO(cold): word the refusal through the central cold module.
+    Refusal::failed(format!(
+        "oidc: cannot wait for the fetch another call is making: {e}"
+    ))
 }
 
 /// The client secret `secrets` lends: its first entry, an empty one being none (the host lends an
@@ -307,14 +308,11 @@ impl Opened {
                 Ok(LoginOutcome::Identify(p)) => Login::Identity(p),
 
                 Ok(LoginOutcome::Reject) => Login::Bad,
-                Ok(LoginOutcome::Outage { retry_after_secs }) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the outage text is built only when the identity provider is unavailable"
-                    )]
-                    let why = "the identity provider is unavailable".to_string();
-                    Login::Outage(why, retry_after_secs.or_else(|| io.retry_after_secs()))
-                }
+                // TODO(cold): word the outage through the central cold module.
+                Ok(LoginOutcome::Outage { retry_after_secs }) => Login::Outage(
+                    "the identity provider is unavailable".to_string(),
+                    retry_after_secs.or_else(|| io.retry_after_secs()),
+                ),
                 Ok(LoginOutcome::SecurityCheckFailed) => Login::SecurityCheck,
                 Ok(
                     LoginOutcome::Authorize(_)
@@ -1565,8 +1563,14 @@ impl SafeSlot for Tick {
         let opened = oidc.now();
         let period = u64::try_from(opened.module.tick_period().as_nanos()).unwrap_or(u64::MAX);
         out.set(|o| &o.next_tick_ns, input.now_ns.saturating_add(period));
-        // The verdict cache gives back what a burst of identities grew it to.
-        opened.module.sweep_verdicts(Instant::now());
+        // The verdict cache gives back what a burst of identities grew it to, at the host's
+        // monotonic clock (the same clock its entries were held on).
+        opened
+            .module
+            .sweep_verdicts(crate::fetch::instant_of(reached_now(
+                h.host(),
+                instance.ticket(),
+            )));
         let ticket = instance.ticket();
         if ticket.is_none() {
             return Outcome::Ready;

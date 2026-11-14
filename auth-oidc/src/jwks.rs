@@ -39,6 +39,7 @@ impl KeyMaterial {
     /// problem becomes [`KeyMaterial::Unusable`] so it surfaces at verify time with an exact
     /// message (a P-256 key whose `x`/`y` are not 32 bytes is `Unusable` too).
     fn from_jwk(jwk: &Jwk) -> Self {
+        // TODO(cold): word the deferred key errors through the central cold module.
         match jwk.kty.as_str() {
             "RSA" => {
                 let n = match b64(jwk.n.as_deref(), "RSA modulus n") {
@@ -91,10 +92,7 @@ impl KeyMaterial {
 
 /// base64url-decode a required JWK field, with a naming error on absence/format.
 fn b64(field: Option<&str>, what: &str) -> Result<Vec<u8>, String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the naming error is built only for a malformed field"
-    )]
+    // TODO(cold): word the key refusals through the central cold module.
     let s = field.ok_or_else(|| format!("JWKS key missing {what}"))?;
     match URL_SAFE_NO_PAD.decode(s) {
         Ok(bytes) => Ok(bytes),
@@ -217,6 +215,7 @@ impl JwkSet {
     /// no keys is authoritative: the provider may have withdrawn every signing key. A nonempty
     /// document whose entries are all malformed is still an error.
     pub fn parse(body: &str) -> Result<Self, String> {
+        // TODO(cold): word these document refusals through the central cold module.
         if !crate::is_json_object(body.as_bytes()) {
             #[expect(
                 clippy::disallowed_methods,
@@ -228,7 +227,6 @@ impl JwkSet {
             busbar_contract::abi::sdk::auth_kit::json_error("invalid JWKS document"),
         )?;
         let entries = raw.keys.len();
-        // busbar:expect(bp::fresh_buffer, reason = "config: the key list is built once per fetched JWKS document, never per request")
         let mut keys = Vec::with_capacity(entries);
         for entry in &raw.keys {
             if !crate::is_json_object(entry.get().as_bytes()) {
@@ -299,23 +297,26 @@ impl JwkSet {
 
     /// [`Self::select`], in the same order, as an iterator: the per-token key lookup collects
     /// nothing.
-    pub fn selected<'a>(
-        &'a self,
-        kid: &'a str,
-        alg: Option<&str>,
-    ) -> impl Iterator<Item = &'a Jwk> + 'a {
-        let (only, by_kid) = match alg {
+    pub fn selected<'a>(&'a self, kid: &'a str, alg: Option<&str>) -> Matches<'a> {
+        match alg {
             Some(alg) if kid.is_empty() => {
-                let mut usable = self.keys.iter().filter(|k| k.signs(alg));
-                let only = match (usable.next(), usable.next()) {
-                    (Some(one), None) => Some(one),
+                let slot = match alg {
+                    crate::jwt::ALG_RS256 => Some(0),
+                    crate::jwt::ALG_ES256 => Some(1),
                     _ => None,
                 };
-                (only, None)
+                let one: &[u32] = match slot.map(|slot| &self.solo[slot]) {
+                    Some(Solo::One(at)) => at.as_slice(),
+                    _ => &[],
+                };
+                Matches {
+                    keys: &self.keys,
+                    at: one.iter(),
+                    kid: None,
+                }
             }
-            _ => (None, Some(self.find_all(kid))),
-        };
-        only.into_iter().chain(by_kid.into_iter().flatten())
+            _ => self.find_all(kid),
+        }
     }
 
     /// Find ALL keys whose `kid` matches `kid`. A JWT header names the `kid` that signed it; selecting
