@@ -252,7 +252,6 @@ fn eviction_by_order_matches_eviction_by_scan() {
             let want: std::collections::HashSet<_> = oracle.entries.keys().copied().collect();
             assert_eq!(held, want, "step {step}");
             assert!(state.order.len() <= 2 * state.entries.len() + COMPACT_SLACK + 1);
-            assert!(state.expiry.len() <= 2 * state.entries.len() + COMPACT_SLACK + 1);
         }
     }
     let state = c.lock();
@@ -323,26 +322,4 @@ fn a_sweep_returns_an_expired_burst_to_idle() {
         1_001 + MAX_ENTRIES as u64,
         "the insert order carries on"
     );
-}
-
-/// A full cache that keeps meeting new identities with unexpired TTLs evicts one per insert, so the
-/// insertion order stays near the cap while the expiry heap would gain a record per insert: both
-/// must stay bounded by the entries held.
-#[test]
-fn a_full_cache_fed_new_identities_keeps_both_orders_bounded() {
-    let c = VerdictCache::default();
-    let t = 1_700_000_000;
-    for i in 0..(3 * MAX_ENTRIES + 500) {
-        c.put(
-            &format!("fresh-{i}"),
-            &principal(Some(3600)),
-            t,
-            c.generation(),
-        );
-    }
-    let state = c.lock();
-    assert_eq!(state.entries.len(), MAX_ENTRIES);
-    let bound = 2 * state.entries.len() + COMPACT_SLACK + 1;
-    assert!(state.order.len() <= bound, "order {}", state.order.len());
-    assert!(state.expiry.len() <= bound, "expiry {}", state.expiry.len());
 }

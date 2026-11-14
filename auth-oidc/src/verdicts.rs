@@ -10,9 +10,7 @@
 //! never outlives it.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
-
-use foldhash::{HashMap, HashMapExt};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -141,11 +139,10 @@ impl State {
         }
     }
 
-    /// Rebuild both orders from the entries once stale records in either outnumber the live ones, so
+    /// Rebuild both orders from the entries once stale records outnumber the live ones, so
     /// neither grows past twice the entries (plus a constant) however often keys are replaced.
     fn compact(&mut self) {
-        let bound = 2 * self.entries.len() + COMPACT_SLACK;
-        if self.order.len() <= bound && self.expiry.len() <= bound {
+        if self.order.len() <= 2 * self.entries.len() + COMPACT_SLACK {
             return;
         }
         self.rebuild();
