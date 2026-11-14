@@ -16,10 +16,8 @@ pub(crate) struct TokenResponse {
     pub(crate) id_token: Option<Zeroizing<String>>,
     /// The access token: never read, but parsed into a wiped holder rather than left to a scratch
     /// buffer.
-    #[allow(dead_code)]
     access_token: Option<Zeroizing<String>>,
     /// The refresh token: as `access_token`.
-    #[allow(dead_code)]
     refresh_token: Option<Zeroizing<String>>,
 }
 
