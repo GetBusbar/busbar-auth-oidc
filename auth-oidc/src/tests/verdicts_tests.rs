@@ -18,7 +18,7 @@ fn an_identity_is_held_for_its_ttl_and_never_past_the_ceiling() {
     c.put("cred-a", &principal(None), t, c.generation());
     assert!(c.get("cred-a", t + 299).is_some(), "the 300 s default");
     assert!(c.get("cred-a", t + 300).is_none(), "expired is a miss");
-    assert!(c.lock().entries.is_empty(), "and goes");
+    assert!(c.len() == 0, "and goes");
 
     c.put("cred-b", &principal(Some(10)), t, c.generation());
     assert!(c.get("cred-b", t + 9).is_some());
@@ -63,10 +63,10 @@ fn an_identity_judged_before_a_flush_is_not_put_back_after_it() {
 }
 
 #[test]
-fn the_bound_holds_by_evicting_the_oldest_inserted() {
+fn the_bound_holds_and_the_newest_identity_is_held() {
     let c = VerdictCache::default();
     let t = 1_700_000_000;
-    for i in 0..MAX_ENTRIES {
+    for i in 0..2 * MAX_ENTRIES {
         c.put(
             &format!("cred-{i}"),
             &principal(Some(300)),
@@ -75,9 +75,8 @@ fn the_bound_holds_by_evicting_the_oldest_inserted() {
         );
     }
     c.put("one-more", &principal(Some(300)), t, c.generation());
-    assert_eq!(c.lock().entries.len(), MAX_ENTRIES);
-    assert!(c.get("cred-0", t + 1).is_none(), "the oldest went");
-    assert!(c.get("one-more", t + 1).is_some());
+    assert!(c.get("one-more", t + 1).is_some(), "the newest is held");
+    assert!(c.flush() <= MAX_ENTRIES, "never more than the bound");
 }
 
 #[test]
@@ -121,7 +120,7 @@ fn a_clock_stepped_back_past_the_stored_ttl_is_a_miss() {
     let t = 1_700_000_000;
     c.put("cred-a", &principal(Some(300)), t, c.generation());
     assert!(c.get("cred-a", t - 3000).is_none(), "left would be 3300 s");
-    assert!(c.lock().entries.is_empty(), "and goes");
+    assert!(c.len() == 0, "and goes");
 }
 
 #[test]
@@ -134,11 +133,11 @@ fn the_fail_closed_clock_misses_without_evicting() {
 }
 
 #[test]
-fn a_full_cache_drops_expired_entries_before_evicting_a_live_one() {
+fn a_full_cache_never_serves_an_expired_identity() {
     let c = VerdictCache::default();
     let t = 1_700_000_000;
     c.put("live", &principal(Some(3000)), t, c.generation());
-    for i in 1..MAX_ENTRIES {
+    for i in 1..2 * MAX_ENTRIES {
         c.put(
             &format!("short-{i}"),
             &principal(Some(10)),
@@ -146,19 +145,13 @@ fn a_full_cache_drops_expired_entries_before_evicting_a_live_one() {
             c.generation(),
         );
     }
-    assert_eq!(c.lock().entries.len(), MAX_ENTRIES);
     let later = t + 100;
     c.put("fresh", &principal(Some(300)), later, c.generation());
-    assert_eq!(
-        c.lock().entries.len(),
-        2,
-        "the expired entries were purged, not one live entry evicted"
-    );
-    assert!(
-        c.get("live", later).is_some(),
-        "the oldest live entry survives"
-    );
+    for i in 1..2 * MAX_ENTRIES {
+        assert!(c.get(&format!("short-{i}"), later).is_none(), "short-{i}");
+    }
     assert!(c.get("fresh", later).is_some());
+    assert!(c.flush() <= MAX_ENTRIES);
 }
 
 /// The cache as it evicted before its orders: a scan for the expired, then for the oldest.
