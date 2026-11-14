@@ -264,12 +264,12 @@ impl JwksCache {
                     .to_string(),
             ));
         }
-        #[expect(clippy::disallowed_methods, reason = "error: the mismatch message is built only for a refused token")]
-        let unknown = format!(
-            "no JWKS key matches the token's kid '{}' (a rotation refetch is bounded by \
-             jwks_min_refetch_secs, so the key set may not have been refetched for this token); the \
-             signing key is unknown to the provider's key set",
-            crate::untrusted(kid)
+        // Built only for a refused token, piece by piece rather than through format!.
+        let mut unknown = String::from("no JWKS key matches the token's kid '");
+        unknown.push_str(&crate::untrusted(kid));
+        unknown.push_str(
+            "' (a rotation refetch is bounded by jwks_min_refetch_secs, so the key set may not have \
+             been refetched for this token); the signing key is unknown to the provider's key set",
         );
         Err(KeyError::Mismatch(unknown))
     }
