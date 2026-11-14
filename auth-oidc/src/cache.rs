@@ -156,7 +156,10 @@ impl JwksCache {
         };
 
         let Some(set) = keys else {
-            // TODO(cold): word the outage through the central cold module.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the outage message is formatted only when no key set can be had"
+            )]
             return Step::Ready(Err(KeyError::Unavailable(format!(
                 "no JWKS has been fetched from {} yet (the last fetch attempt failed and the \
                  refetch rate limit is holding off the next one); cannot verify any token",
@@ -461,8 +464,11 @@ impl JwksCache {
         now: Instant,
     ) -> Result<Option<Arc<JwkSet>>, String> {
         if self.past_ceiling(inner, now) {
-            // TODO(cold): word the ceiling refusal through the central cold module.
-            Err(format!(
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the ceiling message is formatted only when the key set is refused"
+            )]
+            let past = format!(
                 "cached JWKS from {} is past the absolute staleness ceiling ({:?}) while every \
                  refetch attempt is failing or rate-limited; refusing to verify against a key set \
                  the provider may have rotated out because it was compromised",

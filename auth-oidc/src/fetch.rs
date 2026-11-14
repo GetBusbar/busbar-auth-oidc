@@ -315,8 +315,12 @@ fn body_name(need: u32) -> &'static str {
 
 /// The text for a body that is not UTF-8.
 fn not_utf8(need: u32, url: &str) -> String {
-    // TODO(cold): word it through the central cold module.
-    format!("{} {} body is not UTF-8", shown(url), body_name(need))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for a body that is not UTF-8"
+    )]
+    let words = format!("{} {} body is not UTF-8", shown(url), body_name(need));
+    words
 }
 
 /// `body` as text, refusing anything over `cap` bytes or not UTF-8.
@@ -359,9 +363,18 @@ static LAST_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 /// An `Instant` for the host's monotonic reading `mono_ns` (`None`: the clock could not be read,
 /// which answers the latest reading again). The host's clock is the kernel's one clock; the plugin
 /// reads no clock of its own, it places the host's reading on one `Instant` base.
-pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
-    // The process's one `Instant::now`, taken once on first use; every later reading is the host's.
-    let base = *BASE.get_or_init(Instant::now);
+fn instant_of(mono_ns: Option<u64>) -> Instant {
+    let base = match BASE.get() {
+        Some(base) => *base,
+        None => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: the process's one Instant is taken once, on first use; every later reading is the host's"
+            )]
+            let first = Instant::now();
+            *BASE.get_or_init(|| first)
+        }
+    };
     let offset = match mono_ns {
         Some(ns) => {
             let offset = ns.saturating_sub(*FIRST_NS.get_or_init(|| ns));
@@ -374,11 +387,20 @@ pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
         .unwrap_or(base)
 }
 
+/// A byte string an outbound request owns: the contract's `Request` holds owned bytes.
+fn owned(bytes: &[u8]) -> Vec<u8> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: an outbound request is built once per key-set or discovery refresh and owns its bytes"
+    )]
+    let copy = bytes.to_vec();
+    copy
+}
+
 /// The path and query a request to `url` names.
 fn head_target(url: &url::Url) -> Vec<u8> {
-    url[url::Position::BeforePath..url::Position::AfterQuery]
-        .as_bytes()
-        .to_vec()
+    let target = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    owned(target.as_bytes())
 }
 
 /// The GET of `url`.
@@ -396,7 +418,10 @@ pub fn get_request(url: &url::Url) -> Request {
 /// sealed client secret written there and nowhere else, wiped with the request), the form's
 /// content-type then the client's `accept`.
 pub fn post_exchange(url: &url::Url, form: &FormBody) -> Result<Exchange, ConnFailure> {
-    // TODO(cold): word the encoding failure through the central cold module.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for a form that cannot be encoded"
+    )]
     let body = form
         .encoded()
         .map_err(|e| ConnFailure::Failed(e.to_string()))?;
@@ -648,8 +673,12 @@ impl Fetch for HostIo<'_> {
     }
 
     fn refused(&mut self, why: &str) {
-        // TODO(cold): keep the refusal through the central cold module.
-        self.refusals.push(why.to_string());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal is kept, as text, only for a refused destination"
+        )]
+        let kept = why.to_string();
+        self.refusals.push(kept);
     }
 
     fn wake(&self, waiters: &[Ticket]) {

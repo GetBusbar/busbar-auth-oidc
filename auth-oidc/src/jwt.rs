@@ -172,8 +172,11 @@ enum Why<'a> {
 impl Why<'_> {
     /// The refusal's words.
     fn words(&self) -> String {
-        // TODO(cold): word the refusal through the central cold module.
-        match self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal text is built only for a token that was refused"
+        )]
+        let words = match self {
             Self::Crit(crit) => {
                 let named: Vec<String> = crit.iter().map(|c| crate::untrusted(c)).collect();
                 format!(
@@ -210,7 +213,8 @@ impl Why<'_> {
                 "unsupported/forbidden JWT alg '{}': only {ALG_RS256} and {ALG_ES256} are accepted",
                 crate::untrusted(alg)
             ),
-        }
+        };
+        words
     }
 }
 

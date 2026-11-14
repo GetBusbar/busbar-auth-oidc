@@ -9,9 +9,12 @@
 //! an expired one is never served and goes when it is next read. A flush drops everything, and a verdict reached before a flush
 //! never outlives it.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 
-use quick_cache::sync::Cache;
+use foldhash::{HashMap, HashMapExt};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use busbar_contract::auth::Principal;
 
@@ -83,6 +86,10 @@ struct Entry {
     /// The TTL it was stored with, seconds: no hit has more than this left (a clock stepped back
     /// would otherwise serve it past the ceiling).
     ttl: i64,
+    inserted: u64,
+    /// Past this instant (the process clock) the entry is surely no longer servable: its TTL and
+    /// [`SWEEP_GRACE`] have run out since it was held. A [`VerdictCache::sweep`] then drops it.
+    held_until: Instant,
     principal: Arc<Principal>,
 }
 
@@ -94,6 +101,10 @@ const SWEEP_GRACE: Duration = Duration::from_secs(120);
 #[derive(Default)]
 struct State {
     entries: HashMap<[u8; 32], Entry>,
+    /// `(expires_at, inserted)` to key: the expired entries, soonest first, without a sweep.
+    expiry: BTreeMap<(i64, u64), [u8; 32]>,
+    /// `inserted` to key: the oldest-inserted entry first.
+    order: BTreeMap<u64, [u8; 32]>,
     /// Monotonic insert counter: the eviction order.
     seq: u64,
     /// Bumped by every flush, in the critical section that clears the map.
@@ -182,20 +193,7 @@ const COMPACT_SLACK: usize = 64;
 /// concurrent hits never serialise.
 #[derive(Default)]
 pub struct VerdictCache {
-    entries: Cache<[u8; 32], Entry>,
-    /// The flush counter. A put holds it shared across its generation check and insert, and a
-    /// flush holds it exclusively across the bump and the clear, so a verdict reached before a
-    /// flush never lands after it.
-    flushes: RwLock<u64>,
-}
-
-impl Default for VerdictCache {
-    fn default() -> Self {
-        Self {
-            entries: Cache::new(MAX_ENTRIES),
-            flushes: RwLock::new(0),
-        }
-    }
+    state: RwLock<State>,
 }
 
 fn key(credential: &str) -> [u8; 32] {
@@ -276,13 +274,20 @@ impl VerdictCache {
             return None;
         }
         let k = key(credential);
-        let e = self.entries.get(&k)?;
-        if e.servable(now) {
-            let left = u64::try_from(e.expires_at.saturating_sub(now)).unwrap_or(0);
-            return Some(Hit {
-                ttl_secs: e.principal.ttl_secs.map(|_| left),
-                principal: e.principal,
-            });
+        {
+            let state = self.read();
+            match state.entries.get(&k) {
+                Some(e) if e.servable(now) => {
+                    let left = u64::try_from(e.expires_at.saturating_sub(now)).unwrap_or(0);
+                    return Some(f(&e.principal, e.principal.ttl_secs.map(|_| left)));
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        let mut state = self.lock();
+        if state.entries.get(&k).is_some_and(|e| !e.servable(now)) {
+            state.forget(&k);
         }
         self.entries.remove_if(&k, |e| !e.servable(now));
         None
@@ -344,7 +349,9 @@ impl VerdictCache {
             Entry {
                 expires_at,
                 ttl,
-                principal: Arc::new(principal.clone()),
+                inserted,
+                held_until,
+                principal: Arc::clone(principal),
             },
         );
     }
@@ -381,10 +388,10 @@ impl VerdictCache {
 
     /// Drop every entry (the admin flush, every `refresh`): how many there were.
     pub fn flush(&self) -> usize {
-        let mut flushes = self.flushes.write().unwrap_or_else(PoisonError::into_inner);
-        *flushes += 1;
-        let n = self.entries.len();
-        self.entries.clear();
+        let mut state = self.lock();
+        state.flushes += 1;
+        let n = state.entries.len();
+        state.clear();
         n
     }
 

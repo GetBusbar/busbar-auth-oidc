@@ -14,11 +14,13 @@ use zeroize::Zeroizing;
 pub(crate) struct TokenResponse {
     /// The OIDC identity token, the one member the login reads.
     pub(crate) id_token: Option<Zeroizing<String>>,
-    /// The access token: never read (hence the underscore), but parsed into a wiped holder rather than left
-    /// to a scratch buffer.
-    _access_token: Option<Zeroizing<String>>,
-    /// The refresh token: as `_access_token`.
-    _refresh_token: Option<Zeroizing<String>>,
+    /// The access token: never read by the login. It is parsed into a wiped holder rather than left
+    /// to a scratch buffer, and wiped when `parse` returns; test builds keep it to check the read.
+    #[cfg(test)]
+    access_token: Option<Zeroizing<String>>,
+    /// The refresh token: as `access_token`.
+    #[cfg(test)]
+    refresh_token: Option<Zeroizing<String>>,
 }
 
 /// The members read, in the order of [`TokenResponse`]'s fields.
@@ -30,14 +32,15 @@ impl TokenResponse {
     /// A member read is a string, `null` or absent (`null` and absent are both `None`); any other
     /// type, or the member named twice, is refused. A body that is not one JSON object is refused.
     pub(crate) fn parse(body: &str) -> Result<Self, String> {
-        // TODO(cold): word the malformed-response refusal through the central cold module.
-        let [id_token, access_token, refresh_token] =
+        let [id_token, _access_token, _refresh_token] =
             busbar_contract::abi::sdk::cred::json_text_members(body.as_bytes(), MEMBERS)
                 .map_err(|error| format!("token response: {error}"))?;
         Ok(Self {
             id_token,
-            _access_token: access_token,
-            _refresh_token: refresh_token,
+            #[cfg(test)]
+            access_token: _access_token,
+            #[cfg(test)]
+            refresh_token: _refresh_token,
         })
     }
 }

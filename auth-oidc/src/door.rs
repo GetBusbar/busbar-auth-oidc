@@ -13,14 +13,14 @@
 //! dropped-in `cdylib` (`busbar-auth-oidc-plugin`) exports the same door as its one symbol.
 
 use foldhash::HashMap;
+// The door tests build their maps with `HashMap::new()` through `use super::*`.
+#[cfg(test)]
+use foldhash::HashMapExt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
-// The door tests read the process clock through `use super::*`.
-#[cfg(test)]
-use std::time::Instant;
 
 use busbar_contract::abi::auth::{
     AuthPoints, AuthTail, BeginLoginIn, BeginLoginOut, CompleteLoginIn, FieldsIn, FieldsOut,
@@ -210,10 +210,12 @@ fn wait_until(
 
 /// The words of an op that cannot arm its backstop wake ([`wait_until`]).
 fn cannot_wait(e: &ConnFailure) -> Refusal {
-    // TODO(cold): word the refusal through the central cold module.
-    Refusal::failed(format!(
-        "oidc: cannot wait for the fetch another call is making: {e}"
-    ))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text is built only for an op that cannot arm its backstop wake"
+    )]
+    let words = format!("oidc: cannot wait for the fetch another call is making: {e}");
+    Refusal::failed(words)
 }
 
 /// The client secret `secrets` lends: its first entry, an empty one being none (the host lends an
@@ -308,11 +310,14 @@ impl Opened {
                 Ok(LoginOutcome::Identify(p)) => Login::Identity(p),
 
                 Ok(LoginOutcome::Reject) => Login::Bad,
-                // TODO(cold): word the outage through the central cold module.
-                Ok(LoginOutcome::Outage { retry_after_secs }) => Login::Outage(
-                    "the identity provider is unavailable".to_string(),
-                    retry_after_secs.or_else(|| io.retry_after_secs()),
-                ),
+                Ok(LoginOutcome::Outage { retry_after_secs }) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the outage text is built only when the identity provider is unavailable"
+                    )]
+                    let why = "the identity provider is unavailable".to_string();
+                    Login::Outage(why, retry_after_secs.or_else(|| io.retry_after_secs()))
+                }
                 Ok(LoginOutcome::SecurityCheckFailed) => Login::SecurityCheck,
                 Ok(
                     LoginOutcome::Authorize(_)
@@ -647,8 +652,8 @@ impl Oidc {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&ticket)
             .unwrap_or_default();
-        let mut io = HostIo::new(Some(host), ticket, state, opened.module.anchored());
-        let readied = opened.module.ready(io.instant(), &mut io);
+        let mut io = HostIo::new(Some(host), ticket, state);
+        let readied = opened.module.ready(Instant::now(), &mut io);
         if let Some(out) = out {
             raise_refusals(&opened.module, &mut io, out);
             // Waiting on another op's fetch: its settle wakes this ticket, and the backstop
@@ -689,8 +694,8 @@ impl Oidc {
         epoch: &Arc<()>,
         out: &mut Out<'_, O>,
     ) -> Outcome {
-        let mut io = HostIo::new(host, ticket, state, opened.module.anchored());
-        let refreshed = opened.module.refresh_ahead(io.instant(), &mut io);
+        let mut io = HostIo::new(host, ticket, state);
+        let refreshed = opened.module.refresh_ahead(Instant::now(), &mut io);
         raise_refusals(&opened.module, &mut io, out);
         match refreshed {
             Step::Pending => {

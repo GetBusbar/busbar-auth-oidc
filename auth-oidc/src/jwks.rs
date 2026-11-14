@@ -92,7 +92,10 @@ impl KeyMaterial {
 
 /// base64url-decode a required JWK field, with a naming error on absence/format.
 fn b64(field: Option<&str>, what: &str) -> Result<Vec<u8>, String> {
-    // TODO(cold): word the key refusals through the central cold module.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the naming error is built only for a malformed field"
+    )]
     let s = field.ok_or_else(|| format!("JWKS key missing {what}"))?;
     match URL_SAFE_NO_PAD.decode(s) {
         Ok(bytes) => Ok(bytes),
@@ -227,6 +230,7 @@ impl JwkSet {
             busbar_contract::abi::sdk::auth_kit::json_error("invalid JWKS document"),
         )?;
         let entries = raw.keys.len();
+        // busbar:expect(bp::fresh_buffer, reason = "config: the key list is built once per fetched JWKS document, never per request")
         let mut keys = Vec::with_capacity(entries);
         for entry in &raw.keys {
             if !crate::is_json_object(entry.get().as_bytes()) {
