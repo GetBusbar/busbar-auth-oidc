@@ -9,7 +9,8 @@
 //! go, then the oldest-inserted. A flush drops everything, and a verdict reached before a flush
 //! never outlives it.
 
-use std::collections::HashMap;
+use foldhash::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use busbar_contract::auth::Principal;
@@ -87,6 +88,10 @@ struct Entry {
 #[derive(Default)]
 struct State {
     entries: HashMap<[u8; 32], Entry>,
+    /// `(expires_at, inserted)` to key: the expired entries, soonest first, without a sweep.
+    expiry: BTreeMap<(i64, u64), [u8; 32]>,
+    /// `inserted` to key: the oldest-inserted entry first.
+    order: BTreeMap<u64, [u8; 32]>,
     /// Monotonic insert counter: the eviction order.
     seq: u64,
     /// Bumped by every flush, in the critical section that clears the map.
@@ -105,6 +110,40 @@ fn key(credential: &str) -> [u8; 32] {
     let mut k = [0_u8; 32];
     k.copy_from_slice(digest.as_ref());
     k
+}
+
+impl State {
+    /// Drop `k` and its rows in both indexes.
+    fn forget(&mut self, k: &[u8; 32]) {
+        if let Some(e) = self.entries.remove(k) {
+            self.expiry.remove(&(e.expires_at, e.inserted));
+            self.order.remove(&e.inserted);
+        }
+    }
+
+    /// Drop every entry no longer served at `now` (`expires_at <= now`), soonest first: only the
+    /// expired ones are visited.
+    fn purge_expired(&mut self, now: i64) {
+        while let Some(first) = self.expiry.first_entry() {
+            if first.key().0 > now {
+                break;
+            }
+            let (_, k) = first.remove_entry();
+            if let Some(e) = self.entries.remove(&k) {
+                self.order.remove(&e.inserted);
+            }
+        }
+    }
+
+    /// Drop the oldest-inserted entry.
+    fn evict_oldest(&mut self) {
+        if let Some(first) = self.order.first_entry() {
+            let k = first.remove();
+            if let Some(e) = self.entries.remove(&k) {
+                self.expiry.remove(&(e.expires_at, e.inserted));
+            }
+        }
+    }
 }
 
 impl Entry {
@@ -149,7 +188,7 @@ impl VerdictCache {
         }
         let mut state = self.lock();
         if state.entries.get(&k).is_some_and(|e| !e.servable(now)) {
-            state.entries.remove(&k);
+            state.forget(&k);
         }
         None
     }
@@ -170,27 +209,25 @@ impl VerdictCache {
         if state.flushes != generation.0 {
             return;
         }
-        let State { entries, seq, .. } = &mut *state;
-        if entries.len() >= MAX_ENTRIES && !entries.contains_key(&k) {
-            entries.retain(|_, e| e.expires_at > now);
-            if entries.len() >= MAX_ENTRIES {
-                if let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.inserted)
-                    .map(|(k, _)| *k)
-                {
-                    entries.remove(&oldest);
-                }
+        if state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&k) {
+            state.purge_expired(now);
+            if state.entries.len() >= MAX_ENTRIES {
+                state.evict_oldest();
             }
         }
-        *seq += 1;
+        state.seq += 1;
+        let inserted = state.seq;
         let ttl = i64::try_from(ttl).unwrap_or(i64::MAX);
-        entries.insert(
+        let expires_at = now.saturating_add(ttl);
+        state.forget(&k);
+        state.expiry.insert((expires_at, inserted), k);
+        state.order.insert(inserted, k);
+        state.entries.insert(
             k,
             Entry {
-                expires_at: now.saturating_add(ttl),
+                expires_at,
                 ttl,
-                inserted: *seq,
+                inserted,
                 principal: Arc::new(principal.clone()),
             },
         );
@@ -202,6 +239,8 @@ impl VerdictCache {
         state.flushes += 1;
         let n = state.entries.len();
         state.entries.clear();
+        state.expiry.clear();
+        state.order.clear();
         n
     }
 }

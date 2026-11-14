@@ -14,13 +14,11 @@ use zeroize::Zeroizing;
 pub(crate) struct TokenResponse {
     /// The OIDC identity token, the one member the login reads.
     pub(crate) id_token: Option<Zeroizing<String>>,
-    /// The access token: never read, but parsed into a wiped holder rather than left to a scratch
-    /// buffer.
-    #[allow(dead_code)]
-    access_token: Option<Zeroizing<String>>,
-    /// The refresh token: as `access_token`.
-    #[allow(dead_code)]
-    refresh_token: Option<Zeroizing<String>>,
+    /// The access token: never read (hence the underscore), but parsed into a wiped holder rather than left
+    /// to a scratch buffer.
+    _access_token: Option<Zeroizing<String>>,
+    /// The refresh token: as `_access_token`.
+    _refresh_token: Option<Zeroizing<String>>,
 }
 
 /// The members read, in the order of [`TokenResponse`]'s fields.
@@ -32,13 +30,17 @@ impl TokenResponse {
     /// A member read is a string, `null` or absent (`null` and absent are both `None`); any other
     /// type, or the member named twice, is refused. A body that is not one JSON object is refused.
     pub(crate) fn parse(body: &str) -> Result<Self, String> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal text is built only for a malformed response"
+        )]
         let [id_token, access_token, refresh_token] =
             busbar_contract::abi::sdk::cred::json_text_members(body.as_bytes(), MEMBERS)
                 .map_err(|error| format!("token response: {error}"))?;
         Ok(Self {
             id_token,
-            access_token,
-            refresh_token,
+            _access_token: access_token,
+            _refresh_token: refresh_token,
         })
     }
 }
