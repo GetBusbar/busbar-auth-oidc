@@ -398,3 +398,41 @@ pub(crate) fn settings_forbidden_url_part(key: &str) -> String {
 pub(crate) fn settings_https_only(key: &str, exception: &str) -> String {
     format!("settings.{key}: must be an https URL (plain http only to a {exception} host)")
 }
+
+// ---- one-time copies and readings ----------------------------------------------------------
+
+/// A credential holding a copy of `bytes`, wiped on drop.
+#[cold]
+#[inline(never)]
+pub(crate) fn captured(bytes: &[u8]) -> busbar_contract::abi::sdk::cred::Cred {
+    busbar_contract::abi::sdk::cred::Cred::captured(zeroize::Zeroizing::new(bytes.to_vec()))
+}
+
+/// A copy of `bytes` in a buffer wiped on drop.
+#[cold]
+#[inline(never)]
+pub(crate) fn wiped_bytes(bytes: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
+    zeroize::Zeroizing::new(bytes.to_vec())
+}
+
+/// A copy of `bytes` the host-credential holder wipes on drop and compares in constant time.
+#[cold]
+#[inline(never)]
+pub(crate) fn held_bytes(bytes: &[u8]) -> busbar_contract::abi::sdk::cred::Held<Vec<u8>> {
+    busbar_contract::abi::sdk::cred::Held::new(bytes.to_vec())
+}
+
+/// An owned copy of `bytes`.
+#[cold]
+#[inline(never)]
+pub(crate) fn owned_bytes(bytes: &[u8]) -> Vec<u8> {
+    bytes.to_vec()
+}
+
+/// The process's one `Instant`, read once: every later reading is the host's monotonic clock placed
+/// on it ([`crate::fetch::instant_of`]).
+#[cold]
+#[inline(never)]
+pub(crate) fn first_instant() -> std::time::Instant {
+    std::time::Instant::now()
+}

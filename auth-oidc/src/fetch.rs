@@ -262,14 +262,7 @@ static LAST_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
     let base = match BASE.get() {
         Some(base) => *base,
-        None => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the process's one Instant is taken once, on first use; every later reading is the host's"
-            )]
-            let first = Instant::now();
-            *BASE.get_or_init(|| first)
-        }
+        None => *BASE.get_or_init(crate::cold::first_instant),
     };
     let offset = match mono_ns {
         Some(ns) => {
@@ -285,12 +278,7 @@ pub(crate) fn instant_of(mono_ns: Option<u64>) -> Instant {
 
 /// A byte string an outbound request owns: the contract's `Request` holds owned bytes.
 fn owned(bytes: &[u8]) -> Vec<u8> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: an outbound request is built once per key-set or discovery refresh and owns its bytes"
-    )]
-    let copy = bytes.to_vec();
-    copy
+    crate::cold::owned_bytes(bytes)
 }
 
 /// The path and query a request to `url` names.

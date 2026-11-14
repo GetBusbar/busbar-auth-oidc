@@ -210,12 +210,7 @@ fn cannot_wait(e: &ConnFailure) -> Refusal {
 /// empty entry for a provider with no `browser_login.client_secret`).
 fn lent_secret(secrets: &[&[u8]]) -> Option<Cred> {
     let lent = secrets.first().filter(|s| !s.is_empty());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the lent secret is copied into its wiped holder once, when the instance opens"
-    )]
-    let secret = lent.map(|s| Cred::captured(Zeroizing::new(s.to_vec())));
-    secret
+    lent.map(|s| crate::cold::captured(s))
 }
 
 /// One opened module: what `open` built from one settings blob and its lent secrets.
@@ -235,11 +230,7 @@ impl Opened {
         if secret.as_ref().is_some_and(|s| !s.is_text()) {
             return Err(Refusal::failed("secrets: `client_secret` is not UTF-8"));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the settings are kept, as bytes, once when the instance opens"
-        )]
-        let settings = settings.to_vec();
+        let settings = crate::cold::owned_bytes(settings);
         Ok(Self {
             module,
             secret,
@@ -337,16 +328,8 @@ impl Reached {
     /// Whether it was kept for the callback naming `state` and `code`: both compared in constant
     /// time, and both always compared.
     fn serves(&self, state: &[u8], code: &[u8]) -> bool {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the held answer is compared only on the re-call of a short login answer"
-        )]
-        let state = self.state == cred::Held::new(state.to_vec());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the held answer is compared only on the re-call of a short login answer"
-        )]
-        let code = self.code == cred::Held::new(code.to_vec());
+        let state = self.state == crate::cold::held_bytes(state);
+        let code = self.code == crate::cold::held_bytes(code);
         state & code
     }
 }
@@ -420,14 +403,10 @@ fn hold_short_login(
             },
         );
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the answer did not fit the host's buffer, so the callback's state and code are kept for its one re-call"
-    )]
     let held = Reached {
         at: now,
-        state: cred::Held::new(short.state.to_vec()),
-        code: cred::Held::new(short.code.to_vec()),
+        state: crate::cold::held_bytes(short.state),
+        code: crate::cold::held_bytes(short.code),
         principal: short.principal,
     };
     let mut reached = oidc.reached.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1079,10 +1058,6 @@ fn verify_answer(
     }
     // Reserve under the bound, but never call lease code while holding this map's lock:
     // releasing the lease invokes ReleaseVerify, which takes the same lock.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the answer did not fit the host's buffer, so the credential is kept, wiped, for its one re-call"
-    )]
     verified.insert(
         key,
         Verified {
@@ -1091,11 +1066,10 @@ fn verify_answer(
             marker: marker.clone(),
             principal: principal.cloned(),
             ttl,
-            credential: Zeroizing::new(
+            credential: crate::cold::wiped_bytes(
                 credential
                     .filter(|_| principal.is_some())
-                    .unwrap_or_default()
-                    .to_vec(),
+                    .unwrap_or_default(),
             ),
             decision,
             verdict,
