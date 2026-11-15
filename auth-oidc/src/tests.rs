@@ -2434,7 +2434,7 @@ fn the_token_response_holds_its_tokens_in_wiped_holders() {
         r#"{"id_token":"a.b.c","access_token":"at","refresh_token":"rt","token_type":"Bearer","expires_in":3600,"x":{"y":[1]}}"#,
     )
     .expect("a token response parses, unknown members ignored");
-    let held: &zeroize::Zeroizing<String> = r.id_token.as_ref().expect("an id_token");
+    let held: &busbar_contract::secure::SecureString = r.id_token.as_ref().expect("an id_token");
     assert_eq!(held.as_str(), "a.b.c");
     let err = TokenResponse::parse("not json SECRET")
         .err()

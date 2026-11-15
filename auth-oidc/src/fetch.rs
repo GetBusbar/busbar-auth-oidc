@@ -224,15 +224,17 @@ fn body_name(need: u32) -> &'static str {
 /// `body` as text, refusing anything over `cap` bytes or not UTF-8.
 fn capped_for(need: u32, url: &str, body: Vec<u8>, cap: usize) -> Result<String, String> {
     if need == NEED_TOKEN {
-        let mut body = zeroize::Zeroizing::new(body);
+        let mut body = busbar_contract::secure::SecureVec::from(body);
         if body.len() > cap {
             return Err(crate::cold::over_cap(body_name(need), url, cap));
         }
         // The text is the held buffer itself, moved out: no second copy of the token is made.
-        return match String::from_utf8(std::mem::take(&mut *body)) {
+        return match String::from_utf8(std::mem::take(&mut body).into_vec()) {
             Ok(text) => Ok(text),
             Err(refused) => {
-                drop(zeroize::Zeroizing::new(refused.into_bytes()));
+                drop(busbar_contract::secure::SecureVec::from(
+                    refused.into_bytes(),
+                ));
                 Err(crate::cold::not_utf8(body_name(need), url))
             }
         };

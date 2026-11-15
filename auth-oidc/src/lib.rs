@@ -842,7 +842,7 @@ impl OidcModule {
                 return Step::Ready(Err(e));
             }
         };
-        let Some(id_token) = body.id_token.as_deref().map(String::as_str) else {
+        let Some(id_token) = body.id_token.as_deref() else {
             tracing::warn!(
                 module = "oidc",
                 "OIDC token endpoint response carries no id_token; login unavailable"
@@ -955,7 +955,8 @@ impl OidcModule {
         now_mono: Instant,
         io: &mut dyn Fetch,
     ) -> Step<Result<AuthVerdict, String>> {
-        let Some(payload) = jwt::payload(token).map(zeroize::Zeroizing::new) else {
+        let Some(payload) = jwt::payload(token).map(busbar_contract::secure::SecureVec::from)
+        else {
             tracing::debug!(
                 module = "oidc",
                 "bearer is not a JWT: not this provider's credential; passed to the next auth"

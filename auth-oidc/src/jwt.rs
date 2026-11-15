@@ -9,6 +9,7 @@
 
 use crate::jwks::{Jwk, KeyMaterial};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use busbar_contract::secure::SecureVec;
 use serde::Deserialize;
 use std::borrow::Cow;
 
@@ -53,8 +54,8 @@ pub struct Parts<'a> {
 impl Drop for Parts<'_> {
     /// The decoded payload and signature are wiped: with the header they re-encode to the token.
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.payload);
-        zeroize::Zeroize::zeroize(&mut self.signature);
+        drop(SecureVec::from(std::mem::take(&mut self.payload)));
+        drop(SecureVec::from(std::mem::take(&mut self.signature)));
     }
 }
 
@@ -64,9 +65,7 @@ impl Drop for Parts<'_> {
 pub fn payload(token: &str) -> Option<Vec<u8>> {
     let mut it = token.split('.');
     match (it.next(), it.next(), it.next(), it.next()) {
-        (Some(_), Some(p), Some(_), None) => decode_wiped(p)
-            .ok()
-            .map(|mut bytes| std::mem::take(&mut *bytes)),
+        (Some(_), Some(p), Some(_), None) => decode_wiped(p).ok().map(SecureVec::into_vec),
         _ => None,
     }
 }
@@ -80,10 +79,8 @@ pub fn may_be_compact(token: &str) -> bool {
 
 /// Decode into a preallocated wiped buffer, including on a late base64 error. The encoded
 /// length bounds the decoded length, so decoding never reallocates a partial credential.
-pub(crate) fn decode_wiped(
-    encoded: &str,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, base64::DecodeSliceError> {
-    let mut bytes = zeroize::Zeroizing::new(vec![0; encoded.len()]);
+pub(crate) fn decode_wiped(encoded: &str) -> Result<SecureVec, base64::DecodeSliceError> {
+    let mut bytes = SecureVec::zeroed(encoded.len());
     let len = URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes)?;
     bytes.truncate(len);
     Ok(bytes)
@@ -129,7 +126,7 @@ fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, Cow<'stati
     let mut payload = if decode_payload {
         decode_wiped(p).map_err(|_| Cow::Borrowed("malformed JWT: payload is not base64url"))?
     } else {
-        zeroize::Zeroizing::new(Vec::new())
+        SecureVec::new()
     };
     let mut signature =
         decode_wiped(s).map_err(|_| Cow::Borrowed("malformed JWT: signature is not base64url"))?;
@@ -138,8 +135,8 @@ fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, Cow<'stati
     let signing_input = &token[..token.len() - s.len() - 1];
     Ok(Parts {
         header,
-        payload: std::mem::take(&mut *payload),
-        signature: std::mem::take(&mut *signature),
+        payload: std::mem::take(&mut payload).into_vec(),
+        signature: std::mem::take(&mut signature).into_vec(),
         signing_input,
     })
 }
@@ -221,8 +218,8 @@ fn check_signature<'a>(parts: &'a Parts, key: &'a Jwk) -> Result<(), Why<'a>> {
         };
         busbar_contract::crypto::rsa::verify_components(
             busbar_contract::crypto::rsa::Scheme::Pkcs1Sha256,
-            &n,
-            &e,
+            n,
+            e,
             parts.signing_input.as_bytes(),
             &parts.signature,
         )
@@ -244,7 +241,7 @@ fn check_signature<'a>(parts: &'a Parts, key: &'a Jwk) -> Result<(), Why<'a>> {
             KeyMaterial::Rsa { .. } => return Err(Why::MaterialKind),
         };
         busbar_contract::crypto::ecdsa_p256::verify_fixed(
-            &point,
+            point,
             parts.signing_input.as_bytes(),
             &parts.signature,
         )

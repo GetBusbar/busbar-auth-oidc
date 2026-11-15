@@ -47,7 +47,6 @@ use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
 #[cfg(test)]
 use busbar_contract::auth::AuthVerdict;
 use busbar_contract::auth::{LoginHttpResponse, LoginOutcome, Principal};
-use zeroize::Zeroizing;
 
 use crate::fetch::{Fetch, HostIo, IoState, NEEDS};
 use crate::flight::FLIGHT_MAX;
@@ -466,7 +465,7 @@ struct Verified {
     marker: Arc<()>,
     principal: Option<Principal>,
     ttl: Option<u64>,
-    credential: Zeroizing<Vec<u8>>,
+    credential: busbar_contract::secure::SecureVec,
     decision: u32,
     verdict: u32,
 }
@@ -823,7 +822,9 @@ struct Parked {
 impl Drop for Parked {
     fn drop(&mut self) {
         if let Some(answer) = self.answer.as_mut() {
-            zeroize::Zeroize::zeroize(&mut answer.body);
+            drop(busbar_contract::secure::SecureString::from(std::mem::take(
+                &mut answer.body,
+            )));
         }
     }
 }
@@ -1176,7 +1177,7 @@ impl SafeSlot for Verify {
             return answer(
                 kept.principal.as_ref(),
                 kept.ttl,
-                Some(&kept.credential),
+                Some(kept.credential.as_slice()),
                 Some((input.strip(), kept.decision)),
                 input.field(|i| &i.out_buf),
                 &mut out,
@@ -1603,6 +1604,7 @@ mod table {
         Begin, Complete, Drive, FieldsIn, FieldsOut, NotServed, Oidc, OpenOutboundIn,
         OpenOutboundOut, OutboundReadyIn, OutboundReadyOut, Ready, Safe, Tick, Verify,
     };
+    use busbar_contract::abi::auth::{ServeIn, ServeOut};
     use busbar_contract::abi::sdk::life::{
         Cancel, Close, Open, Refresh, Release, Retire, Validate,
     };
@@ -1629,6 +1631,7 @@ mod table {
             open_outbound: Safe<NotServed<OpenOutboundIn, OpenOutboundOut>>,
             outbound_ready: Safe<NotServed<OutboundReadyIn, OutboundReadyOut>>,
             fields: Safe<NotServed<FieldsIn, FieldsOut>>,
+            serve: Safe<NotServed<ServeIn, ServeOut>>,
         },
     }
 }

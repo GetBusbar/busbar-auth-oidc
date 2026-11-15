@@ -411,8 +411,8 @@ pub(crate) fn captured(bytes: &[u8]) -> busbar_contract::abi::sdk::cred::Cred {
 /// A copy of `bytes` in a buffer wiped on drop.
 #[cold]
 #[inline(never)]
-pub(crate) fn wiped_bytes(bytes: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
-    zeroize::Zeroizing::new(bytes.to_vec())
+pub(crate) fn wiped_bytes(bytes: &[u8]) -> busbar_contract::secure::SecureVec {
+    busbar_contract::secure::SecureVec::from(bytes)
 }
 
 /// A copy of `bytes` the host-credential holder wipes on drop and compares in constant time.
