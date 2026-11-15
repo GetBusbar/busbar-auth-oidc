@@ -51,6 +51,11 @@ rc_buffer = "deny"
 large_stack_arrays = "deny"
 large_futures = "deny"
 
+# Template check 4 (SDK-SAFE-TEST-HOST r7 10.6): the members' test-only features. None: every test
+# feature this repository uses is enabled on a [dev-dependencies] edge, never by a member feature.
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.dependencies]
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }

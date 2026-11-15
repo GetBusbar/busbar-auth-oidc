@@ -1424,6 +1424,12 @@ mod destination_tests;
 /// The validated plugin entry and its generated registration descriptor.
 pub use door::{door, MACRO_DOOR};
 
+// No copy of a token outlives its use: the Q24 process-memory canary scan (Linux's /proc), with
+// the test facade's watched allocator; no unsafe and no allocator of this crate's own.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/token_wipe.rs"]
+mod token_wipe;
+
 #[cfg(test)]
 #[path = "tests/entra_live_check.rs"]
 mod entra_live_check;

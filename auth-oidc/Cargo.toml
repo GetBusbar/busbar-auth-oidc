@@ -38,6 +38,9 @@ zeroize = { workspace = true }
 
 
 [dev-dependencies]
+# THE PLUGIN TEST FACADE: its `Watch` allocator is the wipe tests' freed-block scan
+# (src/tests/token_wipe.rs, with the Q24 process-memory canary scan).
+busbar-plugin-test = { workspace = true }
 jsonschema = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Diagnostic assertions use a local test subscriber; test-seal is for sealed values.

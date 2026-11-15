@@ -30,6 +30,9 @@ busbar-plugin-test = { workspace = true }
 # THE SHARED HOST-SERVICES DOUBLE (`busbar_contract::services::double`): the dev-only
 # `services-double` feature, on this edge alone; a test's host overrides only what it serves.
 busbar-contract = { workspace = true, features = ["test-seal", "test-support"] }
+# PENDING SDK ROWS (S2-STH-P-oidc): this edge and the test-seal edge above stay only for the raw-ABI
+# conformance support (tests/conformance.rs, tests/support/{shared,conformance,retry_after,e2e}.rs)
+# and tests/former_names.rs, which the facade cannot drive yet; they go when those rows land.
 # Dev-only, same pinned busbar rev as busbar-contract (one busbar source resolves). The linked +
 # dropped-in conformance test (tests/conformance.rs) signs, packs, scans and admits the built cdylib
 # and the linked door through the REAL loader's door validation and dispatcher; the end-to-end test
