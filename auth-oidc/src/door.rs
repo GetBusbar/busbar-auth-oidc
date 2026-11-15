@@ -186,18 +186,11 @@ fn reached_now(
 /// fetch never settles.
 const WAIT_NS: u64 = FLIGHT_MAX.as_nanos() as u64;
 
-/// When an op waiting on another op's fetch is woken at the latest: [`WAIT_NS`] past the host's
-/// monotonic clock, or why that clock cannot be read.
-fn wait_until(
-    host: Option<&Host<busbar_contract::plugin::markers::AuthKind>>,
-    ticket: Ticket,
-) -> Result<u64, ConnFailure> {
-    let host = host.ok_or(ConnFailure::Unarmed)?;
-    match host.connector(ticket).clock_now() {
-        Poll::Ready(Ok(r)) => Ok(r.mono_ns.saturating_add(WAIT_NS)),
-        Poll::Ready(Err(e)) => Err(e),
-        Poll::Pending => Err(ConnFailure::Fault),
-    }
+/// When an op waiting on another op's fetch is woken at the latest: [`WAIT_NS`] past the op's one
+/// reading of the host's monotonic clock (the reading it judged at, [`HostIo::mono_ns`]), or why
+/// that clock cannot be read.
+fn wait_until<'a>(io: &'a HostIo<'_>) -> Result<u64, &'a ConnFailure> {
+    io.mono_ns().map(|mono| mono.saturating_add(WAIT_NS))
 }
 
 /// The words of an op that cannot arm its backstop wake ([`wait_until`]).
@@ -621,9 +614,9 @@ impl Oidc {
             // Waiting on another op's fetch: its settle wakes this ticket, and the backstop
             // re-enters it should that op never come back ([`WAIT_NS`]).
             if matches!(readied, Step::Wait) {
-                match wait_until(Some(host), ticket) {
+                match wait_until(&io) {
                     Ok(at) => out.wake_at(at),
-                    Err(e) => return Poll::Ready(Err(cannot_wait(&e))),
+                    Err(e) => return Poll::Ready(Err(cannot_wait(e))),
                 }
             }
         }
@@ -867,16 +860,15 @@ fn resume_after<'h>(
 /// backstop timer at that fetch's bound.
 fn pend<O: AbiOut>(
     instance: &Instance<'_, Held<Oidc>, busbar_contract::plugin::markers::AuthKind>,
-    host: Option<&Host<busbar_contract::plugin::markers::AuthKind>>,
     io: HostIo<'_>,
     mut parked: Parked,
     out: &mut Out<'_, O>,
     wait: bool,
 ) -> Outcome {
     if wait {
-        match wait_until(host, instance.ticket()) {
+        match wait_until(&io) {
             Ok(at) => out.wake_at(at),
-            Err(e) => return out.fail(cannot_wait(&e)),
+            Err(e) => return out.fail(cannot_wait(e)),
         }
     }
     parked.io = io.into_state();
@@ -1265,8 +1257,8 @@ impl SafeSlot for Verify {
             Step::Pending | Step::Wait if ticketless => return Outcome::Refused,
             Step::Ready(Ok(v)) => v,
             Step::Ready(Err(e)) => return out.fail(Refusal::failed(e)),
-            Step::Pending => return pend(&instance, h.host(), io, parked, &mut out, false),
-            Step::Wait => return pend(&instance, h.host(), io, parked, &mut out, true),
+            Step::Pending => return pend(&instance, io, parked, &mut out, false),
+            Step::Wait => return pend(&instance, io, parked, &mut out, true),
         };
 
         let (p, verdict, decision) = match &verdict {
@@ -1335,8 +1327,8 @@ impl SafeSlot for Begin {
                  was discovered",
             )),
             Step::Ready(Err(e)) => out.fail(Refusal::failed(e)),
-            Step::Pending => pend(&instance, h.host(), io, parked, &mut out, false),
-            Step::Wait => pend(&instance, h.host(), io, parked, &mut out, true),
+            Step::Pending => pend(&instance, io, parked, &mut out, false),
+            Step::Wait => pend(&instance, io, parked, &mut out, true),
         }
     }
 }
@@ -1427,8 +1419,8 @@ impl SafeSlot for Complete {
                         out.set(|o| &o.verdict, LOGIN_SECURITY_CHECK_FAILED);
                         return Outcome::Ready;
                     }
-                    Step::Pending => return pend(&instance, h.host(), io, parked, &mut out, false),
-                    Step::Wait => return pend(&instance, h.host(), io, parked, &mut out, true),
+                    Step::Pending => return pend(&instance, io, parked, &mut out, false),
+                    Step::Wait => return pend(&instance, io, parked, &mut out, true),
                 }
             }
         };

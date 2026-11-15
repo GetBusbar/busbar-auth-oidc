@@ -3,6 +3,7 @@
 
 //! The module's way out, through the host (no plugin opens a socket, dials, binds or does TLS).
 
+use std::cell::{Cell, OnceCell};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -342,6 +343,10 @@ pub struct IoState {
     current: Option<(u64, Exchange)>,
     /// The last response's provider retry hint, retained with the op across PENDING.
     retry_after_secs: Option<u64>,
+    /// The op's monotonic reading of the host's clock, nanoseconds, taken by the entry that parked
+    /// with its exchange in flight: the entries resuming that exchange are the same op and judge
+    /// at this reading instead of reading the clock again (BP05).
+    mono_ns: Option<u64>,
 }
 
 impl IoState {
@@ -369,6 +374,11 @@ pub struct HostIo<'h> {
     anchored: bool,
     wanted: bool,
     refusals: Vec<String>,
+    /// This entry's one reading of the host's clock, `(wall_ns, mono_ns)`, taken on first use
+    /// ([`HostIo::reading`]).
+    clock: OnceCell<Result<(u64, u64), ConnFailure>>,
+    /// The monotonic reading this entry took for the op, carried on in [`IoState`] when it parks.
+    taken_ns: Cell<Option<u64>>,
 }
 
 impl std::fmt::Debug for HostIo<'_> {
@@ -387,6 +397,8 @@ impl<'h> HostIo<'h> {
         state: IoState,
         anchored: bool,
     ) -> Self {
+        // Resuming the op's own exchange: the op's reading from the entry that started it.
+        let carried = state.current.as_ref().and(state.mono_ns);
         Self {
             host,
             ticket,
@@ -394,7 +406,37 @@ impl<'h> HostIo<'h> {
             anchored,
             wanted: false,
             refusals: Vec::new(),
+            clock: OnceCell::new(),
+            taken_ns: Cell::new(carried),
         }
+    }
+
+    /// This entry's one reading of the host's clock, `(wall_ns, mono_ns)`: read on first use and
+    /// the same reading for the rest of the entry (BP05), or why the clock cannot be read.
+    fn reading(&self) -> Result<(u64, u64), &ConnFailure> {
+        self.clock
+            .get_or_init(|| {
+                let host = self.host.ok_or(ConnFailure::Unarmed)?;
+                match host.connector(self.ticket).clock_now() {
+                    Poll::Ready(Ok(r)) => Ok((r.wall_ns, r.mono_ns)),
+                    Poll::Ready(Err(e)) => Err(e),
+                    Poll::Pending => Err(ConnFailure::Fault),
+                }
+            })
+            .as_ref()
+            .copied()
+    }
+
+    /// The op's monotonic reading of the host's clock, nanoseconds: on an entry resuming the op's
+    /// own exchange, the reading the op judged at when it parked ([`IoState`]); otherwise this
+    /// entry's one reading ([`HostIo::reading`]), or why the clock cannot be read.
+    pub(crate) fn mono_ns(&self) -> Result<u64, &ConnFailure> {
+        if let Some(taken) = self.taken_ns.get() {
+            return Ok(taken);
+        }
+        let (_, mono) = self.reading()?;
+        self.taken_ns.set(Some(mono));
+        Ok(mono)
     }
 
     /// The refusals this op met ([`Fetch::refused`]), taken: the door raises each it has not yet
@@ -408,28 +450,19 @@ impl<'h> HostIo<'h> {
     /// sanity floor, fails CLOSED (`i64::MAX`).
     #[must_use]
     pub fn wall_now(&self) -> i64 {
-        let read = self.host.map(|h| h.connector(self.ticket).clock_now());
-        let secs = match read {
-            Some(Poll::Ready(Ok(r))) => {
-                i64::try_from(r.wall_ns / 1_000_000_000).unwrap_or(i64::MAX)
-            }
-            _ => i64::MAX,
+        let secs = match self.reading() {
+            Ok((wall_ns, _)) => i64::try_from(wall_ns / 1_000_000_000).unwrap_or(i64::MAX),
+            Err(_) => i64::MAX,
         };
         crate::clock_or_fail_closed(secs)
     }
 
     /// The op's one shared-clock reading as an `Instant`: the host's monotonic clock
-    /// (`clock.now`) placed on the process's one base ([`instant_of`]). A clock the host cannot answer
-    /// repeats the latest reading.
+    /// ([`HostIo::mono_ns`]) placed on the process's one base ([`instant_of`]). A clock the host
+    /// cannot answer repeats the latest reading.
     #[must_use]
     pub fn instant(&self) -> Instant {
-        let mono_ns = self
-            .host
-            .and_then(|h| match h.connector(self.ticket).clock_now() {
-                Poll::Ready(Ok(reading)) => Some(reading.mono_ns),
-                _ => None,
-            });
-        instant_of(mono_ns)
+        instant_of(self.mono_ns().ok())
     }
 
     /// Whether the op asked for a request it could not wait on (it runs on no ticket): whatever it
@@ -456,7 +489,8 @@ impl<'h> HostIo<'h> {
     }
 
     /// What to park across PENDING.
-    pub fn into_state(self) -> IoState {
+    pub fn into_state(mut self) -> IoState {
+        self.state.mono_ns = self.taken_ns.get();
         self.state
     }
 
