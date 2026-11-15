@@ -23,8 +23,9 @@ use std::time::Instant;
 use busbar_contract::abi::mechanism::ticket::Ticket;
 use busbar_contract::abi::sdk::cred::FormBody;
 use busbar_contract::auth::LoginHttpResponse;
+use busbar_contract::secure::{SecureString, SecureVec};
 use busbar_plugin_test::Watch;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::fetch::Doc;
 use crate::{Fetch, OidcModule};
@@ -99,7 +100,7 @@ fn residue(canary: &'static str) -> Vec<String> {
     let mut mem = std::fs::File::open("/proc/self/mem").expect("open /proc/self/mem");
     // The scan's own buffer is wiped after each read, so it keeps nothing it read; a hit inside
     // it is the read itself, not residue.
-    let mut buf = Zeroizing::new(vec![0_u8; 1 << 20]);
+    let mut buf = SecureVec::zeroed(1 << 20);
     let scratch = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.len();
     let mut hits = Vec::new();
     for line in maps.lines() {
@@ -194,7 +195,7 @@ fn the_scans_find_a_held_copy_and_an_unwiped_free_and_not_a_wiped_one() {
     assert_eq!(freed.blocks_containing_canary, 1, "{freed:?}");
     let wiped = canary();
     let freed = WATCH.armed_here(wiped.as_bytes(), || {
-        drop(Zeroizing::new(joined(&["freed:", wiped])));
+        drop(SecureString::from(joined(&["freed:", wiped])));
     });
     assert_eq!(freed.blocks_containing_canary, 0, "{freed:?}");
 }
@@ -299,7 +300,7 @@ fn malformed_jwt_parts_leave_no_copy_of_their_decoded_bytes() {
     for case in 0..4 {
         let c = canary();
         // The decoded bytes carry the canary; the token carries only their base64.
-        let decoded = Zeroizing::new(c.as_bytes().repeat(8));
+        let decoded = SecureVec::from(c.as_bytes().repeat(8));
         let payload = URL_SAFE_NO_PAD.encode(decoded.as_slice());
         drop(decoded);
         let token = match case {
