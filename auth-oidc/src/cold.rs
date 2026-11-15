@@ -345,17 +345,6 @@ pub(crate) fn settings_blank_required(key: &str) -> String {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn ca_cert_retired() -> String {
-    text_of(
-        &"settings.ca_cert_pem: BUSBAR-3415: retired: list the IdP's CA in busbar's \
-          trust store (advanced.tls.destinations for the issuer's host and every host its \
-          discovery document names, or advanced.tls.trust_anchors for a corporate root); \
-          busbar --migrate-config moves it",
-    )
-}
-
-#[cold]
-#[inline(never)]
 pub(crate) fn settings_blank_optional(key: &str) -> String {
     format!("settings.{key}: is blank; omit it or provide a non-blank value")
 }

@@ -43,12 +43,10 @@ pub fn config(cfg: &str) -> Result<OidcConfig, String> {
             return Err(crate::cold::settings_blank_required(key));
         }
     }
-    if cfg.ca_cert_pem.is_some() {
-        return Err(crate::cold::ca_cert_retired());
-    }
     for (key, value) in [
         ("jwks_url", cfg.jwks_url.as_deref()),
         ("role_claim", Some(cfg.role_claim.as_str())),
+        ("ca_cert_pem", cfg.ca_cert_pem.as_deref()),
         ("client_id", cfg.client_id.as_deref()),
         (
             "authorization_endpoint",

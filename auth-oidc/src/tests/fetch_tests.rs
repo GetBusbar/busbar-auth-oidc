@@ -154,7 +154,7 @@ fn a_document_get_names_the_path_and_query() {
 /// HTTPS-ONLY, as 1.5.5's client was: a plaintext URL is refused before anything is asked of the
 #[test]
 fn every_request_is_https_only_and_needs_the_host_connector() {
-    let mut io = HostIo::new(None, Ticket::NONE, IoState::default());
+    let mut io = HostIo::new(None, Ticket::NONE, IoState::default(), false);
     assert_eq!(
         io.get(Doc::Jwks, "http://idp.example/jwks"),
         Poll::Ready(Err(
@@ -177,34 +177,42 @@ fn every_request_is_https_only_and_needs_the_host_connector() {
 
 /// THE NEEDS: three outbound needs — discovery and the JWKS in the `open-web` class (https only, a
 #[test]
-fn the_needs_are_outbound_in_their_class_and_name_no_ca() {
-    assert_eq!(NEEDS.len(), 3);
+fn the_needs_are_outbound_in_their_class_anchored_then_public() {
+    assert_eq!(NEEDS.len(), 2 * PUBLIC as usize);
     for (i, n) in NEEDS.iter().enumerate() {
         assert_eq!(n.direction, DIRECTION_OUTBOUND, "need {i}");
-        let class = if i as u32 == NEED_TOKEN {
+        let class = if i as u32 % PUBLIC == NEED_TOKEN {
             EGRESS_DEFAULT
         } else {
             EGRESS_OPEN_WEB
         };
         assert_eq!(n.egress_class, class, "need {i}");
         assert_eq!(n.transport.len, "http".len(), "need {i}");
-        assert_eq!(
-            n.trust_from.len, 0,
-            "need {i}: busbar's trust store, no plugin CA"
-        );
+        let trust = if (i as u32) < PUBLIC {
+            "settings.ca_cert_pem".len()
+        } else {
+            0
+        };
+        assert_eq!(n.trust_from.len, trust, "need {i}");
         assert_eq!(n.timeout_ms, FETCH_TIMEOUT_MS, "need {i}");
     }
+    for anchored in [true, false] {
+        assert_eq!(
+            NEEDS[on(NEED_DISCOVERY, anchored) as usize].target_from.len,
+            "settings.issuer".len()
+        );
+        assert_eq!(NEEDS[on(NEED_JWKS, anchored) as usize].target_from.len, 0);
+        assert_eq!(NEEDS[on(NEED_TOKEN, anchored) as usize].target_from.len, 0);
+    }
     assert_eq!(
-        NEEDS[NEED_DISCOVERY as usize].target_from.len,
-        "settings.issuer".len()
+        (on(NEED_JWKS, true), on(NEED_JWKS, false)),
+        (NEED_JWKS, NEED_JWKS + PUBLIC)
     );
-    assert_eq!(NEEDS[NEED_JWKS as usize].target_from.len, 0);
-    assert_eq!(NEEDS[NEED_TOKEN as usize].target_from.len, 0);
 }
 
 /// Whether the plugin hands this token endpoint to its host connector after its own scheme check.
 fn token_admitted(url: &str) -> bool {
-    let mut io = HostIo::new(None, Ticket::NONE, IoState::default());
+    let mut io = HostIo::new(None, Ticket::NONE, IoState::default(), false);
     match io.post(url, &form()).map(|r| r.map(|_| ())) {
         Poll::Ready(Err(e)) => {
             assert!(
@@ -218,26 +226,21 @@ fn token_admitted(url: &str) -> bool {
     }
 }
 
-/// Private IdP token endpoints over plain http, as an on-prem operator configured them in 1.5.5.
+/// Private and loopback IdP token endpoints, as an on-prem operator configures them.
 const PRIVATE_HTTP: &[&str] = &[
     "http://10.1.2.3/token",
     "http://172.16.0.9:8080/oauth2/token",
     "http://192.168.1.20:8443/token",
     "http://100.64.0.7/token",
     "http://[fd00::5]/token",
+    "http://127.0.0.1:8443/token",
+    "http://localhost:8080/token",
 ];
 
-/// Loopback IdP token endpoints over plain http.
-const LOOPBACK_HTTP: &[&str] = &["http://127.0.0.1:8443/token", "http://localhost:8080/token"];
-
-/// RED before the trust store: a PRIVATE plaintext token endpoint took the client secret in clear.
-/// Credentials now cross in clear to loopback only; a private IdP uses https.
+/// The plugin hands existing private/loopback plaintext token endpoints to the host connector.
 #[test]
-fn http_carries_the_client_secret_only_to_loopback() {
+fn http_to_a_private_idp_token_endpoint_is_admitted() {
     for url in PRIVATE_HTTP {
-        assert!(!token_admitted(url), "{url}");
-    }
-    for url in LOOPBACK_HTTP {
         assert!(token_admitted(url), "{url}");
     }
 }
@@ -245,7 +248,7 @@ fn http_carries_the_client_secret_only_to_loopback() {
 /// HTTP TO A PUBLIC HOST IS REFUSED (1.5.5 `vet_hop_url`: "public host must be https"), by the
 #[test]
 fn http_to_a_public_token_endpoint_is_refused_before_the_host_is_asked() {
-    let mut io = HostIo::new(None, Ticket::NONE, IoState::default());
+    let mut io = HostIo::new(None, Ticket::NONE, IoState::default(), false);
     for url in [
         "http://idp.example.com/token",
         "http://login.microsoftonline.com/tenant/oauth2/v2.0/token",
@@ -277,7 +280,7 @@ fn https_to_a_public_token_endpoint_is_admitted() {
 /// DISCOVERY AND THE JWKS STAY HTTPS ONLY, to a private host as to a public one (1.5.5's fetcher
 #[test]
 fn documents_stay_https_only_whatever_the_host() {
-    let mut io = HostIo::new(None, Ticket::NONE, IoState::default());
+    let mut io = HostIo::new(None, Ticket::NONE, IoState::default(), false);
     for (doc, url) in [
         (
             Doc::Discovery,
@@ -351,21 +354,40 @@ fn the_form_body_matches_the_url_form_serializer() {
     }
 }
 
-/// RED before the trust store: a `ca_cert_pem` was layered on the public roots for this plugin's
-/// needs. It is retired: any value is refused by name with its code (BUSBAR-3415).
+/// An operator CA selects the anchored needs while preserving their destination classes and targets.
 #[test]
-fn a_plugin_ca_is_refused_by_name() {
-    for pem in [
-        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
-        "",
-    ] {
-        let s = serde_json::json!({
+fn ca_cert_pem_only_adds_a_trusted_root_and_never_disables_verification() {
+    let settings = |pem: Option<&str>| {
+        let mut s = serde_json::json!({
             "issuer": "https://idp.corp.example/realms/r",
             "audience": "api://a",
-            "ca_cert_pem": pem,
         });
-        let e = crate::open::config(&s.to_string()).expect_err("refused");
-        assert!(e.starts_with("settings.ca_cert_pem: BUSBAR-3415"), "{e}");
+        if let Some(p) = pem {
+            s["ca_cert_pem"] = serde_json::json!(p);
+        }
+        crate::open::config(&s.to_string()).expect("parses")
+    };
+    let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    assert!(crate::OidcModule::new(&settings(Some(pem))).anchored());
+    assert!(!crate::OidcModule::new(&settings(None)).anchored());
+    assert!(crate::open::config(
+        r#"{"issuer":"https://idp.corp.example/realms/r","audience":"api://a","ca_cert_pem":""}"#
+    )
+    .is_err());
+    for need in [NEED_DISCOVERY, NEED_JWKS, NEED_TOKEN] {
+        let anchored = &NEEDS[on(need, true) as usize];
+        let public = &NEEDS[on(need, false) as usize];
+        assert_eq!(
+            anchored.trust_from.len,
+            "settings.ca_cert_pem".len(),
+            "{need}"
+        );
+        assert_eq!(public.trust_from.len, 0, "{need}: the public roots only");
+        assert_eq!(
+            (anchored.egress_class, anchored.target_from.len),
+            (public.egress_class, public.target_from.len),
+            "{need}: the anchor changes the trust and nothing else"
+        );
     }
 }
 
@@ -444,11 +466,11 @@ fn an_op_is_busy_elsewhere_only_while_another_urls_exchange_is_in_flight() {
         )),
         ..IoState::default()
     };
-    let io = HostIo::new(None, ticket, state);
+    let io = HostIo::new(None, ticket, state, false);
     assert!(io.busy_elsewhere("https://idp.example/other"));
     assert!(!io.busy_elsewhere(URL));
 
-    let idle = HostIo::new(None, ticket, IoState::default());
+    let idle = HostIo::new(None, ticket, IoState::default(), false);
     assert!(!idle.busy_elsewhere(URL));
     assert!(!idle.busy_elsewhere("https://idp.example/other"));
 }
