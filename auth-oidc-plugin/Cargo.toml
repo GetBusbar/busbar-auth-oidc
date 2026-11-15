@@ -24,6 +24,9 @@ busbar-contract = { workspace = true }
 busbar-auth-oidc = { path = "../auth-oidc" }
 
 [dev-dependencies]
+# THE PLUGIN TEST FACADE (SDK-SAFE-TEST-HOST): tests/abi_scan.rs runs R131 over this repository
+# through it; ported tests load and drive the door through it with no `unsafe`.
+busbar-plugin-test = { workspace = true }
 # THE SHARED HOST-SERVICES DOUBLE (`busbar_contract::services::double`): the dev-only
 # `services-double` feature, on this edge alone; a test's host overrides only what it serves.
 busbar-contract = { workspace = true, features = ["test-seal", "test-support"] }
