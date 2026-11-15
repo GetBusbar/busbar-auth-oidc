@@ -84,28 +84,11 @@ fn load_and_exercise_auth_oidc_plugin_success() {
 mod subject;
 use subject::build_real_binaries;
 
-/// A fresh first-party test keypair from the real `busbar-plugin-pack keygen`: (private seed hex,
-fn first_party_keypair(pack_bin: &std::path::Path) -> (String, String) {
-    let out = std::process::Command::new(pack_bin)
-        .arg("keygen")
-        .output()
-        .expect("run busbar-plugin-pack keygen");
-    assert!(out.status.success(), "keygen must succeed");
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let half = |label: &str| {
-        text.lines()
-            .find(|l| l.starts_with(label))
-            .and_then(|l| l.rsplit(' ').next())
-            .map(str::to_owned)
-            .unwrap_or_else(|| panic!("keygen printed no {label} line: {text}"))
-    };
-    (half("private"), half("public"))
-}
-
-/// Pack the built auth-oidc-plugin cdylib into a real tarball via the real `busbar-plugin-pack`
+/// Pack the built auth-oidc-plugin cdylib into a real UNSIGNED tarball via the real published
+/// `busbar-plugin-pack` (`--allow-unsigned`, no `BUSBAR_SIGN_KEY`): the release busbar admits it
+/// only under the audited, default-off `plugins.trust.allow_unsigned: true` both boots set.
 fn pack_oidc_tarball(
     pack_bin: &std::path::Path,
-    sign_key: &str,
     so_path: &std::path::Path,
     out: &std::path::Path,
 ) -> Vec<u8> {
@@ -130,8 +113,9 @@ fn pack_oidc_tarball(
             "Apache-2.0",
             "--out",
             out.to_str().unwrap(),
+            "--allow-unsigned",
         ])
-        .env("BUSBAR_SIGN_KEY", sign_key)
+        .env_remove("BUSBAR_SIGN_KEY")
         .status()
         .expect("run busbar-plugin-pack");
     assert!(status.success(), "packing the plugin must succeed");
@@ -198,23 +182,7 @@ fn wait_for_admin_ready(
 #[test]
 fn install_oidc_plugin_via_admin_api_and_authenticate() {
     let so_path = plugin_path();
-    if std::env::var_os("BUSBAR_CHECKOUT").is_none() {
-        if std::env::var_os("CI").is_some() {
-            panic!(
-                "BUSBAR_CHECKOUT is unset under CI: set BUSBAR_CHECKOUT to a busbar checkout at \
-                 .busbar-ref so the admin-API install e2e runs instead of passing while checking \
-                 nothing."
-            );
-        }
-
-        eprintln!(
-            "skip: BUSBAR_CHECKOUT unset — the admin-API install e2e needs a busbar checkout at \
-             .busbar-ref to build the real busbar binary (set BUSBAR_CHECKOUT to one)"
-        );
-        return;
-    }
     let (busbar_bin, pack_bin) = build_real_binaries();
-    let (sign_key, first_party_pub) = first_party_keypair(&pack_bin);
 
     let key = Issuer::start("admin-e2e-kid");
     let (jwks_url, cert_pem) = (key.jwks_url().to_string(), key.cert_pem().to_string());
@@ -266,7 +234,6 @@ fn install_oidc_plugin_via_admin_api_and_authenticate() {
     let mut child1 = KillOnDrop(
         std::process::Command::new(&busbar_bin)
             .env("BUSBAR_CONFIG", &config1)
-            .env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", &first_party_pub)
             .env("BUSBAR_PROVIDERS", &providers)
             .env("BUSBAR_ADMIN_TOKEN", ADMIN_TOKEN)
             .env("MOCK_KEY", "unused-mock-provider-key")
@@ -282,7 +249,7 @@ fn install_oidc_plugin_via_admin_api_and_authenticate() {
     );
 
     let tarball_path = work.join("auth-oidc-admin.tar.gz");
-    let tarball = pack_oidc_tarball(&pack_bin, &sign_key, &so_path, &tarball_path);
+    let tarball = pack_oidc_tarball(&pack_bin, &so_path, &tarball_path);
     let file = "auth-oidc-admin.tar.gz";
     use base64::Engine as _;
     let install_resp = client
@@ -363,7 +330,6 @@ fn install_oidc_plugin_via_admin_api_and_authenticate() {
     let mut serve = std::process::Command::new(&busbar_bin);
     serve
         .env("BUSBAR_CONFIG", &config2)
-        .env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", &first_party_pub)
         .env("BUSBAR_PROVIDERS", &providers)
         .env("BUSBAR_ADMIN_TOKEN", ADMIN_TOKEN)
         .env("MOCK_KEY", "unused-mock-provider-key")

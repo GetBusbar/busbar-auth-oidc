@@ -206,9 +206,11 @@ for the linked + dropped-in conformance test and the end-to-end test. Both
 are **git dependencies pinned to one busbar commit**: the `rev` in every
 `Cargo.toml` must equal field 1 of `.busbar-ref` (busbar-release's heal keeps
 them in step). No sibling checkout of busbar is needed to build or test; the
-live end-to-end test (`tests/e2e.rs`) builds the real `busbar` binary from a
-checkout named by `BUSBAR_CHECKOUT`, which must be a busbar checkout at
-`.busbar-ref`.
+live end-to-end test (`tests/e2e.rs`) runs core's published `busbar` and
+`busbar-plugin-pack` release binaries at `.busbar-ref`, named by `BUSBAR_BIN`
+and `BUSBAR_PLUGIN_PACK_BIN` (plugin CI exports both; either unset fails the
+test). It packs the plugin unsigned (`--allow-unsigned`) and boots busbar with
+the audited, default-off `plugins.trust.allow_unsigned: true`.
 
 ### Pack and sign
 
