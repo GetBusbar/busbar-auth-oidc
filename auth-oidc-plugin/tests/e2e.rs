@@ -9,8 +9,6 @@ fn plugin_path() -> std::path::PathBuf {
         .expect("build the actual busbar_auth_oidc_plugin cdylib before this test")
 }
 
-#[path = "support/fresh_namespace.rs"]
-mod fresh_namespace;
 #[path = "support/e2e.rs"]
 mod support;
 use support::{Arm, Idp, Issuer};
@@ -84,15 +82,46 @@ fn load_and_exercise_auth_oidc_plugin_success() {
 mod subject;
 use subject::build_real_binaries;
 
-/// Pack the built auth-oidc-plugin cdylib into a real UNSIGNED tarball via the real published
-/// `busbar-plugin-pack` (`--allow-unsigned`, no `BUSBAR_SIGN_KEY`): the release busbar admits it
-/// only under the audited, default-off `plugins.trust.allow_unsigned: true` both boots set.
-fn pack_oidc_tarball(
-    pack_bin: &std::path::Path,
-    so_path: &std::path::Path,
-    out: &std::path::Path,
-) -> Vec<u8> {
-    let status = std::process::Command::new(pack_bin)
+/// The test's scratch directory, removed when it drops.
+struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Core's own admission of this plugin, store-free: core's published `busbar` (`BUSBAR_BIN`) is pointed
+/// at a plugins directory holding only this plugin's real `busbar-plugin-pack` archive (unsigned,
+/// admitted by the audited `plugins.trust.allow_unsigned: true`) and a minimal configuration, and
+/// `busbar --list-plugins` must list it: ready, `kind: auth`, with the name and alias this plugin states.
+///
+/// `--validate` and a full boot also require a store plugin (core's published binary links none), and a
+/// plugin relies only on core, so they are not used here. The full-boot install-through-the-admin-API
+/// flow belongs to the QA integration suite (GetBusbar/busbar #217).
+#[test]
+fn oidc_plugin_is_admitted_by_core() {
+    let so_path = plugin_path();
+    let (busbar_bin, pack_bin) = build_real_binaries();
+    let work = Scratch(std::env::temp_dir().join(format!(
+        "busbar-oidc-admit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir(&work.0).expect("exclusively create the fixture directory");
+    let plugins_dir = work.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let status = std::process::Command::new(&pack_bin)
         .args([
             "pack",
             "--lib",
@@ -108,303 +137,59 @@ fn pack_oidc_tarball(
             "--publisher",
             "busbar",
             "--description",
-            "e2e admin-api install proof",
+            "oidc plugin-side admission test",
             "--license",
             "Apache-2.0",
             "--out",
-            out.to_str().unwrap(),
+            plugins_dir
+                .join("busbar-auth-oidc.tar.gz")
+                .to_str()
+                .unwrap(),
             "--allow-unsigned",
         ])
         .env_remove("BUSBAR_SIGN_KEY")
         .status()
         .expect("run busbar-plugin-pack");
     assert!(status.success(), "packing the plugin must succeed");
-    std::fs::read(out).unwrap()
-}
-
-/// Two DISTINCT ephemeral local TCP ports: both `:0` listeners are held until both ports are read,
-/// then dropped so busbar can bind them.
-fn free_port_pair() -> (u16, u16) {
-    let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    (
-        a.local_addr().unwrap().port(),
-        b.local_addr().unwrap().port(),
-    )
-}
-
-/// A spawned busbar, killed and reaped when it drops: a failing assertion between its spawn and
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// The test's scratch directory, removed when it drops (a failing run included).
-struct Scratch(std::path::PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Poll the admin API's `GET /api/v1/admin/plugins` until it answers (or the child exits early).
-fn wait_for_admin_ready(
-    client: &reqwest::blocking::Client,
-    admin_addr: &str,
-    admin_token: &str,
-    child: &mut std::process::Child,
-) -> bool {
-    for _ in 0..150 {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!("busbar exited early during admin-readiness poll: {status}");
-        }
-        if client
-            .get(format!(
-                "http://{admin_addr}/api/v1/admin/plugins?type=auth"
-            ))
-            .header("x-admin-token", admin_token)
-            .send()
-            .is_ok_and(|r| r.status().is_success())
-        {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    false
-}
-
-/// The full install-path proof: not a direct ABI `load_auth_from_bytes` call (the tests above
-#[test]
-fn install_oidc_plugin_via_admin_api_and_authenticate() {
-    let so_path = plugin_path();
-    let (busbar_bin, pack_bin) = build_real_binaries();
-
-    let key = Issuer::start("admin-e2e-kid");
-    let (jwks_url, cert_pem) = (key.jwks_url().to_string(), key.cert_pem().to_string());
-    const ISSUER: &str = "https://oidc-admin-e2e.invalid/v2.0";
-    const AUDIENCE: &str = "api://busbar-admin-e2e";
-
-    let work = std::env::temp_dir().join(format!(
-        "busbar-oidc-admin-e2e-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&work).expect("exclusively create this fixture namespace");
-    let _scratch = Scratch(work.clone());
-    let plugins_dir = work.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    const ADMIN_TOKEN: &str = "e2e-oidc-admin-token";
-
-    let providers = work.join("providers.yaml");
+    // core reads the providers catalog beside the config; an empty one is a valid catalog.
+    std::fs::write(work.join("providers.yaml"), "{}\n").unwrap();
+    let config = work.join("config.yaml");
     std::fs::write(
-        &providers,
-        "mock:\n  protocol: anthropic\n  base_url: \"http://127.0.0.1:9\"\n",
-    )
-    .unwrap();
-
-    let client = reqwest::blocking::Client::builder().build().unwrap();
-
-    let (data_port1, admin_port1) = free_port_pair();
-    let config1 = work.join("config1.yaml");
-    std::fs::write(
-        &config1,
+        &config,
         format!(
-            "listen: \"127.0.0.1:{data_port1}\"\n\
-             admin_listen: \"127.0.0.1:{admin_port1}\"\n\
-             store: {{ module: memory }}\n\
-             plugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_unsigned: true\n\
-             identity-providers:\n  admin-tokens: {{ module: admin-tokens, token: {{ env: BUSBAR_ADMIN_TOKEN }} }}\n\
-             auth:\n  chain: []\n  admin_auth: [admin-tokens]\n\
-             providers:\n  mock:\n    api_key: {{ env: MOCK_KEY }}\n\
-             models:\n  test-model:\n    provider: mock\n",
+            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_unsigned: true\n",
             plugins_dir.display()
         ),
     )
     .unwrap();
-    let admin_addr1 = format!("127.0.0.1:{admin_port1}");
 
-    let mut child1 = KillOnDrop(
-        std::process::Command::new(&busbar_bin)
-            .env("BUSBAR_CONFIG", &config1)
-            .env("BUSBAR_PROVIDERS", &providers)
-            .env("BUSBAR_ADMIN_TOKEN", ADMIN_TOKEN)
-            .env("MOCK_KEY", "unused-mock-provider-key")
-            .env("BUSBAR_STATE_FILE", "")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .spawn()
-            .expect("spawn boot 1 (empty auth chain, admin listener up)"),
-    );
-    assert!(
-        wait_for_admin_ready(&client, &admin_addr1, ADMIN_TOKEN, &mut child1.0),
-        "boot 1's admin API must become ready within 15s"
-    );
-
-    let tarball_path = work.join("auth-oidc-admin.tar.gz");
-    let tarball = pack_oidc_tarball(&pack_bin, &so_path, &tarball_path);
-    let file = "auth-oidc-admin.tar.gz";
-    use base64::Engine as _;
-    let install_resp = client
-        .post(format!("http://{admin_addr1}/api/v1/admin/plugins"))
-        .header("x-admin-token", ADMIN_TOKEN)
-        .json(&serde_json::json!({
-            "file": file,
-            "tarball_b64": base64::engine::general_purpose::STANDARD.encode(&tarball),
-        }))
-        .send()
-        .expect("POST /api/v1/admin/plugins");
-    assert_eq!(
-        install_resp.status().as_u16(),
-        201,
-        "the real admin API must accept the auth-oidc plugin install: {}",
-        install_resp.text().unwrap_or_default()
-    );
-    let installed: serde_json::Value = install_resp.json().unwrap();
-    assert_eq!(installed["file"], file);
-    assert_eq!(installed["name"], "busbar-auth-oidc");
-    assert!(
-        plugins_dir.join(file).exists(),
-        "the admin API install must have written the tarball to the real plugins dir"
-    );
-
-    let catalog: serde_json::Value = client
-        .get(format!(
-            "http://{admin_addr1}/api/v1/admin/plugins?type=auth"
-        ))
-        .header("x-admin-token", ADMIN_TOKEN)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    let listed = catalog["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["target"] == file)
-        .expect("the just-installed auth-oidc plugin appears in the auth catalog");
-    assert_eq!(listed["valid"], true, "the catalog entry: {listed}");
-
-    drop(child1);
-
-    // Restart validation runs before Store floor admission; pin the installed archive.
-    let archive_pin = busbar_contract::redacted::sha256_hex(&tarball);
-    let (data_port2, admin_port2) = free_port_pair();
-    let config2 = work.join("config2.yaml");
-    std::fs::write(
-        &config2,
-        format!(
-            "listen: \"127.0.0.1:{data_port2}\"\n\
-             admin_listen: \"127.0.0.1:{admin_port2}\"\n\
-             store: {{ module: memory }}\n\
-             advanced:\n  allow_destinations: [\"127.0.0.1\"]\n\
-             plugins:\n  enabled: true\n  dir: {}\n  fetch:\n    - url: \"https://plugins.example/{file}\"\n      sha256: \"{archive_pin}\"\n  trust:\n    allow_unsigned: true\n\
-             identity-providers:\n  admin-tokens: {{ module: admin-tokens, token: {{ env: BUSBAR_ADMIN_TOKEN }} }}\n\
-             \x20 oidc:\n    module: oidc\n    settings:\n      issuer: \"{ISSUER}\"\n      audience: \"{AUDIENCE}\"\n\
-             \x20     authorization_endpoint: \"{ISSUER}/authorize\"\n\
-             \x20     token_endpoint: \"{ISSUER}/token\"\n\
-             \x20     jwks_url: \"{jwks_url}\"\n      ca_cert_pem: |\n{}\n\
-             auth:\n  admin_auth: [admin-tokens]\n  chain: [oidc]\n\
-             \x20 role_bindings:\n    oidc:\n      \"11111111-aaaa\": {{}}\n\
-             providers:\n  mock:\n    api_key: {{ env: MOCK_KEY }}\n\
-             models:\n  test-model:\n    provider: mock\n",
-            plugins_dir.display(),
-            cert_pem
-                .lines()
-                .map(|l| format!("            {l}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-    )
-    .unwrap();
-    let admin_addr2 = format!("127.0.0.1:{admin_port2}");
-    let data_addr2 = format!("127.0.0.1:{data_port2}");
-
-    let mut serve = std::process::Command::new(&busbar_bin);
-    serve
-        .env("BUSBAR_CONFIG", &config2)
-        .env("BUSBAR_PROVIDERS", &providers)
-        .env("BUSBAR_ADMIN_TOKEN", ADMIN_TOKEN)
-        .env("MOCK_KEY", "unused-mock-provider-key")
+    let output = std::process::Command::new(&busbar_bin)
+        .arg("--list-plugins")
+        .env("BUSBAR_CONFIG", &config)
         .env("BUSBAR_STATE_FILE", "")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit());
-    let mut child2 = KillOnDrop(
-        fresh_namespace::initialize_and_serve(serve, &work, 2)
-            .spawn()
-            .expect(
-                "spawn boot 2 (auth.chain: [oidc], picking up the admin-API-installed tarball)",
-            ),
+        .output()
+        .expect("run busbar --list-plugins");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "busbar --list-plugins: {said}");
+    let row = said
+        .lines()
+        .find(|line| line.contains("busbar-auth-oidc.tar.gz"))
+        .unwrap_or_else(|| panic!("the archive is listed: {said}"));
+    let columns: Vec<&str> = row.split_whitespace().collect();
+    assert!(
+        columns.contains(&"busbar-auth-oidc")
+            && columns.contains(&"oidc")
+            && columns.contains(&"auth"),
+        "core reads the plugin's name, alias and kind: {row}"
     );
     assert!(
-        wait_for_admin_ready(&client, &admin_addr2, ADMIN_TOKEN, &mut child2.0),
-        "boot 2's admin API must become ready within 15s (proves the oidc plugin loaded, not just \
-         that the process is alive, since a load failure is a boot-time die())"
+        columns.contains(&"ready"),
+        "core admits the plugin (status ready): {row}"
     );
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let claims = serde_json::json!({
-        "iss": ISSUER,
-        "aud": AUDIENCE,
-        "exp": now + 3600,
-        "nbf": now - 10,
-        "sub": "admin-e2e-subject",
-        "groups": ["11111111-aaaa"],
-    });
-    let good_token = key.sign(&claims);
-
-    let resp = client
-        .post(format!("http://{data_addr2}/v1/chat/completions"))
-        .bearer_auth(&good_token)
-        .json(&serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "hi"}],
-        }))
-        .send()
-        .expect("POST to the real data plane with a real OIDC bearer token");
-
-    let status = resp.status().as_u16();
-    let body = resp.text().unwrap_or_default();
-    assert!(
-        status != 401 && status != 403,
-        "a genuinely valid, real-signed OIDC token must be authenticated by the live installed \
-         plugin, not rejected: status {status}, body {body}"
-    );
-    assert!(
-        status < 400 || (502..=504).contains(&status),
-        "an authenticated request must reach the proxy and return either a success or an \
-         upstream-shaped failure; status {status} means it never got past the gateway's own \
-         handling, so this assertion would not have noticed an auth regression: body {body}"
-    );
-
-    let forged_key = Issuer::start("admin-e2e-kid");
-    let forged_token = forged_key.sign(&claims);
-    let forged_resp = client
-        .post(format!("http://{data_addr2}/v1/chat/completions"))
-        .bearer_auth(&forged_token)
-        .json(&serde_json::json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "hi"}],
-        }))
-        .send()
-        .expect("POST with a wrong-key-signed token");
-    assert_eq!(
-        forged_resp.status().as_u16(),
-        401,
-        "a token signed by the wrong key must be rejected by the live installed plugin"
-    );
-
-    drop(child2);
 }
 
 /// End-to-end FAILURE: a plugin `open` refusal (malformed config) must surface back across the door
