@@ -28,7 +28,7 @@ use busbar_contract::abi::auth::{
     STRIP_FIELD, VERDICT_IDENTITY, VERDICT_PASS, VERDICT_REJECT,
 };
 use busbar_contract::abi::mechanism::call::{
-    AbiStr, Blob, OutHead, Outcome, Span, BLOB_ABSENT, BLOB_OCTETS, SEVERITY_ERROR,
+    AbiStr, Blob, OutHead, Outcome, Span, BLOB_ABSENT, BLOB_OCTETS,
 };
 use busbar_contract::abi::mechanism::door::{
     MarkWord, MetricFamily, Rewrite, Statement, FAMILY_COUNTER,
@@ -143,7 +143,7 @@ fn raise_refusals<O: AbiOut>(module: &OidcModule, io: &mut HostIo<'_>, out: &mut
     for why in io.take_refusals() {
         if module.first_report(&why) {
             tracing::warn!(module = "oidc", "{why}");
-            out.diag(DIAG_DESTINATION_REFUSED, SEVERITY_ERROR, why);
+            crate::cold::report_refusal(out, DIAG_DESTINATION_REFUSED, why);
         }
     }
 }

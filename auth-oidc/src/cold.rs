@@ -436,3 +436,19 @@ pub(crate) fn owned_bytes(bytes: &[u8]) -> Vec<u8> {
 pub(crate) fn first_instant() -> std::time::Instant {
     std::time::Instant::now()
 }
+
+/// Report one refused IdP destination in the op's envelope at error (`id`, the declared
+/// diagnostic): reached once per module per refusal, never per call.
+#[cold]
+#[inline(never)]
+pub(crate) fn report_refusal<O: busbar_contract::abi::sdk::door::AbiOut>(
+    out: &mut busbar_contract::abi::sdk::Out<'_, O>,
+    id: u32,
+    why: String,
+) {
+    out.diag(
+        id,
+        busbar_contract::abi::mechanism::call::SEVERITY_ERROR,
+        why,
+    );
+}

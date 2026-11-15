@@ -36,7 +36,7 @@ impl TokenResponse {
             busbar_contract::abi::sdk::cred::json_text_members(body.as_bytes(), MEMBERS)
                 .map_err(|error| format!("token response: {error}"))?;
         Ok(Self {
-            id_token: id_token,
+            id_token,
             #[cfg(test)]
             access_token: _access_token,
             #[cfg(test)]
