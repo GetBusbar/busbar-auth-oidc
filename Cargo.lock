@@ -220,6 +220,7 @@ version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "busbar-contract",
+ "busbar-plugin-test",
  "foldhash",
  "http",
  "jsonschema",
@@ -241,6 +242,7 @@ dependencies = [
  "busbar-auth-oidc",
  "busbar-contract",
  "busbar-plugin-loader",
+ "busbar-plugin-test",
  "rcgen",
  "reqwest",
  "ring",
@@ -348,6 +350,15 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=4c826bf2343d632a06085da43ad9ad81b8f9d499#4c826bf2343d632a06085da43ad9ad81b8f9d499"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
 ]
 
 [[package]]

@@ -5,8 +5,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: auth` plugin
-# (crate `busbar-auth-oidc-plugin`). Its runtime busbar dependency is busbar-contract; busbar-plugin-loader
-# is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
+# (crate `busbar-auth-oidc-plugin`). Its one busbar dependency is busbar-plugin-abi; busbar-plugin-test is its one
+# busbar dev-dependency (the safe test host; MIN-3 closure). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -51,10 +51,17 @@ rc_buffer = "deny"
 large_stack_arrays = "deny"
 large_futures = "deny"
 
+# Template check 4 (SDK-SAFE-TEST-HOST r7 10.6): the members' test-only features. None: every test
+# feature this repository uses is enabled on a [dev-dependencies] edge, never by a member feature.
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }
-"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "1ef1d27e6a0f3c835d6792db8a2cd17edc5e13d4" }
+# MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-abi is the only busbar dependency, busbar-plugin-test
+# the only busbar dev-dependency. Pinned to core min3/w1-a4b (kind! blocks over A4, A7, A2, T1, L5; it was the newest
+# branch carrying the W1 SDK/ABI packages when this was pinned); the integrator re-pins to dev.
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "3b7ba13d96767682f5c1ec696dc04e03ae1c799b" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

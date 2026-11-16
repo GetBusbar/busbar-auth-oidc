@@ -1,0 +1,13 @@
+[
+  {
+    "code": "BUSBAR-oidc-4031",
+    "number": 4031,
+    "plugin": "oidc",
+    "slug": "idp-destination-refused",
+    "title": "OIDC identity-provider destination refused",
+    "summary": "An OIDC discovery, key-set or token endpoint was refused by the host's destination guard. The operation fails and the diagnostic is raised once per instance for that refusal. It names the host and the endpoint's role, never a URL path, query or credential. Replaces the plugin's own HTTPS policy diagnostic of the same number.",
+    "action": "Check the identity-provider endpoints and the operator destination allowlist. Use HTTPS and allow only the intended identity-provider hosts.",
+    "since": "1.6.0",
+    "retired": false
+  }
+]

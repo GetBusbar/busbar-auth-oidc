@@ -5,6 +5,8 @@
 # dependency-policy exceptions listed below.
 [graph]
 all-features = false
+# MIN-3 (IF §15.0): the dev-only safe test host (busbar-plugin-test) and its closure are not judged.
+exclude-dev = true
 
 [advisories]
 version = 2
