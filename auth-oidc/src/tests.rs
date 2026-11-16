@@ -35,6 +35,20 @@ use crate::login::{self, authorize_url, nonce_binds, scope_value};
 use crate::verify::{judge, Verdict};
 use crate::{migrate, Oidc};
 
+/// `Result::unwrap_err` needs `T: Debug`, and the record `Reply` deliberately has no `Debug` (it may
+/// hold secrets). This takes the failure without ever formatting the success value.
+trait UnwrapFail {
+    fn unwrap_fail(self) -> Fail;
+}
+impl<T> UnwrapFail for Result<T, Fail> {
+    fn unwrap_fail(self) -> Fail {
+        match self {
+            Ok(_) => panic!("expected a failure, got a success"),
+            Err(f) => f,
+        }
+    }
+}
+
 const ISSUER: &str = "https://idp.example.com";
 const AUDIENCE: &str = "api://busbar";
 const NOW: u64 = 1_800_000_000;
@@ -770,7 +784,7 @@ fn begin_refuses_what_it_cannot_serve() {
     ]);
     assert_eq!(
         run_login(&host, &p, auth::LOGIN_BEGIN, &no_nonce)
-            .unwrap_err()
+            .unwrap_fail()
             .code(),
         refused::R_INVALID
     );
@@ -778,7 +792,7 @@ fn begin_refuses_what_it_cannot_serve() {
     let connect = begin_input(&[rec(auth::tag::L_CONNECT, b"upstream")]);
     assert_eq!(
         run_login(&host, &p, auth::LOGIN_BEGIN, &connect)
-            .unwrap_err()
+            .unwrap_fail()
             .code(),
         refused::R_UNSUPPORTED
     );
@@ -795,7 +809,7 @@ fn begin_refuses_what_it_cannot_serve() {
         &[],
         r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys"}"#,
     );
-    let declined = run_login(&host, &bare, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_err();
+    let declined = run_login(&host, &bare, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
     assert_eq!(
         (declined.status(), declined.code()),
         (Status::REFUSED, refused::R_DENIED)
@@ -905,7 +919,7 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
     // A login begun for another issuer.
     let other = complete_input(b"code=c", b"nonce-1", b"https://other.example.com");
     assert_eq!(
-        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &other).unwrap_err()),
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &other).unwrap_fail()),
         (Status::REFUSED, auth::SECURITY_CHECK)
     );
     // No nonce.
@@ -916,14 +930,14 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
         rec(auth::tag::L_CODE_VERIFIER, b"v"),
     ]);
     assert_eq!(
-        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &none).unwrap_err()),
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &none).unwrap_fail()),
         (Status::REFUSED, auth::SECURITY_CHECK)
     );
     // An id_token bound to another nonce.
     host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
     let stale = complete_input(b"code=c", b"nonce-2", ISSUER.as_bytes());
     assert_eq!(
-        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &stale).unwrap_err()),
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &stale).unwrap_fail()),
         (Status::REFUSED, auth::SECURITY_CHECK)
     );
     assert!(nonce_binds(&id_token("", GOOD_SIG), "nonce-1"));
@@ -949,11 +963,11 @@ fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_
     };
     // The provider sent the user back with an error, or the callback has no code: no token call is made.
     assert_eq!(
-        go(b"error=access_denied").unwrap_err().code(),
+        go(b"error=access_denied").unwrap_fail().code(),
         refused::R_DENIED
     );
-    assert_eq!(go(b"state=x").unwrap_err().code(), refused::R_INVALID);
-    assert_eq!(go(b"code=").unwrap_err().code(), refused::R_INVALID);
+    assert_eq!(go(b"state=x").unwrap_fail().code(), refused::R_INVALID);
+    assert_eq!(go(b"code=").unwrap_fail().code(), refused::R_INVALID);
     assert!(host.sent().is_empty());
     // invalid_grant (and invalid_client) at the token endpoint decline the login, they are not an outage.
     for body in [
@@ -961,7 +975,7 @@ fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_
         r#"{"error":"invalid_client"}"#,
     ] {
         host.answer(400, &[], body);
-        let fail = go(b"code=c").unwrap_err();
+        let fail = go(b"code=c").unwrap_fail();
         assert_eq!(
             (fail.status(), fail.code()),
             (Status::REFUSED, refused::R_DENIED),
@@ -970,7 +984,7 @@ fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_
     }
     // An id_token signed by no key of the provider is declined.
     host.answer(200, &[], &token_answer(&id_token("", b"forged")));
-    assert_eq!(go(b"code=c").unwrap_err().code(), refused::R_DENIED);
+    assert_eq!(go(b"code=c").unwrap_fail().code(), refused::R_DENIED);
     // One for another audience, too.
     let wrong = jwt(
         HEADER,
@@ -978,7 +992,7 @@ fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_
         GOOD_SIG,
     );
     host.answer(200, &[], &token_answer(&wrong));
-    assert_eq!(go(b"code=c").unwrap_err().code(), refused::R_DENIED);
+    assert_eq!(go(b"code=c").unwrap_fail().code(), refused::R_DENIED);
 }
 
 #[test]
@@ -995,7 +1009,7 @@ fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
     };
     let facts = |fail: &Fail| fail.facts().collect::<Vec<_>>();
     host.answer(503, &[("retry-after", "120")], "busy");
-    let fail = go().unwrap_err();
+    let fail = go().unwrap_fail();
     assert_eq!(
         (fail.status(), fail.code()),
         (Status::FAILED, failed::F_UPSTREAM)
@@ -1004,7 +1018,7 @@ fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
     assert!(facts(&fail).contains(&(fact::FACT_BACKEND_STATUS, 503)));
     // An error status with no recognised OAuth error is the provider not serving too.
     host.answer(403, &[], "<html>blocked</html>");
-    let fail = go().unwrap_err();
+    let fail = go().unwrap_fail();
     assert_eq!(
         (fail.status(), fail.code()),
         (Status::FAILED, failed::F_UPSTREAM)
@@ -1014,9 +1028,9 @@ fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
         .all(|(k, _)| *k != fact::FACT_RETRY_AFTER_S));
     // Not reached at all.
     host.unreachable(NeedErr::Unavailable);
-    assert_eq!(go().unwrap_err().code(), failed::F_UNAVAILABLE);
+    assert_eq!(go().unwrap_fail().code(), failed::F_UNAVAILABLE);
     host.unreachable(NeedErr::Timeout);
-    assert_eq!(go().unwrap_err().code(), failed::F_TIMEOUT);
+    assert_eq!(go().unwrap_fail().code(), failed::F_TIMEOUT);
     // A 200 that is not a token answer.
     for body in [
         "not json",
@@ -1026,7 +1040,7 @@ fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
         r#"{"id_token":7}"#,
     ] {
         host.answer(200, &[], body);
-        let fail = go().unwrap_err();
+        let fail = go().unwrap_fail();
         assert_eq!(
             (fail.status(), fail.code()),
             (Status::FAILED, failed::F_PROTOCOL),
@@ -1050,7 +1064,7 @@ fn a_destination_the_guard_refuses_is_raised_once_as_the_declared_diagnostic() {
     host.unreachable(NeedErr::Denied);
     host.unreachable(NeedErr::Denied);
     for _ in 0..2 {
-        let fail = go().unwrap_err();
+        let fail = go().unwrap_fail();
         assert_eq!(
             (fail.status(), fail.code(), fail.error()),
             (
@@ -1198,13 +1212,13 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_old_set_on
     assert_eq!(kids, [Some(String::from("k1"))]);
     // A provider that is down leaves the keys it has, and the refresh fails for core to window.
     host.answer(503, &[("retry-after", "30")], "");
-    let fail = block_on(oidc.refreshed(&host)).unwrap_err();
+    let fail = block_on(oidc.refreshed(&host)).unwrap_fail();
     assert_eq!(fail.code(), failed::F_UPSTREAM);
     assert_eq!(oidc.provider.keys().unwrap().keys.len(), 1);
     // A document that is not a key set is a protocol failure, never an empty set.
     host.answer(200, &[], r#"{"keys":["junk"]}"#);
     assert_eq!(
-        block_on(oidc.refreshed(&host)).unwrap_err().code(),
+        block_on(oidc.refreshed(&host)).unwrap_fail().code(),
         failed::F_PROTOCOL
     );
     assert_eq!(oidc.provider.keys().unwrap().keys.len(), 1);
