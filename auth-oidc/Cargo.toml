@@ -5,57 +5,33 @@ version = "1.6.0"
 publish.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "The OIDC auth module for busbar: verify an OpenID Connect JWT (JWKS signature + iss/aud/exp/nbf) and map its role/group claim to a Principal. Its door is the auth kind's memory-ABI door (verify and browser login). Crypto on ring (no jsonwebtoken/rsa)."
+description = "The OIDC auth plugin for busbar: verify an OpenID Connect JWT (JWKS signature + iss/aud/exp/nbf) and map its role/group claim to an identity, and serve the authorization-code browser login. A MIN-3 auth-kind plugin: crypto and HTTP go through the host."
 license.workspace = true
 
 [lints]
 workspace = true
 
+[lib]
+# rlib: the LINKED image (`busbar_auth_oidc::PLUGIN`, emitted by `plugin!`) and the tests. The DROPPED image is the
+# sibling `busbar-auth-oidc-plugin` cdylib, which exports the same `PLUGIN` (`export!`).
+crate-type = ["rlib"]
+
+# DEPENDENCY POLICY (MIN-3 closure, IF §15 rule 1a): busbar-plugin-abi is the one busbar dependency. Signature
+# checks go through `Host::verify` and every request through the FETCH Need (no crypto, HTTP client, TLS or socket
+# here); the rest is what the plugin needs to do its job: the JWT segments (`base64`), the configured URLs (`url`),
+# the authorize URL and the callback query (`percent-encoding`), the settings, the claims, the JWKS and the
+# token endpoint's answer (`sonic-rs`, AGREED 223) and wiping a token's decoded bytes (`zeroize`).
 [dependencies]
-# The verdict cache: bounded, O(1) eviction (DEPENDENCY-LADDER R9); TTL and the flush generation
-# stay beside it.
-# The ONE busbar crate a plugin names (#40: contract only). Pinned by git rev to the busbar commit in
-# `.busbar-ref`; a busbar build that links this crate `[patch]`es the busbar git source to its own
-# tree, so ONE copy of the contract links.
-busbar-contract = { workspace = true }
-# Signature verification and the verdict-cache key go through its crypto facade
-# (`busbar_contract::crypto`, #173): NO jsonwebtoken/rsa (RUSTSEC-2023-0071), no second crypto stack.
-serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
-# base64url for the JWT segments and JWKS key material; already in the graph.
+busbar-plugin-abi = { workspace = true }
 base64 = { workspace = true }
-foldhash = { workspace = true }
-# NO HTTP CLIENT, NO TLS, NO SOCKET: discovery, the JWKS and the login's token exchange go out
-# through the host's connector as declared needs (THE DESIGN 5, Connections; the fleet `[net-ban]`).
-# `url` parses the URLs the module is configured with or discovers (the request target, the https
-# check, 1.5.5's `jwks_url` parse error); `http` names a status as 1.5.5's client printed it. Both
-# already in the graph (`http` through busbar-contract).
+percent-encoding = { workspace = true }
+sonic-rs = { workspace = true }
 url = { workspace = true }
-http = { workspace = true }
-tracing = { workspace = true }
-# The lent client secret is wiped when the instance drops it; already in the graph (busbar-contract).
 zeroize = { workspace = true }
 
-
 [dev-dependencies]
-# THE PLUGIN TEST FACADE: its `Watch` allocator is the wipe tests' freed-block scan
-# (src/tests/token_wipe.rs, with the Q24 process-memory canary scan).
+# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency.
 busbar-plugin-test = { workspace = true }
+# Dev-only: the schema test validates the embedded schema against representative documents.
 jsonschema = { workspace = true }
-tracing-subscriber = { workspace = true }
-# Diagnostic assertions use a local test subscriber; test-seal is for sealed values.
-busbar-contract = { workspace = true, features = ["test-seal"] }
-# ring's ECDSA keygen/signing lets the tests mint real ES256 tokens + a matching JWKS fixture with no
-# network — the full signature path is exercised in-process.
-ring = { workspace = true, features = ["std"] }
-# The manual live Entra test (src/tests/entra_live_check.rs) drives the module's sans-IO fetches with a
-# real blocking HTTPS client: an example, never the shipped image.
-reqwest = { workspace = true, features = ["blocking"] }
-
-# Owner test sources consumed only by the assembly test harness.
-[package.metadata.busbar.test-sources]
-root = "tests/root/mod.rs"
-common = "tests/common/mod.rs"
-
-[package.metadata.busbar.test-contexts]
-migration_table_auth = [{ path = "tests/root/migration_table.rs" }]
+serde_json = { workspace = true }

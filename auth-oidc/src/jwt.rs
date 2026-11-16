@@ -1,256 +1,253 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! JWT parsing + **signature verification** over the crypto facade
-//! (`busbar_contract::crypto`, so no crypto dependency of its own). Supports the two algorithms OIDC identity
-//! providers actually sign ID/access tokens with: `RS256` (RSA-PKCS1-SHA256) and `ES256`
-//! (ECDSA-P256-SHA256). This module is pure: it verifies a token against an already-fetched key and
-//! returns the decoded claims, or a precise error.
+//! JWT parsing and **signature verification** through the host (`Host::verify`, IF §5.1): the plugin carries no
+//! crypto of its own. It accepts the two algorithms OIDC identity providers actually sign ID and access tokens
+//! with: `RS256` (RSA-PKCS1-SHA256) and `ES256` (ECDSA P-256 SHA-256).
+//!
+//! The decoded payload and signature are wiped when they drop: with the header they re-encode to the token.
 
-use crate::jwks::{Jwk, KeyMaterial};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use busbar_contract::secure::SecureVec;
-use serde::Deserialize;
-use std::borrow::Cow;
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::{Key, Sig};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use zeroize::Zeroizing;
 
-/// The two JWS algorithms this verifier accepts — the ones OIDC IdPs actually sign ID/access tokens
-/// with. Named once here so the match arms and the error text can't drift apart.
+use crate::io::Crypto;
+use crate::jwks::{Jwk, Material};
+
+/// RS256, the first algorithm this verifier accepts. Named once so the match arms and the words cannot drift.
 pub(crate) const ALG_RS256: &str = "RS256";
-/// ES256 (ECDSA P-256 / SHA-256), the other accepted algorithm.
+/// ES256 (ECDSA P-256 / SHA-256), the other.
 pub(crate) const ALG_ES256: &str = "ES256";
 
-/// The decoded JWT header — the fields that select verification.
-#[derive(Debug, Deserialize)]
-pub struct Header {
-    /// Signature algorithm. Only `RS256` and `ES256` are accepted; `none` (unsigned) and HMAC
-    /// (`HS*` — a symmetric key we must never accept from a JWKS) are REJECTED, closing the classic
-    /// "alg: none" and "RS256→HS256 key-confusion" JWT attacks.
+/// The decoded JOSE header: the fields that select verification.
+#[derive(Debug)]
+pub(crate) struct Header {
+    /// The signature algorithm. Only `RS256` and `ES256` verify: `none` (unsigned) and HMAC (`HS*`, a symmetric
+    /// key never taken from a JWKS) are refused, closing the "alg: none" and RS256-to-HS256 confusion attacks.
     pub alg: String,
-    /// Key id selecting which JWKS key signed this token. Absent ⇒ the key set's single usable
-    /// signing key for `alg`, if there is exactly one ([`crate::jwks::JwkSet::select`]).
-    #[serde(default)]
+    /// The key id selecting which JWKS key signed this token.
     pub kid: Option<String>,
-    /// RFC 7515 §4.1.11 `crit`: header parameters the producer marks as critical — a verifier that
-    /// does not understand every one of them MUST reject the token. This verifier implements NO
-    /// critical extensions, so a non-empty `crit` is always a rejection (see [`verify_signature`]).
-    #[serde(default)]
-    pub crit: Option<Vec<String>>,
+    /// RFC 7515 §4.1.11 `crit`: header parameters the producer marks critical. This verifier implements none, so a
+    /// non-empty `crit` is a refusal.
+    pub crit: Vec<String>,
 }
 
-/// The three base64url segments of a compact JWS, plus the signing input (`header.payload`) the
-/// signature covers. Produced by [`split`], consumed by [`verify_signature`].
-pub struct Parts<'a> {
+/// The pieces of a compact JWS the signature check needs: the header, the decoded signature and the signing
+/// input (`header.payload`) the signature covers.
+pub(crate) struct Parts<'a> {
     /// The decoded JOSE header.
     pub header: Header,
-    /// The raw decoded payload bytes (the claims JSON) — decoded once here, deserialized by the caller.
-    pub payload: Vec<u8>,
-    /// The decoded signature bytes.
-    pub signature: Vec<u8>,
-    /// `header_b64 + "." + payload_b64` — exactly the bytes the signature is computed over. Borrowed
-    /// from the original token string.
+    /// The decoded signature. Wiped on drop.
+    pub signature: Zeroizing<Vec<u8>>,
+    /// `header_b64 + "." + payload_b64`: exactly the bytes the signature is computed over, borrowed from the token.
     pub signing_input: &'a str,
 }
 
-impl Drop for Parts<'_> {
-    /// The decoded payload and signature are wiped: with the header they re-encode to the token.
-    fn drop(&mut self) {
-        drop(SecureVec::from(std::mem::take(&mut self.payload)));
-        drop(SecureVec::from(std::mem::take(&mut self.signature)));
-    }
-}
-
-/// The decoded PAYLOAD of what reads as a compact JWS (exactly three dot-separated segments, the
-/// second base64url), the header left undecoded: what issuer routing reads before anything else.
-/// `None` for anything else (not this module's credential shape).
-pub fn payload(token: &str) -> Option<Vec<u8>> {
-    let mut it = token.split('.');
-    match (it.next(), it.next(), it.next(), it.next()) {
-        (Some(_), Some(p), Some(_), None) => decode_wiped(p).ok().map(SecureVec::into_vec),
-        _ => None,
-    }
-}
-
-/// Whether `token` may be a compact JWS: it has at least two `.` (a compact JWS has exactly
-/// two, as [`payload`] and [`split`] require before decoding anything). Read from both ends, so a
-/// token is not scanned whole.
-pub fn may_be_compact(token: &str) -> bool {
-    matches!((token.find('.'), token.rfind('.')), (Some(first), Some(last)) if first != last)
-}
-
-/// Decode into a preallocated wiped buffer, including on a late base64 error. The encoded
-/// length bounds the decoded length, so decoding never reallocates a partial credential.
-pub(crate) fn decode_wiped(encoded: &str) -> Result<SecureVec, base64::DecodeSliceError> {
-    let mut bytes = SecureVec::zeroed(encoded.len());
+/// Decode base64url into a wiped buffer sized once, so no partial copy of a credential is left in a reallocated
+/// block and none survives a late error.
+pub(crate) fn decode_wiped(encoded: &str) -> Result<Zeroizing<Vec<u8>>, base64::DecodeSliceError> {
+    let mut bytes = Zeroizing::new(vec![0u8; encoded.len()]);
     let len = URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes)?;
     bytes.truncate(len);
     Ok(bytes)
 }
 
-/// Split and base64url-decode a compact JWT (`header.payload.signature`), decoding the header enough
-/// to select verification. Does NOT verify — that is [`verify_signature`]. Rejects a token that
-/// isn't exactly three segments. The refusals that name nothing of the token are static text.
-#[cfg(test)]
-pub fn split(token: &str) -> Result<Parts<'_>, Cow<'static, str>> {
-    split_with(token, true)
-}
-
-/// [`split`] for a token whose payload the caller has already decoded ([`payload`]): the header
-/// and signature are decoded and checked exactly as there, the payload segment is not decoded a
-/// second time, and [`Parts::payload`] is left empty.
-pub fn split_signed(token: &str) -> Result<Parts<'_>, Cow<'static, str>> {
-    split_with(token, false)
-}
-
-fn split_with(token: &str, decode_payload: bool) -> Result<Parts<'_>, Cow<'static, str>> {
+/// The decoded PAYLOAD of what reads as a compact JWS (exactly three dot-separated segments, the second base64url),
+/// the header left undecoded: what issuer routing reads before anything else. `None` for anything else (not this
+/// plugin's credential shape).
+pub(crate) fn payload(token: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut it = token.split('.');
-    let (h, p, s) = match (it.next(), it.next(), it.next(), it.next()) {
-        (Some(h), Some(p), Some(s), None) => (h, p, s),
-        _ => {
-            return Err(Cow::Borrowed(
-                "malformed JWT: expected three dot-separated segments",
-            ))
-        }
-    };
-    let header_bytes =
-        decode_wiped(h).map_err(|_| Cow::Borrowed("malformed JWT: header is not base64url"))?;
-    if !crate::is_json_object(&header_bytes) {
-        return Err(Cow::Borrowed(
-            "malformed JWT header: it is not a JSON object (RFC 7515 §4)",
-        ));
+    match (it.next(), it.next(), it.next(), it.next()) {
+        (Some(_), Some(p), Some(_), None) => decode_wiped(p).ok(),
+        _ => None,
     }
-    let header: Header = serde_json::from_slice(&header_bytes)
-        .map_err(busbar_contract::abi::sdk::auth_kit::json_error(
-            "malformed JWT header",
-        ))
-        .map_err(Cow::Owned)?;
-    let mut payload = if decode_payload {
-        decode_wiped(p).map_err(|_| Cow::Borrowed("malformed JWT: payload is not base64url"))?
-    } else {
-        SecureVec::new()
-    };
-    let mut signature =
-        decode_wiped(s).map_err(|_| Cow::Borrowed("malformed JWT: signature is not base64url"))?;
+}
 
+/// Split a compact JWT into its verifying pieces: the header (decoded enough to select verification) and the
+/// signature. The payload segment is not decoded here ([`payload`] did, for routing). Does NOT verify.
+///
+/// # Errors
+/// Static text naming what is malformed, never any of the token.
+pub(crate) fn split_signed(token: &str) -> Result<Parts<'_>, &'static str> {
+    let mut it = token.split('.');
+    let (h, s) = match (it.next(), it.next(), it.next(), it.next()) {
+        (Some(h), Some(_), Some(s), None) => (h, s),
+        _ => return Err("malformed JWT: expected three dot-separated segments"),
+    };
+    let header_bytes = decode_wiped(h).map_err(|_| "malformed JWT: header is not base64url")?;
+    let header = header(&header_bytes)?;
+    let signature = decode_wiped(s).map_err(|_| "malformed JWT: signature is not base64url")?;
     // The signing input ends where the signature segment starts: `s` is the last segment.
     let signing_input = &token[..token.len() - s.len() - 1];
     Ok(Parts {
         header,
-        payload: std::mem::take(&mut payload).into_vec(),
-        signature: std::mem::take(&mut signature).into_vec(),
+        signature,
         signing_input,
     })
 }
 
-/// Why a key cannot verify a token: what [`verify_signature`] found, before it is worded. Naming
-/// the finding costs nothing; the words are built once, for the one refusal that is reported.
-pub(crate) enum Why<'a> {
+/// The header object out of its decoded bytes.
+fn header(bytes: &[u8]) -> Result<Header, &'static str> {
+    let value: Value = sonic_rs::from_slice(bytes).map_err(|_| "malformed JWT header: not JSON")?;
+    if !value.is_object() {
+        return Err("malformed JWT header: it is not a JSON object (RFC 7515 §4)");
+    }
+    let Some(alg) = value.get("alg").and_then(|a| a.as_str()) else {
+        return Err("malformed JWT header: no string `alg`");
+    };
+    let kid = match value.get("kid") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or("malformed JWT header: `kid` is not a string")?
+                .to_owned(),
+        ),
+    };
+    let mut crit = Vec::new();
+    match value.get("crit") {
+        None => {}
+        Some(v) if v.is_null() => {}
+        Some(v) => {
+            let list = v
+                .as_array()
+                .ok_or("malformed JWT header: `crit` is not a list")?;
+            for name in list.iter() {
+                crit.push(
+                    name.as_str()
+                        .ok_or("malformed JWT header: `crit` holds a non-string")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(Header {
+        alg: alg.to_owned(),
+        kid,
+        crit,
+    })
+}
+
+/// Why a key cannot verify a token: what [`verify_signature`] found before any crypto ran. The words are built
+/// only for the one refusal that is logged.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Why {
     /// The header names critical extensions (RFC 7515 §4.1.11).
-    Crit(&'a [String]),
+    Crit,
     /// The key is encryption-only.
     EncryptionOnly,
     /// The key is for another alg than the token's.
-    KeyAlg { key: &'a str, token: &'a str },
+    KeyAlg,
     /// The key's `key_ops` does not name `verify`.
     KeyOps,
     /// The token's `alg` needs another key type.
-    Kty { alg: &'static str, kty: &'a str },
+    Kty,
     /// ES256 needs P-256.
-    Curve(Option<&'a str>),
-    /// The key material was unusable, with the deferred error.
-    Material(&'a str),
-    /// The key material is not the kind its `kty` names.
-    MaterialKind,
+    Curve,
+    /// The key material was unusable.
+    Material(&'static str),
     /// The signature does not verify.
     Signature,
     /// The token's alg is not one this verifier accepts.
-    Alg(&'a str),
+    Alg,
 }
 
-/// Verify the JWS signature of `parts` against the JWKS key `key`, enforcing that the token's `alg`
-/// matches the key type (RS256 with RSA, ES256 with EC), the alg-confusion guard. Returns `Ok(())`
-/// on a valid signature and a precise `Err` otherwise.
-pub fn verify_signature(parts: &Parts, key: &Jwk) -> Result<(), String> {
-    check_signature(parts, key).map_err(|why| crate::cold::why_words(&why))
-}
-
-fn check_signature<'a>(parts: &'a Parts, key: &'a Jwk) -> Result<(), Why<'a>> {
-    if let Some(crit) = &parts.header.crit {
-        if !crit.is_empty() {
-            return Err(Why::Crit(crit));
+impl Why {
+    /// The words a log line gives it (nothing of the token or the key).
+    pub(crate) fn words(&self) -> &'static str {
+        match self {
+            Why::Crit => "the header names critical extensions this verifier does not implement",
+            Why::EncryptionOnly => "the key is for encryption, not signatures",
+            Why::KeyAlg => "the key is for another algorithm than the token's",
+            Why::KeyOps => "the key's key_ops does not name verify",
+            Why::Kty => "the key type does not fit the token's algorithm",
+            Why::Curve => "an ES256 token needs a P-256 key",
+            Why::Material(why) => *why,
+            Why::Signature => "the signature does not verify",
+            Why::Alg => "the token's algorithm is not RS256 or ES256",
         }
     }
+}
 
+/// The outcome of one key against one token.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Checked {
+    /// The signature verifies under this key.
+    Valid,
+    /// It does not (or the key cannot apply), and why.
+    Invalid(Why),
+}
+
+/// Verify the JWS signature of `parts` against the JWKS key `key`, enforcing that the token's `alg` matches the key
+/// type (RS256 with RSA, ES256 with EC): the alg-confusion guard. A host crypto failure is the caller's to `?`.
+///
+/// # Errors
+/// The host's crypto failure as a `Fail` (a self-test failure is FAILED, an unsupported algorithm REFUSED).
+pub(crate) fn verify_signature<C: Crypto + ?Sized>(
+    crypto: &C,
+    parts: &Parts<'_>,
+    key: &Jwk,
+) -> Result<Checked, Fail> {
+    if !parts.header.crit.is_empty() {
+        return Ok(Checked::Invalid(Why::Crit));
+    }
     if key.key_use.as_deref() == Some("enc") {
-        return Err(Why::EncryptionOnly);
+        return Ok(Checked::Invalid(Why::EncryptionOnly));
     }
     let alg = parts.header.alg.as_str();
-
     let accepted = alg == ALG_RS256 || alg == ALG_ES256;
     if let Some(key_alg) = key.alg.as_deref().filter(|_| accepted) {
         if key_alg != alg {
-            return Err(Why::KeyAlg {
-                key: key_alg,
-                token: alg,
-            });
+            return Ok(Checked::Invalid(Why::KeyAlg));
         }
     }
-
     if accepted
         && key
             .key_ops
             .as_ref()
             .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
     {
-        return Err(Why::KeyOps);
+        return Ok(Checked::Invalid(Why::KeyOps));
     }
-    if alg == ALG_RS256 {
+    let message = parts.signing_input.as_bytes();
+    let signature: &[u8] = &parts.signature;
+    let valid = if alg == ALG_RS256 {
         if key.kty != "RSA" {
-            return Err(Why::Kty {
-                alg: ALG_RS256,
-                kty: &key.kty,
-            });
+            return Ok(Checked::Invalid(Why::Kty));
         }
-
-        let (n, e) = match key.material() {
-            KeyMaterial::Rsa { n, e } => (n, e),
-            KeyMaterial::Unusable(msg) => return Err(Why::Material(msg)),
-            KeyMaterial::Ec { .. } => return Err(Why::MaterialKind),
+        let Material::Rsa { n, e } = &key.material else {
+            return Ok(Checked::Invalid(material_why(&key.material)));
         };
-        busbar_contract::crypto::rsa::verify_components(
-            busbar_contract::crypto::rsa::Scheme::Pkcs1Sha256,
-            n,
-            e,
-            parts.signing_input.as_bytes(),
-            &parts.signature,
-        )
-        .map_err(|_| Why::Signature)
+        crypto.check_signature(Sig::Rs256, Key::Rsa { n, e }, message, signature)?
     } else if alg == ALG_ES256 {
         if key.kty != "EC" {
-            return Err(Why::Kty {
-                alg: ALG_ES256,
-                kty: &key.kty,
-            });
+            return Ok(Checked::Invalid(Why::Kty));
         }
         if key.crv.as_deref() != Some("P-256") {
-            return Err(Why::Curve(key.crv.as_deref()));
+            return Ok(Checked::Invalid(Why::Curve));
         }
-
-        let point = match key.material() {
-            KeyMaterial::Ec { point } => point,
-            KeyMaterial::Unusable(msg) => return Err(Why::Material(msg)),
-            KeyMaterial::Rsa { .. } => return Err(Why::MaterialKind),
+        let Material::Ec { point } = &key.material else {
+            return Ok(Checked::Invalid(material_why(&key.material)));
         };
-        busbar_contract::crypto::ecdsa_p256::verify_fixed(
-            point,
-            parts.signing_input.as_bytes(),
-            &parts.signature,
-        )
-        .map_err(|_| Why::Signature)
+        crypto.check_signature(Sig::Es256, Key::EcPoint(point), message, signature)?
     } else {
-        Err(Why::Alg(alg))
-    }
+        return Ok(Checked::Invalid(Why::Alg));
+    };
+    Ok(if valid {
+        Checked::Valid
+    } else {
+        Checked::Invalid(Why::Signature)
+    })
 }
 
-#[cfg(test)]
-#[path = "tests/jwt_tests.rs"]
-mod tests;
+/// Why a key's material cannot verify.
+fn material_why(material: &Material) -> Why {
+    match material {
+        Material::Unusable(why) => Why::Material(*why),
+        Material::Rsa { .. } | Material::Ec { .. } => {
+            Why::Material("the key material is not the kind its type names")
+        }
+    }
+}

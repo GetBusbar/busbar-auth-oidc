@@ -37,10 +37,20 @@ const FOREIGN: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc
 const UNKNOWN_KID: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ims5In0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InVzZXItMSIsIm5hbWUiOiJBZGEiLCJncm91cHMiOlsiZzEiLCJnMiJdLCJleHAiOjE5MDAwMDAwMDB9.rURHjQqOD-RTp6G7O5kNfms0JTMcb59st2E9mOmulEpEp3iygDllGOHZhecitWNOhDycAYOejQq6robyF69rwsOU144EgCZFNMb6m9UCvYa0gxrFXfxQ5zfuiOZHdSVxB1_Gcfx0o5kKS-VG8vAfJNu7Dqo5M90eUuIRDzhegYZlRnMeWpPRAjv2zE1AukKRAJe5a1Z3jdFQkY4R2meUdI4sGtHVnkOOV2A_KbwwOT3c-xZibeuaTlM1dz0OBrV6YbjZbbwPv3oF28ZXeP1MWAlxcpsQ_-T9C9wYEUsRR1STvHMi4M-z_kU_mCON-6JUN-Akrp3gOocCBm51qr2xXQ";
 const FORGED: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InVzZXItMSIsIm5hbWUiOiJBZGEiLCJncm91cHMiOlsiZzEiLCJnMiJdLCJleHAiOjE5MDAwMDAwMDB9.WveTkrbKOJnjvNdRxc1YF7-b48CQpUsFO86iiKHsU9nGFqgK1ysUF1zo6Rg7njqDjnt1YfawyqUCpTZXRMMrc83cJpCNOosDQ8O1y6zCi36PKHfckyVk76SLOROXD8vHQIy_qx3E10kpTHhXQnHU8wV4t9BaarY8bRSt-1Rg14G2rNTALJN_kavjN8V3PHTt2lvynhAixNLMjgbDETef4XwXCBoMQPUeyDGNDypVEA88o3hZg7MOJakQ8FyhpsD5lubk8_Gp5aBub7Jc3SRCvBwyU1Xjdpc6xLZSJ1Ol1wdlQpDpGjX0Oub86VCHCunUKmMnyiMumP3vuLsVo1TvzA";
 
-/// The provider's key endpoint served once per `open` the suite makes.
+/// The provider's discovery document, which the settings above leave the login endpoints to.
+const DISCOVERY_BODY: &[u8] = br#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
+
+/// The provider's documents, served once per `open` the suite makes (the suite opens the plugin more than once).
 fn needs() -> FakeNeeds {
     let mut needs = FakeNeeds::new();
     for _ in 0..4 {
+        needs.fetch(
+            "GET",
+            "https://idp.example.com/.well-known/openid-configuration",
+            200,
+            &[],
+            DISCOVERY_BODY,
+        );
         needs.fetch("GET", "https://idp.example.com/keys", 200, &[], JWKS_BODY);
     }
     needs

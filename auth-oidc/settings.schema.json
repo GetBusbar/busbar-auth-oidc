@@ -7,7 +7,7 @@
     { "pointer": "/audience", "required": true },
     { "pointer": "/client_id", "required": false }
   ],
-  "description": "Lifecycle settings parsed as OidcConfig. client_secret is a host-resolved Statement secret reference, lent separately and never accepted here. Lifecycle also parses configured URLs and enforces HTTPS, with the documented local/private HTTP exceptions.",
+  "description": "The bound instance settings, parsed by the plugin. ca_cert_pem and client_secret are the references core binds (an operator CA as a trust anchor, the browser login's client secret as a secret): the plugin reads their position, never their value. Every URL is an http(s) URL; whether it may be dialed in plaintext is the host's destination guard's. jwks_min_refetch_secs is the 1.5.5 setting `open` drops (core rate-limits the refetch of an unknown key).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,7 +18,7 @@
     "issuer": {
       "type": "string",
       "pattern": "^[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000](?:[\\s\\S]*[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])?$",
-      "description": "Exact issuer URL. HTTPS, or HTTP to loopback; no query, fragment, control characters or surrounding whitespace."
+      "description": "Exact issuer URL. No query, fragment, control characters or surrounding whitespace."
     },
     "audience": {
       "type": "string",
@@ -30,34 +30,47 @@
         "null"
       ],
       "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-      "description": "Optional JWKS URL; otherwise discovered from issuer. HTTPS only, including loopback hosts; plaintext signing keys are refused at validation/open."
+      "description": "Optional JWKS URL; otherwise discovered from the issuer."
     },
     "role_claim": {
-      "type": "string",
-      "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-      "default": "groups"
-    },
-    "jwks_min_refetch_secs": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 18446744073709551615,
-      "default": 60,
-      "x-busbar-integer-token": "unsigned"
-    },
-    "jwks_ttl_secs": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 18446744073709551615,
-      "default": 3600,
-      "x-busbar-integer-token": "unsigned"
-    },
-    "ca_cert_pem": {
       "type": [
         "string",
         "null"
       ],
       "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-      "description": "Optional additional CA PEM, lent to the host connector as trust_from. Lifecycle checks only that the supplied string is non-blank."
+      "default": "groups"
+    },
+    "jwks_min_refetch_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "x-busbar-integer-token": "unsigned",
+      "description": "Retired 1.5.5 setting: dropped by open with a report line."
+    },
+    "jwks_ttl_secs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "default": 3600,
+      "x-busbar-integer-token": "unsigned",
+      "description": "How long the key set is held before refresh runs again (F_NEXT_REFRESH_S)."
+    },
+    "ca_cert_pem": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["$trust"],
+          "properties": {
+            "$trust": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "additionalProperties": false
+        },
+        { "type": "null" }
+      ],
+      "description": "Optional additional CA, bound by core as a trust anchor and lent to every request this plugin sends."
     },
     "client_id": {
       "type": [
@@ -82,7 +95,7 @@
         "null"
       ],
       "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-      "description": "Optional authorize URL, discovered when absent. HTTPS or loopback HTTP; no fragment or control characters."
+      "description": "Optional authorize URL, discovered when absent. No fragment or control characters."
     },
     "token_endpoint": {
       "type": [
@@ -90,7 +103,21 @@
         "null"
       ],
       "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-      "description": "Optional token URL, discovered when absent. HTTPS or private/loopback HTTP; no control characters."
+      "description": "Optional token URL, discovered when absent."
+    },
+    "client_secret": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["$secret"],
+          "properties": {
+            "$secret": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "additionalProperties": false
+        },
+        { "type": "null" }
+      ],
+      "description": "The confidential client's secret, bound by core from the browser login's client_secret."
     }
   },
   "x-busbar-settings-profile": "integer-token-v1"
