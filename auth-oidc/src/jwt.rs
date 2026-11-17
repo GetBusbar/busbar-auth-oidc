@@ -7,11 +7,11 @@
 //!
 //! The decoded payload and signature are wiped when they drop: with the header they re-encode to the token.
 
+use crate::credential_json::{self, text, Claims, Fields};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Key, Sig};
 use busbar_plugin_abi::secure::SecureVec;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::io::Crypto;
 use crate::jwks::{Jwk, Material};
@@ -26,12 +26,12 @@ pub(crate) const ALG_ES256: &str = "ES256";
 pub(crate) struct Header {
     /// The signature algorithm. Only `RS256` and `ES256` verify: `none` (unsigned) and HMAC (`HS*`, a symmetric
     /// key never taken from a JWKS) are refused, closing the "alg: none" and RS256-to-HS256 confusion attacks.
-    pub alg: String,
+    pub alg: SecureVec,
     /// The key id selecting which JWKS key signed this token.
-    pub kid: Option<String>,
+    pub kid: Option<SecureVec>,
     /// RFC 7515 §4.1.11 `crit`: header parameters the producer marks critical. This verifier implements none, so a
     /// non-empty `crit` is a refusal.
-    pub crit: Vec<String>,
+    pub crit: Vec<SecureVec>,
 }
 
 /// The pieces of a compact JWS the signature check needs: the header, the decoded signature and the signing
@@ -90,44 +90,34 @@ pub(crate) fn split_signed(token: &str) -> Result<Parts<'_>, &'static str> {
 
 /// The header object out of its decoded bytes.
 fn header(bytes: &[u8]) -> Result<Header, &'static str> {
-    let value: Value = sonic_rs::from_slice(bytes).map_err(|_| "malformed JWT header: not JSON")?;
+    let mut decoded = SecureVec::zeroed(bytes.len());
+    let value = Fields::read(bytes, &mut decoded).map_err(|_| "malformed JWT header: not JSON")?;
     if !value.is_object() {
         return Err("malformed JWT header: it is not a JSON object (RFC 7515 §4)");
     }
-    let Some(alg) = value.get("alg").and_then(|a| a.as_str()) else {
+    let Some(alg) = value.string("alg") else {
         return Err("malformed JWT header: no string `alg`");
     };
     let kid = match value.get("kid") {
         None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => Some(
-            v.as_str()
-                .ok_or("malformed JWT header: `kid` is not a string")?
-                .to_owned(),
-        ),
+        Some(v) if v.kind() == sonic_rs::JsonType::Null => None,
+        Some(v) => {
+            Some(credential_json::string(v).ok_or("malformed JWT header: `kid` is not a string")?)
+        }
     };
     let mut crit = Vec::new();
     match value.get("crit") {
         None => {}
-        Some(v) if v.is_null() => {}
+        Some(v) if v.kind() == sonic_rs::JsonType::Null => {}
         Some(v) => {
-            let list = v
-                .as_array()
+            let list = credential_json::array_strings(v)
                 .ok_or("malformed JWT header: `crit` is not a list")?;
-            for name in list.iter() {
-                crit.push(
-                    name.as_str()
-                        .ok_or("malformed JWT header: `crit` holds a non-string")?
-                        .to_owned(),
-                );
+            for name in list {
+                crit.push(name.ok_or("malformed JWT header: `crit` holds a non-string")?);
             }
         }
     }
-    Ok(Header {
-        alg: alg.to_owned(),
-        kid,
-        crit,
-    })
+    Ok(Header { alg, kid, crit })
 }
 
 /// Why a key cannot verify a token: what [`verify_signature`] found before any crypto ran. The words are built
@@ -196,7 +186,7 @@ pub(crate) fn verify_signature<C: Crypto + ?Sized>(
     if key.key_use.as_deref() == Some("enc") {
         return Ok(Checked::Invalid(Why::EncryptionOnly));
     }
-    let alg = parts.header.alg.as_str();
+    let alg = text(&parts.header.alg);
     let accepted = alg == ALG_RS256 || alg == ALG_ES256;
     if let Some(key_alg) = key.alg.as_deref().filter(|_| accepted) {
         if key_alg != alg {

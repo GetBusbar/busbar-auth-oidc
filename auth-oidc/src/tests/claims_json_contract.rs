@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+use super::*;
+
+#[test]
+fn actual_judge_retains_audience_subject_and_group_selection_rules() {
+    let base = format!(r#""iss":"{ISSUER}","exp":1900000000"#);
+    for (tail, subject, groups, unreadable) in [
+        (
+            r#""aud":"api://busbar","sub":"s","groups":["a",7,"b"]"#,
+            "s",
+            vec!["a", "b"],
+            true,
+        ),
+        (
+            r#""aud":["other","api://busbar"],"oid":" ","sub":"s","groups":null"#,
+            "s",
+            vec![],
+            true,
+        ),
+        (
+            r#""aud":"api://busbar","oid":"o","sub":"s","groups":"solo""#,
+            "o",
+            vec!["solo"],
+            false,
+        ),
+        (
+            r#""aud":"api://busbar","sub":"s","groups":[],"groups":["later"]"#,
+            "s",
+            vec![],
+            false,
+        ),
+        (
+            r#""aud":"api://busbar","sub":"s","_claim_names":false"#,
+            "s",
+            vec![],
+            false,
+        ),
+    ] {
+        let payload = format!("{{{base},{tail}}}");
+        let result = judged(&jwt(HEADER, &payload, GOOD_SIG)).unwrap();
+        let Verdict::Identity(identity) = result else {
+            panic!("accepted claim shape refused");
+        };
+        assert!(identity.subject.ends_with(&format!(":{subject}")));
+        assert_eq!(identity.groups, groups);
+        assert_eq!(identity.unreadable_groups, unreadable);
+    }
+    for tail in [
+        r#""aud":null,"aud":"api://busbar","sub":"s""#,
+        r#""aud":["api://busbar",7],"sub":"s""#,
+        r#""aud":"api://busbar","sub":" ","sub":"later""#,
+        r#""aud":"api://busbar","sub":"s","_claim_names":{"groups":null}"#,
+        r#""aud":"api://busbar","sub":"s","_claim_names":{},"_claim_sources":null"#,
+    ] {
+        assert_eq!(
+            rejected_code(judged(&jwt(
+                HEADER,
+                &format!("{{{base},{tail}}}"),
+                GOOD_SIG
+            ))),
+            auth::BAD_CREDENTIAL
+        );
+    }
+}

@@ -20,13 +20,13 @@
 //! SECURITY_CHECK; the provider declining the user is any other REFUSED. The plugin never chooses the page, the
 //! status or the delay core shows.
 
+use crate::credential_json::{self, Claims, Fields};
 use busbar_plugin_abi::auth::{self, tag as atag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{ct_eq, level};
 use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
-use sonic_rs::{JsonValueTrait, Value};
 
 use crate::claims::Verifier;
 use crate::form::{query_value, Form};
@@ -435,14 +435,19 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
 /// The RFC 6749 §5.2 error a token-endpoint `body` carries: the allow-listed code; `None` for any other string, or
 /// a body that is not a JSON object with a string `error`.
 fn oauth_error(body: &[u8]) -> Option<&'static str> {
-    let value: Value = sonic_rs::from_slice(body).ok()?;
-    let code = value.get("error")?.as_str()?;
-    OAUTH_ERRORS.iter().find(|c| **c == code).copied()
+    let mut decoded = SecureVec::zeroed(body.len());
+    let value = Fields::read(body, &mut decoded).ok()?;
+    let code = value.string("error")?;
+    OAUTH_ERRORS
+        .iter()
+        .find(|c| **c == credential_json::text(&code))
+        .copied()
 }
 
 /// The `id_token` of a successful token answer, in a wiped holder.
 fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
-    let value: Value = sonic_rs::from_slice(body).map_err(|_| {
+    let mut decoded = SecureVec::zeroed(body.len());
+    let value = Fields::read(body, &mut decoded).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint's answer is not a JSON document",
@@ -459,12 +464,12 @@ fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
             failed::F_PROTOCOL,
             "the token endpoint's answer carries no id_token",
         )),
-        Some(v) if v.is_null() => Err(Fail::failed_because(
+        Some(v) if v.kind() == sonic_rs::JsonType::Null => Err(Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint's answer carries no id_token",
         )),
-        Some(v) => match v.as_str() {
-            Some(token) => Ok(SecureVec::from(token.as_bytes())),
+        Some(v) => match credential_json::string(v) {
+            Some(token) => Ok(token),
             None => Err(Fail::failed_because(
                 failed::F_PROTOCOL,
                 "the token endpoint's id_token is not a string",
@@ -483,13 +488,13 @@ pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> bool {
     let Some(payload) = jwt::payload(id_token) else {
         return false;
     };
-    let Ok(claims) = sonic_rs::from_slice::<Value>(&payload) else {
+    let mut decoded = SecureVec::zeroed(payload.len());
+    let Ok(claims) = Fields::read(&payload, &mut decoded) else {
         return false;
     };
     claims
-        .get("nonce")
-        .and_then(|v| v.as_str())
-        .is_some_and(|claimed| ct_eq(claimed.as_bytes(), nonce.as_bytes()))
+        .string("nonce")
+        .is_some_and(|claimed| ct_eq(&claimed, nonce.as_bytes()))
 }
 
 /// The space-delimited `scope` value: always `openid` first, then the configured scopes and the login's `extra`
@@ -533,3 +538,11 @@ pub(crate) fn authorize_url(
     let sep = if endpoint.contains('?') { '&' } else { '?' };
     format!("{endpoint}{sep}{query}")
 }
+
+#[cfg(test)]
+#[path = "tests/login_json_contract.rs"]
+mod json_contract;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/login_json_custody.rs"]
+mod json_custody;

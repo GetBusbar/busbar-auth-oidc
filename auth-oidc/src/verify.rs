@@ -9,9 +9,10 @@
 //! and any failure of the token is a refusal. A key id the held key set does not name is [`Verdict::KeysStale`]:
 //! core refreshes once and asks again; this module never refetches on its own.
 
+use crate::credential_json::{text, Claims, Fields};
 use busbar_plugin_abi::auth;
 use busbar_plugin_abi::fail::{failed, Fail};
-use sonic_rs::{JsonValueTrait, Value};
+use busbar_plugin_abi::secure::SecureVec;
 
 use crate::claims::{
     clock_or_fail_closed, untrusted, Identity, Rejection, Verifier, CLOCK_UNREADABLE,
@@ -63,7 +64,8 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             "the bearer is not a JWT: not this provider's credential",
         )));
     };
-    let claims: Value = match sonic_rs::from_slice(&payload) {
+    let mut decoded = SecureVec::zeroed(payload.len());
+    let claims = match Fields::read(&payload, &mut decoded) {
         Ok(claims) => claims,
         Err(_) => {
             return Ok(Verdict::NotMine(String::from(
@@ -71,7 +73,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             )))
         }
     };
-    match claims.get("iss").and_then(|v| v.as_str()) {
+    match claims.string("iss").as_deref().map(text) {
         Some(iss) if iss == verifier.issuer() => {}
         Some(other) => {
             return Ok(Verdict::NotMine(format!(
@@ -85,7 +87,6 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             )))
         }
     }
-    drop(payload);
     let now = clock_or_fail_closed(i64::try_from(now_s).unwrap_or(i64::MAX));
     if now == i64::MAX {
         return Err(Fail::failed_because(
@@ -103,14 +104,14 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             "the provider's key set has not been fetched yet; the token cannot be judged",
         ));
     };
-    let alg = parts.header.alg.as_str();
+    let alg = text(&parts.header.alg);
     if alg != ALG_RS256 && alg != ALG_ES256 {
         return Ok(rejected(format!(
             "the token's algorithm '{}' is not RS256 or ES256",
             untrusted(alg)
         )));
     }
-    let kid = parts.header.kid.as_deref().unwrap_or_default();
+    let kid = parts.header.kid.as_deref().map(text).unwrap_or_default();
     let candidates = keys.select(kid, alg);
     if candidates.is_empty() {
         return Ok(Verdict::KeysStale);

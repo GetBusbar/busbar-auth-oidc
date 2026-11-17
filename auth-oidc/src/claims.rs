@@ -9,7 +9,8 @@
 //! admin scope. And it keeps no verdict cache: core owns it (IF §12.28), keyed on the credential bytes, and bounds
 //! it by the `F_EXPIRES_AT_S` this verdict states.
 
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use crate::credential_json::{text, Claims};
+use busbar_plugin_abi::secure::SecureVec;
 
 use crate::config::DEFAULT_ROLE_CLAIM;
 
@@ -139,11 +140,15 @@ impl Verifier {
     ///
     /// # Errors
     /// [`Rejection::Expired`] for an `exp` in the past, [`Rejection::Claims`] for every other failure.
-    pub(crate) fn validate(&self, claims: &Value, now_unix: i64) -> Result<Identity, Rejection> {
+    pub(crate) fn validate(
+        &self,
+        claims: &impl Claims,
+        now_unix: i64,
+    ) -> Result<Identity, Rejection> {
         if now_unix == i64::MAX {
             return Err(claims_fail(CLOCK_UNREADABLE));
         }
-        match claims.get("iss").and_then(|v| v.as_str()) {
+        match claims.string("iss").as_deref().map(text) {
             Some(iss) if iss == self.issuer => {}
             Some(other) => {
                 return Err(claims_fail(format!(
@@ -154,22 +159,18 @@ impl Verifier {
             None => return Err(claims_fail("token has no 'iss' claim")),
         }
         self.check_audience(claims)?;
-        let exp = match numeric_date(claims.get("exp"), f64::floor) {
+        let exp = match claims.number("exp", f64::floor) {
             Some(exp) if exp.saturating_add(CLOCK_SKEW_SECS) > now_unix => exp,
             Some(_) => return Err(Rejection::Expired),
-            None if claims.get("exp").is_none() => {
-                return Err(claims_fail("token has no 'exp' claim"))
-            }
+            None if !claims.has("exp") => return Err(claims_fail("token has no 'exp' claim")),
             None => {
                 return Err(claims_fail(
                     "token has an 'exp' claim that is not a NumericDate",
                 ))
             }
         };
-        match claims.get("nbf") {
-            None => {}
-            Some(raw) if raw.is_null() => {}
-            Some(raw) => match numeric_date(Some(raw), f64::ceil) {
+        if claims.has("nbf") && !claims.is_null("nbf") {
+            match claims.number("nbf", f64::ceil) {
                 Some(nbf) if nbf.saturating_sub(CLOCK_SKEW_SECS) > now_unix => {
                     return Err(claims_fail("token is not yet valid (nbf in the future)"));
                 }
@@ -180,7 +181,7 @@ impl Verifier {
                          not-before constraint it cannot evaluate",
                     ));
                 }
-            },
+            }
         }
         if self.role_claim == DEFAULT_ROLE_CLAIM && is_groups_overage(claims) {
             return Err(claims_fail(
@@ -191,9 +192,9 @@ impl Verifier {
                  count.",
             ));
         }
-        let (groups, unreadable_groups) = string_list(claims.get(self.role_claim.as_str()));
-        let subject = non_empty_claim(claims.get("oid"))
-            .or_else(|| non_empty_claim(claims.get("sub")))
+        let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
+        let subject = non_empty_claim(claims.string("oid"))
+            .or_else(|| non_empty_claim(claims.string("sub")))
             .ok_or_else(|| {
                 claims_fail(
                     "token has no non-empty 'oid' or 'sub' claim (both are absent or blank, so no \
@@ -204,8 +205,8 @@ impl Verifier {
             })?;
         let name = ["name", "preferred_username", "upn", "email"]
             .into_iter()
-            .find_map(|k| claims.get(k).and_then(|v| v.as_str()))
-            .map(str::to_owned);
+            .find_map(|k| claims.string(k))
+            .map(|value| text(&value).to_owned());
         // Subjects are unique only inside their verified issuer. Base64url keeps the issuer's URL separators out of
         // the subject path; its alphabet excludes ':' so the issuer/subject boundary is unambiguous.
         let mut id = String::with_capacity(
@@ -214,7 +215,7 @@ impl Verifier {
         id.push_str(PRINCIPAL_PREFIX);
         id.push_str(&self.issuer_namespace);
         id.push(':');
-        id.push_str(subject);
+        id.push_str(text(&subject));
         Ok(Identity {
             subject: id,
             name,
@@ -226,27 +227,23 @@ impl Verifier {
 
     /// The `aud` rule: a string equal to the audience, or a list of strings containing it (and, for an `id_token`,
     /// no untrusted additional audience without an `azp` naming the trusted client).
-    fn check_audience(&self, claims: &Value) -> Result<(), Rejection> {
+    fn check_audience(&self, claims: &impl Claims) -> Result<(), Rejection> {
         let trusted = self.audience.as_str();
-        let azp = claims.get("azp").and_then(|v| v.as_str());
-        let listed = match claims.get("aud") {
-            Some(aud) => match aud.as_str() {
-                Some(s) => s == trusted,
-                None => match aud.as_array() {
-                    Some(list) => {
-                        let strings_only = list.iter().all(|v| v.is_str());
-                        let trusted_present = list.iter().any(|v| v.as_str() == Some(trusted));
-                        let untrusted_extra = list.iter().any(|v| v.as_str() != Some(trusted));
-                        strings_only
-                            && trusted_present
-                            && !(self.id_token && untrusted_extra && azp != Some(trusted))
-                    }
-                    None => false,
-                },
-            },
-            None => false,
+        let azp_owner = claims.string("azp");
+        let azp = azp_owner.as_deref().map(text);
+        let listed = if let Some(aud) = claims.string("aud") {
+            text(&aud) == trusted
+        } else if let Some(list) = claims.strings("aud") {
+            let strings_only = list.iter().all(Option::is_some);
+            let trusted_present = list.iter().any(|v| v.as_deref().map(text) == Some(trusted));
+            let untrusted_extra = list.iter().any(|v| v.as_deref().map(text) != Some(trusted));
+            strings_only
+                && trusted_present
+                && !(self.id_token && untrusted_extra && azp != Some(trusted))
+        } else {
+            false
         };
-        let ok = listed && !(self.id_token && claims.get("azp").is_some() && azp != Some(trusted));
+        let ok = listed && !(self.id_token && claims.has("azp") && azp != Some(trusted));
         if ok {
             return Ok(());
         }
@@ -260,47 +257,32 @@ impl Verifier {
 }
 
 /// Detect the Entra groups-overage markers. Present means the token deliberately omitted the groups claim.
-fn is_groups_overage(claims: &Value) -> bool {
-    let names_has_groups = claims
-        .get("_claim_names")
-        .and_then(|names| names.get("groups"))
-        .is_some();
-    names_has_groups
-        || claims.get("_claim_sources").is_some()
-            && claims.get("groups").is_none()
-            && claims.get("_claim_names").is_some()
+fn is_groups_overage(claims: &impl Claims) -> bool {
+    claims.object_has("_claim_names", "groups")
+        || claims.has("_claim_sources") && !claims.has("groups") && claims.has("_claim_names")
 }
 
-/// A claim as a string ONLY if it is present and not empty or whitespace-only: the identity anchor (`oid` and
-/// `sub`), where a blank value is no identity at all.
-fn non_empty_claim(v: Option<&Value>) -> Option<&str> {
-    v.and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
+/// The identity anchor must not be empty or whitespace-only.
+fn non_empty_claim(value: Option<SecureVec>) -> Option<SecureVec> {
+    value.filter(|value| !text(value).trim().is_empty())
 }
 
-/// A claim as a JWT NumericDate (RFC 7519 §2): an integer, else a fractional value rounded by `round` (floor for
-/// `exp`, ceiling for `nbf`, the conservative direction for each bound, so a token never outlives its `exp` nor
-/// becomes valid before its `nbf`).
-fn numeric_date(v: Option<&Value>, round: impl Fn(f64) -> f64) -> Option<i64> {
-    let v = v?;
-    v.as_i64().or_else(|| v.as_f64().map(|f| round(f) as i64))
-}
-
-/// A claim as a list of strings: a JSON array of strings or a single string (one role, taken whole); anything else
-/// is empty. The flag says the claim held values that are not strings, which are ignored.
-fn string_list(v: Option<&Value>) -> (Vec<String>, bool) {
-    let Some(v) = v else {
+/// Convert only verified identity facts to ordinary output strings. Non-string array members
+/// are ignored and reported, as before; a missing claim differs from a present wrong type.
+fn string_list(claims: &impl Claims, key: &str) -> (Vec<String>, bool) {
+    if !claims.has(key) {
         return (Vec::new(), false);
-    };
-    if let Some(s) = v.as_str() {
-        return (vec![s.to_owned()], false);
     }
-    match v.as_array() {
+    if let Some(value) = claims.string(key) {
+        return (vec![text(&value).to_owned()], false);
+    }
+    match claims.strings(key) {
         Some(list) => {
             let mut all_strings = true;
             let mut out = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                match item.as_str() {
-                    Some(s) => out.push(s.to_owned()),
+            for item in list {
+                match item {
+                    Some(value) => out.push(text(&value).to_owned()),
                     None => all_strings = false,
                 }
             }
