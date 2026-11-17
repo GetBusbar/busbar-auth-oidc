@@ -124,3 +124,62 @@ fn nonce_and_header_unknown_contents_keep_native_depth_acceptance() {
         .join()
         .expect("native depth corpus must not overflow");
 }
+
+#[test]
+fn numeric_dates_keep_the_native_number_interpretation_at_range_boundaries() {
+    for number in [
+        "1900000000",
+        "1900000000.0",
+        "1.9e9",
+        "1900000000.9999999999",
+        "1799999940.9999999999",
+        "-0",
+        "-0.0",
+        "-1",
+        "9223372036854775807",
+        "9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "1e400",
+        "-1e400",
+        "null",
+        "true",
+        "\"1900000000\"",
+        "[]",
+        "{}",
+    ] {
+        let payload =
+            format!(r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"user-1","exp":{number}}}"#);
+        let actual = judged(&jwt(HEADER, &payload, GOOD_SIG)).unwrap();
+        let legacy: Result<Value, _> = sonic_rs::from_str(&payload);
+        let Ok(legacy) = legacy else {
+            assert!(matches!(actual, Verdict::NotMine(_)), "{number}");
+            continue;
+        };
+        match bearer().validate(&legacy, NOW as i64) {
+            Ok(expected) => assert_eq!(actual, Verdict::Identity(expected), "{number}"),
+            Err(Rejection::Expired) => assert!(
+                matches!(
+                    actual,
+                    Verdict::Rejected {
+                        code: auth::EXPIRED,
+                        ..
+                    }
+                ),
+                "{number}"
+            ),
+            Err(Rejection::Claims(_)) => assert!(
+                matches!(
+                    actual,
+                    Verdict::Rejected {
+                        code: auth::BAD_CREDENTIAL,
+                        ..
+                    }
+                ),
+                "{number}"
+            ),
+        }
+    }
+}
