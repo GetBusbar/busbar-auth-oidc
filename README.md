@@ -212,13 +212,16 @@ BUSBAR_SIGN_KEY=<signing key> busbar-plugin-pack pack \
     --lib target/release/libbusbar_auth_oidc_plugin.so \
     --name busbar-auth-oidc-plugin --alias oidc --kind auth \
     --version 1.6.0 --publisher busbar \
-    --license Apache-2.0 \
     --out busbar-auth-oidc-plugin-1.6.0-x86_64-linux.tar.gz
 ```
 
 For local development without a signing key, `busbar-plugin-pack pack
 --allow-unsigned` produces a tarball busbar loads only under
-`plugins.trust.allow_unsigned: true`.
+`plugins.trust.allow_untrusted: true`. This opt-in is off by default and every
+untrusted admission is audited. Verified packages from Busbar or an explicitly
+trusted publisher do not need the opt-in. Invalid signatures from known
+publishers, altered packages, revoked keys and incompatible ABIs are refused
+even with the opt-in; publisher trust grants no extra runtime permissions.
 
 Drop the resulting tarball into busbar's configured `plugins.dir` and
 set:
