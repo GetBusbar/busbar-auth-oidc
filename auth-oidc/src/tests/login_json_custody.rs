@@ -50,12 +50,13 @@ fn document(proof: &WipeProof, prefix: &[u8], suffix: &[u8], escaped: bool) -> S
 fn selected_id_token_leaves_no_parser_or_final_owner_copy() {
     require_decay_off();
     for escaped in [false, true] {
-        let proof = WipeProof::new_text();
+        let mut proof = WipeProof::new_text();
         {
             let input = document(&proof, br#"{"id_token":""#, br#""}"#, escaped);
             let selected = id_token_of(&input).expect("valid token response");
             assert_eq!(selected.len(), PAYLOAD_LEN);
             std::hint::black_box(selected.as_slice());
+            proof.assert_held("OIDC actual id_token_of selected owner remains live");
         }
         proof.assert_absent("OIDC actual id_token_of success and final owner drop");
     }

@@ -41,6 +41,7 @@
 
 mod claims;
 mod config;
+mod credential_json;
 mod form;
 mod http;
 mod io;

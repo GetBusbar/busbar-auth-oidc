@@ -63,8 +63,8 @@ test-only-features = []
 # MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-abi is the only busbar dependency, busbar-plugin-test
 # the only busbar dev-dependency. Pinned to core min3/w1-a4b (kind! blocks over A4, A7, A2, T1, L5; it was the newest
 # branch carrying the W1 SDK/ABI packages when this was pinned); the integrator re-pins to dev.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "768f90fb71e8f3b783fa75bf718e1238775a94c7" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "768f90fb71e8f3b783fa75bf718e1238775a94c7" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "654ed21dfa3c29e40601c05d3f486bb72642532e" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "654ed21dfa3c29e40601c05d3f486bb72642532e" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -177,7 +177,7 @@ serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
-sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb07c0edc6535df28f7b248dc4f5223" }
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
 # Canonical JSON: olpc-cjson 0.1.4 with serde_json optional and a sonic-rs Formatter, offered upstream
 # (awslabs/tough). Default features keep today's serde_json formatter until release_trust moves over.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }

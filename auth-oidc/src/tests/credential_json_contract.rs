@@ -38,8 +38,15 @@ fn header_selection_keeps_first_key_and_critical_extension_shapes() {
     ] {
         let token = jwt(header, &claims(""), GOOD_SIG);
         let parts = crate::jwt::split_signed(&token).expect("accepted header shape");
-        assert_eq!(parts.header.alg, alg);
-        assert_eq!(parts.header.kid.as_deref(), kid);
+        assert_eq!(std::str::from_utf8(&parts.header.alg).unwrap(), alg);
+        assert_eq!(
+            parts
+                .header
+                .kid
+                .as_deref()
+                .map(|s| std::str::from_utf8(s).unwrap()),
+            kid
+        );
         assert!(parts.header.crit.is_empty());
     }
     for header in [
