@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+use super::*;
+
+#[test]
+fn nonce_binding_keeps_first_decoded_key_and_full_document_rules() {
+    for (payload, expected) in [
+        (r#"{"nonce":"nonce-1","nonce":"other"}"#, true),
+        (r#"{"n\u006fnce":"nonce-\u0031"}"#, true),
+        (r#"{"nonce":null,"nonce":"nonce-1"}"#, false),
+        (r#"{"nonce":7,"nonce":"nonce-1"}"#, false),
+        (r#"{"nonce":"other","nonce":"nonce-1"}"#, false),
+        (r#"{"nonce":"nonce-1","unused":"bad\q"}"#, false),
+        (r#"{"nonce":"nonce-1"} trailing"#, false),
+        ("[]", false),
+    ] {
+        assert_eq!(
+            nonce_binds(&jwt(HEADER, payload, GOOD_SIG), "nonce-1"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn header_selection_keeps_first_key_and_critical_extension_shapes() {
+    for (header, alg, kid) in [
+        (
+            r#"{"alg":"RS256","alg":"none","kid":null,"kid":"later"}"#,
+            "RS256",
+            None,
+        ),
+        (
+            r#"{"a\u006cg":"ES256","kid":"k\u0031","crit":null}"#,
+            "ES256",
+            Some("k1"),
+        ),
+    ] {
+        let token = jwt(header, &claims(""), GOOD_SIG);
+        let parts = crate::jwt::split_signed(&token).expect("accepted header shape");
+        assert_eq!(parts.header.alg, alg);
+        assert_eq!(parts.header.kid.as_deref(), kid);
+        assert!(parts.header.crit.is_empty());
+    }
+    for header in [
+        r#"{"alg":null,"alg":"RS256"}"#,
+        r#"{"alg":"RS256","kid":7,"kid":"k1"}"#,
+        r#"{"alg":"RS256","crit":["exp",7]}"#,
+        r#"{"alg":"RS256","crit":false}"#,
+        r#"{"alg":"RS256","unknown":"bad\q"}"#,
+        r#"{"alg":"RS256"} trailing"#,
+    ] {
+        assert!(crate::jwt::split_signed(&jwt(header, &claims(""), GOOD_SIG)).is_err());
+    }
+}
+
+#[test]
+fn claims_keep_first_issuer_and_numeric_date_rounding() {
+    let wrong_first = format!(r#"{{"iss":"https://other.example","iss":"{ISSUER}"}}"#);
+    assert!(matches!(
+        judged(&jwt(HEADER, &wrong_first, GOOD_SIG)),
+        Ok(Verdict::NotMine(_))
+    ));
+    let absent_first = format!(r#"{{"iss":null,"iss":"{ISSUER}"}}"#);
+    assert!(matches!(
+        judged(&jwt(HEADER, &absent_first, GOOD_SIG)),
+        Ok(Verdict::NotMine(_))
+    ));
+    let first_wins = claims(
+        r#","i\u0073s":"https://other.example","exp":0,"unused":123456789012345678901234567890"#,
+    );
+    assert!(matches!(
+        judged(&jwt(HEADER, &first_wins, GOOD_SIG)),
+        Ok(Verdict::Identity(_))
+    ));
+    for (exp, nbf, expected) in [
+        ("1900000000.75", "null", None),
+        ("1900000000", "1800000060.0", None),
+        ("1900000000", "1800000060.1", Some(auth::BAD_CREDENTIAL)),
+        ("1799999940.9", "null", Some(auth::EXPIRED)),
+        ("\"1900000000\"", "null", Some(auth::BAD_CREDENTIAL)),
+        ("null", "null", Some(auth::BAD_CREDENTIAL)),
+    ] {
+        let payload = format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"user-1","exp":{exp},"nbf":{nbf}}}"#
+        );
+        let result = judged(&jwt(HEADER, &payload, GOOD_SIG));
+        if let Some(code) = expected {
+            assert_eq!(rejected_code(result), code);
+        } else {
+            let Verdict::Identity(identity) = result.unwrap() else {
+                panic!("expected identity")
+            };
+            assert_eq!(identity.expires_at, 1_900_000_000);
+        }
+    }
+}
+
+#[test]
+fn nonce_and_header_unknown_contents_keep_native_depth_acceptance() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            for depth in [0, 1, 16, 252, 253, 254, 255, 256] {
+                let nested = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+                let header = format!(r#"{{"alg":"RS256","unknown":{nested}}}"#);
+                let payload = format!(r#"{{"nonce":"nonce-1","unknown":{nested}}}"#);
+                let header_native = sonic_rs::from_str::<Value>(&header).is_ok();
+                let payload_native = sonic_rs::from_str::<Value>(&payload).is_ok();
+                let token = jwt(&header, &payload, GOOD_SIG);
+                assert_eq!(
+                    crate::jwt::split_signed(&token).is_ok(),
+                    header_native,
+                    "depth {depth}"
+                );
+                assert_eq!(
+                    nonce_binds(&token, "nonce-1"),
+                    payload_native,
+                    "depth {depth}"
+                );
+            }
+        })
+        .expect("isolated native depth corpus")
+        .join()
+        .expect("native depth corpus must not overflow");
+}

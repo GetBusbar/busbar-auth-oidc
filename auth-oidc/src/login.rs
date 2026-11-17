@@ -533,3 +533,7 @@ pub(crate) fn authorize_url(
     let sep = if endpoint.contains('?') { '&' } else { '?' };
     format!("{endpoint}{sep}{query}")
 }
+
+#[cfg(test)]
+#[path = "tests/login_json_contract.rs"]
+mod json_contract;
