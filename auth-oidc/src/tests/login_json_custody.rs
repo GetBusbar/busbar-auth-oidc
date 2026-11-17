@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-// Pending exact root-selected SDK helper pin and consumer implementation. Intended as a child
-// test module of login.rs, on Linux with jemalloc and both decay controls disabled. This file is
-// not yet registered: it is source preparation, not executed or integrated custody proof.
+// Actual credential entrypoints. Linux jemalloc controls must be enabled by the CI runner.
 use super::*;
 use busbar_plugin_test::canary_scan::{WipeProof, CANARY_LEN, OFFSET, PAYLOAD_LEN};
 
@@ -120,4 +118,110 @@ fn nonce_binding_drops_all_decoded_claim_payloads() {
         assert!(nonce_binds(std::str::from_utf8(&token).unwrap(), "nonce-1"));
     }
     proof.assert_absent("OIDC actual nonce_binds and decoded private claim");
+}
+
+fn compact(header: &[u8], payload: &[u8]) -> SecureVec {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let h = base64::encoded_len(header.len(), false).expect("bounded header");
+    let p = base64::encoded_len(payload.len(), false).expect("bounded payload");
+    let mut token = SecureVec::zeroed(h + 1 + p + 5);
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .encode_slice(header, &mut token[..h])
+            .unwrap(),
+        h
+    );
+    token[h] = b'.';
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .encode_slice(payload, &mut token[h + 1..h + 1 + p])
+            .unwrap(),
+        p
+    );
+    token[h + 1 + p..].copy_from_slice(b".c2ln");
+    token
+}
+
+#[test]
+fn signed_parts_drop_selected_and_unselected_header_strings() {
+    require_decay_off();
+    for (prefix, suffix) in [
+        (br#"{"alg":"RS256","kid":""#.as_slice(), br#""}"#.as_slice()),
+        (br#"{"alg":"RS256","crit":[""#, br#""]}"#),
+        (br#"{"alg":"RS256","private":""#, br#""}"#),
+    ] {
+        let proof = WipeProof::new_text();
+        {
+            let header = document(&proof, prefix, suffix, true);
+            let token = compact(&header, b"{}");
+            let parts = jwt::split_signed(std::str::from_utf8(&token).unwrap()).unwrap();
+            std::hint::black_box(&parts);
+        }
+        proof.assert_absent("OIDC actual split_signed header owners dropped");
+    }
+}
+
+struct Signature(bool);
+impl crate::io::Crypto for Signature {
+    fn check_signature(
+        &self,
+        _: busbar_plugin_abi::host::Sig,
+        _: busbar_plugin_abi::host::Key<'_>,
+        _: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, busbar_plugin_abi::host::CryptoErr> {
+        Ok(self.0 && signature == b"sig")
+    }
+}
+
+#[test]
+fn actual_verification_drops_private_claims_on_success_and_refusal() {
+    require_decay_off();
+    for signature_ok in [true, false] {
+        let proof = WipeProof::new_text();
+        let verdict = {
+            let payload = document(
+                &proof,
+                br#"{"iss":"https://idp.example","aud":"api","sub":"user","exp":1900000000,"private":""#,
+                br#""}"#,
+                true,
+            );
+            let token = compact(br#"{"alg":"RS256","kid":"k1"}"#, &payload);
+            let keys = crate::jwks::JwkSet::parse(
+                br#"{"keys":[{"kty":"RSA","kid":"k1","n":"AQAB","e":"AQAB"}]}"#,
+            )
+            .unwrap()
+            .set;
+            let verifier = crate::claims::Verifier::new("https://idp.example", "api", "groups");
+            crate::verify::judge(
+                &Signature(signature_ok),
+                Some(&keys),
+                &verifier,
+                std::str::from_utf8(&token).unwrap(),
+                1_800_000_000,
+            )
+            .unwrap()
+        };
+        if signature_ok {
+            assert!(matches!(verdict, crate::verify::Verdict::Identity(_)));
+        } else {
+            assert!(matches!(verdict, crate::verify::Verdict::Rejected { .. }));
+        }
+        proof.assert_absent("OIDC actual judge with final verdict retained");
+        std::hint::black_box(&verdict);
+    }
+}
+
+#[test]
+fn selected_token_is_wiped_when_its_consumer_unwinds() {
+    require_decay_off();
+    let proof = WipeProof::new_text();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let input = document(&proof, br#"{"id_token":""#, br#""}"#, true);
+        let token = id_token_of(&input).unwrap();
+        std::hint::black_box(&token);
+        panic!("synthetic consumer unwind");
+    }));
+    assert!(panic.is_err());
+    proof.assert_absent("OIDC actual id_token_of output dropped during unwind");
 }
