@@ -1,0 +1,4 @@
+# Keep freed pages readable for the Q24 credential-custody canaries and their unwiped controls
+# (tests/login_json_custody.rs requires both decay settings and fails without them).
+[env]
+_RJEM_MALLOC_CONF = "dirty_decay_ms:-1,muzzy_decay_ms:-1"
