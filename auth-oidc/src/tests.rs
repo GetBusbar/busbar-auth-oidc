@@ -1226,4 +1226,5 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_old_set_on
 
 mod custody;
 
+mod claims_json_contract;
 mod credential_json_contract;
