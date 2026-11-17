@@ -197,7 +197,9 @@ dependencies pinned to one busbar commit**: the `rev` in every `Cargo.toml` must
 `.busbar-ref` (busbar-release's heal keeps them in step). No sibling checkout of busbar is needed
 to build or test. The rest is what the plugin needs to do its job: `base64` (the JWT segments),
 `sonic-rs` (settings, claims, JWKS), `url` (the configured URLs), `percent-encoding` (the
-authorize URL and the callback query) and `zeroize`. There is no HTTP client, TLS stack, socket
+authorize URL and the callback query). Credential buffers use `busbar-plugin-abi`'s shared
+`SecureVec`, including fetched bodies/header values and the encoded token-exchange form.
+There is no HTTP client, TLS stack, socket
 or crypto library: requests go out as FETCH Needs and signatures are checked by `Host::verify`.
 
 ### Pack and sign

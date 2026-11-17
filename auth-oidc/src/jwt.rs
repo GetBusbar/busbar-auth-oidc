@@ -10,8 +10,8 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Key, Sig};
+use busbar_plugin_abi::secure::SecureVec;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
-use zeroize::Zeroizing;
 
 use crate::io::Crypto;
 use crate::jwks::{Jwk, Material};
@@ -40,15 +40,15 @@ pub(crate) struct Parts<'a> {
     /// The decoded JOSE header.
     pub header: Header,
     /// The decoded signature. Wiped on drop.
-    pub signature: Zeroizing<Vec<u8>>,
+    pub signature: SecureVec,
     /// `header_b64 + "." + payload_b64`: exactly the bytes the signature is computed over, borrowed from the token.
     pub signing_input: &'a str,
 }
 
 /// Decode base64url into a wiped buffer sized once, so no partial copy of a credential is left in a reallocated
 /// block and none survives a late error.
-pub(crate) fn decode_wiped(encoded: &str) -> Result<Zeroizing<Vec<u8>>, base64::DecodeSliceError> {
-    let mut bytes = Zeroizing::new(vec![0u8; encoded.len()]);
+pub(crate) fn decode_wiped(encoded: &str) -> Result<SecureVec, base64::DecodeSliceError> {
+    let mut bytes = SecureVec::zeroed(encoded.len());
     let len = URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes)?;
     bytes.truncate(len);
     Ok(bytes)
@@ -57,7 +57,7 @@ pub(crate) fn decode_wiped(encoded: &str) -> Result<Zeroizing<Vec<u8>>, base64::
 /// The decoded PAYLOAD of what reads as a compact JWS (exactly three dot-separated segments, the second base64url),
 /// the header left undecoded: what issuer routing reads before anything else. `None` for anything else (not this
 /// plugin's credential shape).
-pub(crate) fn payload(token: &str) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn payload(token: &str) -> Option<SecureVec> {
     let mut it = token.split('.');
     match (it.next(), it.next(), it.next(), it.next()) {
         (Some(_), Some(p), Some(_), None) => decode_wiped(p).ok(),

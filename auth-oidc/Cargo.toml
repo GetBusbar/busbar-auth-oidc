@@ -20,14 +20,13 @@ crate-type = ["rlib"]
 # checks go through `Host::verify` and every request through the FETCH Need (no crypto, HTTP client, TLS or socket
 # here); the rest is what the plugin needs to do its job: the JWT segments (`base64`), the configured URLs (`url`),
 # the authorize URL and the callback query (`percent-encoding`), the settings, the claims, the JWKS and the
-# token endpoint's answer (`sonic-rs`, AGREED 223) and wiping a token's decoded bytes (`zeroize`).
+# token endpoint's answer (`sonic-rs`, AGREED 223). Credential custody uses the ABI's secure facade.
 [dependencies]
 busbar-plugin-abi = { workspace = true }
 base64 = { workspace = true }
 percent-encoding = { workspace = true }
 sonic-rs = { workspace = true }
 url = { workspace = true }
-zeroize = { workspace = true }
 
 [dev-dependencies]
 # The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency.

@@ -25,8 +25,8 @@ use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{ct_eq, level};
 use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use sonic_rs::{JsonValueTrait, Value};
-use zeroize::Zeroizing;
 
 use crate::claims::Verifier;
 use crate::form::{query_value, Form};
@@ -61,10 +61,10 @@ pub(crate) struct Begin {
 #[derive(Default)]
 pub(crate) struct Complete {
     connect: bool,
-    callback_query: Option<String>,
+    callback_query: Option<SecureVec>,
     state: Option<Vec<u8>>,
     redirect_uri: Option<String>,
-    code_verifier: Option<Zeroizing<String>>,
+    code_verifier: Option<SecureVec>,
     nonce: Option<String>,
 }
 
@@ -104,10 +104,12 @@ impl Step {
                     begin.nonce = Some(nonce);
                 }
                 atag::L_SCOPE => begin.scope = Some(rec.text()?.to_owned()),
-                atag::L_CALLBACK_QUERY => complete.callback_query = Some(rec.text()?.to_owned()),
+                atag::L_CALLBACK_QUERY => {
+                    complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()))
+                }
                 atag::L_STATE => complete.state = Some(rec.body.to_vec()),
                 atag::L_CODE_VERIFIER => {
-                    complete.code_verifier = Some(Zeroizing::new(rec.text()?.to_owned()));
+                    complete.code_verifier = Some(SecureVec::from(rec.text()?.as_bytes()));
                 }
                 _ => {}
             }
@@ -222,13 +224,14 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         return Err(security("the login was begun for another issuer"));
     }
     let query = input.callback_query.as_deref().unwrap_or_default();
+    let query =
+        std::str::from_utf8(query).map_err(|_| invalid("the callback query is not UTF-8"))?;
     if let Some(error) = query_value(query, "error") {
         // The provider declined the user (access_denied, login_required, ...): not an outage.
-        let word = if plain_word(&error) {
-            error.as_str()
-        } else {
-            "?"
-        };
+        let word = std::str::from_utf8(&error)
+            .ok()
+            .filter(|word| plain_word(word))
+            .unwrap_or("?");
         io.log(
             level::INFO,
             0,
@@ -251,6 +254,10 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(invalid("the callback lacks what the token exchange needs"));
     };
+    let verifier =
+        std::str::from_utf8(verifier).map_err(|_| invalid("the code verifier is not UTF-8"))?;
+    let code_text =
+        std::str::from_utf8(&code).map_err(|_| invalid("the callback code is not UTF-8"))?;
     let Some(token_url) = provider.token_endpoint(io).await? else {
         io.log(
             level::WARN,
@@ -262,28 +269,30 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
             "no token_endpoint is configured or discovered",
         ));
     };
-    let secret: Option<Zeroizing<String>> = match cfg.secret() {
+    let secret: Option<SecureVec> = match cfg.secret() {
         Some(handle) => {
             let value = io.secret(handle).await?;
             // An empty secret is none (core lends an empty one for a provider with no client secret).
             if value.is_empty() {
                 None
             } else {
-                let text = std::str::from_utf8(&value).map_err(|_| {
-                    Fail::failed_because(failed::F_INTERNAL, "the client secret is not UTF-8")
-                })?;
-                Some(Zeroizing::new(text.to_owned()))
+                Some(value)
             }
         }
         None => None,
     };
+    let secret_text = secret
+        .as_deref()
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| Fail::failed_because(failed::F_INTERNAL, "the client secret is not UTF-8"))?;
     let form = Form::new()
         .pair("grant_type", "authorization_code")
-        .pair("code", &code)
+        .pair("code", code_text)
         .pair("redirect_uri", redirect_uri)
         .pair("code_verifier", verifier)
         .pair("client_id", cfg.client_id());
-    let form = match &secret {
+    let form = match secret_text {
         Some(secret) => form.pair("client_secret", secret),
         None => form,
     };
@@ -307,7 +316,13 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     }
     let id_token = id_token_of(&answer.body)?;
     drop(answer);
-    if !nonce_binds(&id_token, nonce) {
+    let id_token_text = std::str::from_utf8(&id_token).map_err(|_| {
+        Fail::failed_because(
+            failed::F_PROTOCOL,
+            "the token endpoint's id_token is not UTF-8",
+        )
+    })?;
+    if !nonce_binds(id_token_text, nonce) {
         io.log(
             level::WARN,
             0,
@@ -320,7 +335,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         io,
         provider.keys().as_deref(),
         &verifier,
-        &id_token,
+        id_token_text,
         io.now_s(),
     )?;
     if verdict == Verdict::KeysStale {
@@ -330,7 +345,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
             io,
             provider.keys().as_deref(),
             &verifier,
-            &id_token,
+            id_token_text,
             io.now_s(),
         )?;
     }
@@ -426,7 +441,7 @@ fn oauth_error(body: &[u8]) -> Option<&'static str> {
 }
 
 /// The `id_token` of a successful token answer, in a wiped holder.
-fn id_token_of(body: &[u8]) -> Result<Zeroizing<String>, Fail> {
+fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
     let value: Value = sonic_rs::from_slice(body).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
@@ -449,7 +464,7 @@ fn id_token_of(body: &[u8]) -> Result<Zeroizing<String>, Fail> {
             "the token endpoint's answer carries no id_token",
         )),
         Some(v) => match v.as_str() {
-            Some(token) => Ok(Zeroizing::new(token.to_owned())),
+            Some(token) => Ok(SecureVec::from(token.as_bytes())),
             None => Err(Fail::failed_because(
                 failed::F_PROTOCOL,
                 "the token endpoint's id_token is not a string",
