@@ -51,3 +51,87 @@ fn credential_form_growth_preserves_every_encoded_byte() {
     );
     assert_eq!(form.bytes(), expected.as_bytes());
 }
+
+#[test]
+fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct PendingHost {
+        inner: Host,
+        entered: AtomicBool,
+        cancelled: AtomicBool,
+    }
+    struct Cancelled<'a>(&'a AtomicBool);
+    impl Drop for Cancelled<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    impl Crypto for PendingHost {
+        fn check_signature(
+            &self,
+            alg: Sig,
+            key: Key<'_>,
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<bool, CryptoErr> {
+            self.inner.check_signature(alg, key, message, signature)
+        }
+    }
+    impl Io for PendingHost {
+        fn now_s(&self) -> u64 {
+            NOW
+        }
+        async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+            self.inner.secret(handle).await
+        }
+        async fn call(&self, call: &Call<'_>) -> Result<Answer, NeedErr> {
+            let _cancelled = Cancelled(&self.cancelled);
+            std::future::poll_fn(|_| {
+                assert!(call.body.ends_with(b"&client_secret=secret%20%26%20value"));
+                assert!(call
+                    .body
+                    .windows(27)
+                    .any(|part| part == b"&code_verifier=the-verifier&"));
+                self.entered.store(true, Ordering::SeqCst);
+                Poll::<Result<Answer, NeedErr>>::Pending
+            })
+            .await
+        }
+        fn log(&self, level: u32, error: u16, msg: &str) {
+            self.inner.log(level, error, msg);
+        }
+    }
+    let mut inner = Host::new();
+    inner.secret = Some(b"secret & value".to_vec());
+    let host = PendingHost {
+        inner,
+        entered: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+    };
+    let p = provider(&format!(r#", "client_secret":{{"$secret":5}}{WIRED}"#));
+    let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER.as_bytes());
+    let step = login::Step::parse(auth::LOGIN_COMPLETE, &bytes).unwrap();
+    let mut future = Box::pin(login::login(&host, &p, step));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert!(host.entered.load(Ordering::SeqCst));
+    assert!(!host.cancelled.load(Ordering::SeqCst));
+    drop(future);
+    assert!(host.cancelled.load(Ordering::SeqCst));
+    assert!(host.inner.logs().is_empty());
+}
+
+#[test]
+fn invalid_secret_utf8_refuses_before_sending_a_form() {
+    let mut host = Host::new();
+    host.secret = Some(vec![0xff, b's', b'e', b'c', b'r', b'e', b't']);
+    let p = provider(&format!(r#", "client_secret":{{"$secret":5}}{WIRED}"#));
+    let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER.as_bytes());
+    let failure = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail();
+    assert_eq!(failure.status(), Status::FAILED);
+    assert_eq!(failure.code(), failed::F_INTERNAL);
+    assert_eq!(failure.text(), "the client secret is not UTF-8");
+    assert!(host.sent().is_empty());
+}
