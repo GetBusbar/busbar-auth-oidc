@@ -91,7 +91,7 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
                 assert!(call.body.ends_with(b"&client_secret=secret%20%26%20value"));
                 assert!(call
                     .body
-                    .windows(27)
+                    .windows(b"&code_verifier=the-verifier&".len())
                     .any(|part| part == b"&code_verifier=the-verifier&"));
                 self.entered.store(true, Ordering::SeqCst);
                 Poll::<Result<Answer, NeedErr>>::Pending

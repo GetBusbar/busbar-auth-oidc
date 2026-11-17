@@ -21,9 +21,9 @@ use busbar_plugin_abi::host::{CryptoErr, Key, Sig};
 use busbar_plugin_abi::need::need::NeedErr;
 use busbar_plugin_abi::need::{egress, SecretHandle};
 use busbar_plugin_abi::records::{tag, Records, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::types::Status;
 use sonic_rs::Value;
-use zeroize::Zeroizing;
 
 use crate::claims::{clock_or_fail_closed, Rejection, Verifier, CLOCK_SANITY_FLOOR_UNIX};
 use crate::config::Config;
@@ -89,7 +89,7 @@ impl Host {
     fn answer(&self, status: u16, headers: &[(&str, &str)], body: &str) -> &Self {
         let headers = headers
             .iter()
-            .map(|(name, value)| ((*name).to_owned(), value.as_bytes().to_vec()))
+            .map(|(name, value)| ((*name).to_owned(), SecureVec::from(value.as_bytes())))
             .collect();
         self.answers
             .lock()
@@ -97,7 +97,7 @@ impl Host {
             .push_back(Ok(Answer {
                 status,
                 headers,
-                body: Zeroizing::new(body.as_bytes().to_vec()),
+                body: SecureVec::from(body.as_bytes()),
             }));
         self
     }
@@ -144,11 +144,11 @@ impl Io for Host {
         self.now
     }
 
-    async fn secret(&self, handle: SecretHandle) -> Result<Zeroizing<Vec<u8>>, NeedErr> {
+    async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
         let _ = handle;
         self.secret
-            .clone()
-            .map(Zeroizing::new)
+            .as_deref()
+            .map(SecureVec::from)
             .ok_or(NeedErr::Absent)
     }
 

@@ -63,8 +63,8 @@ test-only-features = []
 # MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-abi is the only busbar dependency, busbar-plugin-test
 # the only busbar dev-dependency. Pinned to core min3/w1-a4b (kind! blocks over A4, A7, A2, T1, L5; it was the newest
 # branch carrying the W1 SDK/ABI packages when this was pinned); the integrator re-pins to dev.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dc4c950e6912090ab820d3fe4a78bbfc54e70c8d" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "5ad4bda19eb269f7916bc626e83e07748148ce7c" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "5ad4bda19eb269f7916bc626e83e07748148ce7c" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

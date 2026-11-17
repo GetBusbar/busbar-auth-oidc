@@ -12,7 +12,7 @@ use core::future::Future;
 use busbar_plugin_abi::host::{CryptoErr, Host, HostExt, Key, Sig};
 use busbar_plugin_abi::need::need::{self, Fetch, NeedErr};
 use busbar_plugin_abi::need::{SecretHandle, TrustHandle};
-use zeroize::Zeroizing;
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The host's signature check, the one thing the synchronous `verify` needs of it.
 pub(crate) trait Crypto {
@@ -55,9 +55,9 @@ pub(crate) struct Call<'a> {
 pub(crate) struct Answer {
     pub status: u16,
     /// Header names are lowercase (the host's).
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<(String, SecureVec)>,
     /// Zeroized on drop: a token endpoint's body holds the id, access and refresh tokens.
-    pub body: Zeroizing<Vec<u8>>,
+    pub body: SecureVec,
 }
 
 impl Answer {
@@ -78,7 +78,7 @@ pub(crate) trait Io: Crypto + Sync {
     fn secret(
         &self,
         handle: SecretHandle,
-    ) -> impl Future<Output = Result<Zeroizing<Vec<u8>>, NeedErr>> + Send;
+    ) -> impl Future<Output = Result<SecureVec, NeedErr>> + Send;
     /// One request (the FETCH Need).
     fn call(&self, call: &Call<'_>) -> impl Future<Output = Result<Answer, NeedErr>> + Send;
     /// One log line (`Host::log_error`; `error` is a declared error number, 0 = none).
@@ -113,7 +113,7 @@ impl Io for HostIo {
         self.host.now_s()
     }
 
-    async fn secret(&self, handle: SecretHandle) -> Result<Zeroizing<Vec<u8>>, NeedErr> {
+    async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
         need::secret(handle).await
     }
 
@@ -136,7 +136,7 @@ impl Io for HostIo {
         Ok(Answer {
             status: fetched.status,
             headers: fetched.headers,
-            body: Zeroizing::new(fetched.body),
+            body: fetched.body,
         })
     }
 }
