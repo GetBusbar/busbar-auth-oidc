@@ -151,7 +151,7 @@ impl Claims for sonic_rs::Value {
     }
     fn is_null(&self, key: &str) -> bool {
         use sonic_rs::JsonValueTrait;
-        self.get(key).is_some_and(|v| v.is_null())
+        self.get(key).is_some_and(JsonValueTrait::is_null)
     }
     fn string(&self, key: &str) -> Option<SecureVec> {
         use sonic_rs::JsonValueTrait;
