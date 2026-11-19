@@ -308,4 +308,4 @@ impl Auth for Oidc {
     }
 }
 
-busbar_plugin_abi::plugin!(Auth, Oidc, former_names: "oidc");
+busbar_plugin_abi::plugin!(Auth, Oidc, former_names: "oidc,busbar-auth-oidc-plugin");
