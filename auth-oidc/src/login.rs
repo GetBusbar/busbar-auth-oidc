@@ -3,27 +3,34 @@
 
 //! The browser login: the OIDC authorization-code flow with PKCE (IF §8.3 `login`, `FB_LOGIN_REDIRECT`).
 //!
-//! **BEGIN** answers REDIRECT, the issuer's authorize URL (`response_type=code`, `client_id`, `redirect_uri`,
-//! `scope`, `state` = core's L_STATE_KEY, `code_challenge` = core's L_CODE_CHALLENGE with
-//! `code_challenge_method=S256`, `nonce` = core's L_NONCE), and STATE, the issuer asked, so COMPLETE can tell a
-//! login begun against another configuration.
+//! **BEGIN** mints the login's PKCE pair (RFC 7636): 32 bytes from the host's DRBG, base64url without padding, are
+//! the `code_verifier` (43 characters, §4.1), and base64url-no-pad of its SHA-256 through the host's `digest` is the
+//! `code_challenge` (§4.2, S256). A DRBG or digest error is FAILED, never a fallback. It answers REDIRECT, the
+//! issuer's authorize URL (`response_type=code`, `client_id`, `redirect_uri`, `scope`, `state` = core's
+//! L_STATE_KEY, that `code_challenge` with `code_challenge_method=S256`, `nonce` = core's L_NONCE), and STATE, the
+//! issuer asked and the verifier, which core seals server side and hands back to COMPLETE.
 //!
-//! **COMPLETE** exchanges the callback's `code` at the token endpoint (`grant_type=authorization_code`, `code`,
-//! `redirect_uri`, `client_id`, core's L_CODE_VERIFIER as `code_verifier`, and the client secret when core bound one),
-//! binds the answer's `id_token` to core's L_NONCE, verifies it against the provider's keys with the `client_id` as
-//! its audience, and answers the identity.
+//! **STATE layout** (this plugin's own; core treats it as opaque bytes):
+//! `issuer length (2 bytes, big-endian) ‖ issuer (UTF-8) ‖ code_verifier (exactly 43 bytes, base64url alphabet)`.
+//! The length prefix makes the split unambiguous whatever bytes the issuer holds.
 //!
-//! Core mints the PKCE pair, the state key and the nonce (round 22): this plugin draws no random bytes and computes
-//! no digest, and its STATE holds neither a verifier nor a nonce. The outcomes are the IF's (round 21): the provider
-//! not reached or answering an error is FAILED (F_UNAVAILABLE, F_TIMEOUT or F_UPSTREAM) with the provider's
-//! `Retry-After` as `FACT_RETRY_AFTER_S` when it sent one; a state, nonce or issuer check that fails is REFUSED
-//! SECURITY_CHECK; the provider declining the user is any other REFUSED. The plugin never chooses the page, the
-//! status or the delay core shows.
+//! **COMPLETE** takes the verifier from STATE only: a STATE that does not parse in that layout, carries no verifier,
+//! or names an issuer other than the configured one is REFUSED SECURITY_CHECK. It exchanges the callback's `code` at
+//! the token endpoint (`grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, the STATE's verifier as
+//! `code_verifier`, and the client secret when core bound one), binds the answer's `id_token` to core's L_NONCE,
+//! verifies it against the provider's keys with the `client_id` as its audience, and answers the identity.
+//!
+//! Core mints the state key and the nonce; core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) are
+//! never read. The outcomes are the IF's (round 21): the provider not reached or answering an error is FAILED
+//! (F_UNAVAILABLE, F_TIMEOUT or F_UPSTREAM) with the provider's `Retry-After` as `FACT_RETRY_AFTER_S` when it sent
+//! one; a state, nonce or issuer check that fails is REFUSED SECURITY_CHECK; the provider declining the user is any
+//! other REFUSED. The plugin never chooses the page, the status or the delay core shows.
 
 use crate::credential_json::{self, Claims, Fields};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_abi::auth::{self, tag as atag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{ct_eq, level};
+use busbar_plugin_abi::host::{ct_eq, level, Hash};
 use busbar_plugin_abi::need::egress;
 use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
@@ -46,13 +53,19 @@ const OAUTH_ERRORS: &[&str] = &[
     "invalid_scope",
 ];
 
+/// The random bytes a PKCE verifier is drawn from (RFC 7636 §4.1: a 32-octet sequence).
+const VERIFIER_OCTETS: usize = 32;
+/// The verifier's length: base64url without padding of [`VERIFIER_OCTETS`] bytes.
+pub(crate) const VERIFIER_LEN: usize = 43;
+/// The STATE's issuer-length prefix, in bytes (big-endian).
+const STATE_ISSUER_LEN: usize = 2;
+
 /// BEGIN's inputs.
 #[derive(Debug, Default)]
 pub(crate) struct Begin {
     connect: bool,
     redirect_uri: Option<String>,
     state_key: Option<String>,
-    code_challenge: Option<String>,
     nonce: Option<String>,
     scope: Option<String>,
 }
@@ -62,9 +75,9 @@ pub(crate) struct Begin {
 pub(crate) struct Complete {
     connect: bool,
     callback_query: Option<SecureVec>,
-    state: Option<Vec<u8>>,
+    /// The STATE BEGIN answered (it holds the verifier), in a wiped holder.
+    state: Option<SecureVec>,
     redirect_uri: Option<String>,
-    code_verifier: Option<SecureVec>,
     nonce: Option<String>,
 }
 
@@ -97,7 +110,6 @@ impl Step {
                     begin.redirect_uri = Some(uri);
                 }
                 atag::L_STATE_KEY => begin.state_key = Some(rec.text()?.to_owned()),
-                atag::L_CODE_CHALLENGE => begin.code_challenge = Some(rec.text()?.to_owned()),
                 atag::L_NONCE => {
                     let nonce = rec.text()?.to_owned();
                     complete.nonce = Some(nonce.clone());
@@ -107,10 +119,9 @@ impl Step {
                 atag::L_CALLBACK_QUERY => {
                     complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()))
                 }
-                atag::L_STATE => complete.state = Some(rec.body.to_vec()),
-                atag::L_CODE_VERIFIER => {
-                    complete.code_verifier = Some(SecureVec::from(rec.text()?.as_bytes()));
-                }
+                atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
+                // L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) fall here: the PKCE pair is this
+                // plugin's own, never core's.
                 _ => {}
             }
         }
@@ -163,10 +174,6 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         .state_key
         .as_deref()
         .ok_or_else(|| invalid("the login carries no L_STATE_KEY"))?;
-    let challenge = input
-        .code_challenge
-        .as_deref()
-        .ok_or_else(|| invalid("the login carries no L_CODE_CHALLENGE"))?;
     // A login with no nonce could never bind its id_token to the request.
     let nonce = input
         .nonce
@@ -192,19 +199,104 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         .as_deref()
         .map(|s| s.split_whitespace().collect())
         .unwrap_or_default();
+    let (verifier, challenge) = pkce_pair(io)?;
+    let state = state_of(&cfg.issuer, &verifier)?;
+    drop(verifier);
     let url = authorize_url(
         &endpoint,
         cfg.client_id(),
         &scope_value(&cfg.scopes, &extra),
         redirect_uri,
         state_key,
-        challenge,
+        &challenge,
         nonce,
     );
     let mut reply = Reply::new();
     reply.put_text(atag::REDIRECT, &url)?;
-    reply.put(atag::STATE, cfg.issuer.as_bytes())?;
+    reply.put(atag::STATE, &state)?;
     Ok(reply)
+}
+
+/// A fresh PKCE pair (RFC 7636 §4.1, §4.2): the `code_verifier`, base64url without padding of
+/// [`VERIFIER_OCTETS`] bytes from the host's DRBG ([`VERIFIER_LEN`] characters, in a wiped holder), and its S256
+/// `code_challenge`, base64url-no-pad of the verifier's SHA-256 through the host's `digest`.
+///
+/// # Errors
+/// FAILED F_UNAVAILABLE when the host's DRBG or digest fails: a login is never begun on a fallback.
+pub(crate) fn pkce_pair<I: Io>(io: &I) -> Result<(SecureVec, String), Fail> {
+    let mut octets = SecureVec::zeroed(VERIFIER_OCTETS);
+    if io.random_into(&mut octets).is_err() {
+        io.log(
+            level::WARN,
+            0,
+            "the host's random generator failed; no PKCE verifier drawn, login not begun",
+        );
+        return Err(Fail::failed_because(
+            failed::F_UNAVAILABLE,
+            "the host's random generator failed",
+        ));
+    }
+    let mut verifier = SecureVec::zeroed(VERIFIER_LEN);
+    let written = URL_SAFE_NO_PAD
+        .encode_slice(octets.as_slice(), &mut verifier)
+        .map_err(|_| {
+            Fail::failed_because(failed::F_INTERNAL, "the PKCE verifier did not encode")
+        })?;
+    drop(octets);
+    if written != VERIFIER_LEN {
+        return Err(Fail::failed_because(
+            failed::F_INTERNAL,
+            "the PKCE verifier did not encode",
+        ));
+    }
+    let Ok(digest) = io.digest(Hash::Sha256, verifier.as_slice()) else {
+        io.log(
+            level::WARN,
+            0,
+            "the host's SHA-256 digest failed; no PKCE challenge, login not begun",
+        );
+        return Err(Fail::failed_because(
+            failed::F_UNAVAILABLE,
+            "the host's digest failed",
+        ));
+    };
+    let challenge = URL_SAFE_NO_PAD.encode(digest.as_slice());
+    Ok((verifier, challenge))
+}
+
+/// The STATE BEGIN answers, in this plugin's layout (module docs): the issuer's length (2 bytes, big-endian), the
+/// issuer, then the verifier.
+///
+/// # Errors
+/// FAILED F_INTERNAL for an issuer longer than the length prefix can state.
+fn state_of(issuer: &str, verifier: &[u8]) -> Result<SecureVec, Fail> {
+    let issuer = issuer.as_bytes();
+    let len = u16::try_from(issuer.len()).map_err(|_| {
+        Fail::failed_because(
+            failed::F_INTERNAL,
+            "the configured issuer is too long for the login state",
+        )
+    })?;
+    let mut state = SecureVec::zeroed(STATE_ISSUER_LEN + issuer.len() + verifier.len());
+    let (prefix, rest) = state.split_at_mut(STATE_ISSUER_LEN);
+    prefix.copy_from_slice(&len.to_be_bytes());
+    let (named, tail) = rest.split_at_mut(issuer.len());
+    named.copy_from_slice(issuer);
+    tail.copy_from_slice(verifier);
+    Ok(state)
+}
+
+/// The issuer and the `code_verifier` a STATE in this plugin's layout holds; `None` for bytes in any other shape
+/// (no length prefix, a prefix past the end, or a tail that is not one [`VERIFIER_LEN`]-character base64url
+/// verifier).
+pub(crate) fn split_state(state: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = state.split_first_chunk::<STATE_ISSUER_LEN>()?;
+    let (issuer, verifier) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
+    let well_formed = verifier.len() == VERIFIER_LEN
+        && verifier
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    well_formed.then_some((issuer, verifier))
 }
 
 async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result<Reply, Fail> {
@@ -220,9 +312,21 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(security("the login carries no nonce"));
     };
-    if input.state.as_deref() != Some(cfg.issuer.as_bytes()) {
+    // The verifier comes from the STATE BEGIN answered, never from core: no STATE, one in another layout or one
+    // without a verifier is a failed state check, as is one begun for another issuer.
+    let Some((issuer, verifier)) = input.state.as_deref().and_then(split_state) else {
+        io.log(
+            level::WARN,
+            0,
+            "the login's state carries no PKCE verifier in this plugin's layout; login refused",
+        );
+        return Err(security("the login's state does not parse"));
+    };
+    if issuer != cfg.issuer.as_bytes() {
         return Err(security("the login was begun for another issuer"));
     }
+    let verifier =
+        std::str::from_utf8(verifier).map_err(|_| security("the login's state does not parse"))?;
     let query = input.callback_query.as_deref().unwrap_or_default();
     let query =
         std::str::from_utf8(query).map_err(|_| invalid("the callback query is not UTF-8"))?;
@@ -242,20 +346,17 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
             "the provider declined the login",
         ));
     }
-    let (Some(code), Some(redirect_uri), Some(verifier)) = (
+    let (Some(code), Some(redirect_uri)) = (
         query_value(query, "code").filter(|c| !c.is_empty()),
         input.redirect_uri.as_deref(),
-        input.code_verifier.as_deref(),
     ) else {
         io.log(
             level::INFO,
             0,
-            "the callback lacks a code, a redirect_uri or a code_verifier the token exchange needs; login declined",
+            "the callback lacks a code or a redirect_uri the token exchange needs; login declined",
         );
         return Err(invalid("the callback lacks what the token exchange needs"));
     };
-    let verifier =
-        std::str::from_utf8(verifier).map_err(|_| invalid("the code verifier is not UTF-8"))?;
     let code_text =
         std::str::from_utf8(&code).map_err(|_| invalid("the callback code is not UTF-8"))?;
     let Some(token_url) = provider.token_endpoint(io).await? else {
@@ -304,6 +405,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         body: form.bytes(),
         max_body: MAX_BODY,
         trust: cfg.trust(),
+        cert: None,
         egress: egress::DEFAULT,
     };
     let answer = io
@@ -438,10 +540,7 @@ fn oauth_error(body: &[u8]) -> Option<&'static str> {
     let mut decoded = SecureVec::zeroed(body.len());
     let value = Fields::read(body, &mut decoded).ok()?;
     let code = value.string("error")?;
-    OAUTH_ERRORS
-        .iter()
-        .find(|c| **c == credential_json::text(&code))
-        .copied()
+    OAUTH_ERRORS.iter().find(|c| ***c == *code).copied()
 }
 
 /// The `id_token` of a successful token answer, in a wiped holder.
@@ -469,7 +568,7 @@ fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
             "the token endpoint's answer carries no id_token",
         )),
         Some(v) => match credential_json::string(v) {
-            Some(token) => Ok(token),
+            Some(token) => Ok(token.into_wiped()),
             None => Err(Fail::failed_because(
                 failed::F_PROTOCOL,
                 "the token endpoint's id_token is not a string",
@@ -494,7 +593,7 @@ pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> bool {
     };
     claims
         .string("nonce")
-        .is_some_and(|claimed| ct_eq(&claimed, nonce.as_bytes()))
+        .is_some_and(|claimed| ct_eq(claimed.as_bytes(), nonce.as_bytes()))
 }
 
 /// The space-delimited `scope` value: always `openid` first, then the configured scopes and the login's `extra`

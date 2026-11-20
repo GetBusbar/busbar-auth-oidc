@@ -60,15 +60,6 @@ pub(crate) struct Config {
     pub client_secret: Option<u32>,
 }
 
-/// What reading the settings found beside the shape itself.
-#[derive(Debug, Default)]
-pub(crate) struct Report {
-    /// One line per conversion step taken (never a value).
-    pub notes: Vec<String>,
-    /// Whether the document was converted, so the canonical settings go back through `Open::settled`.
-    pub changed: bool,
-}
-
 /// The refusal of settings no supported shape matches, as `R_CONFIG` text naming the key.
 pub(crate) fn config_refusal(text: impl Into<std::borrow::Cow<'static, str>>) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
@@ -116,30 +107,29 @@ impl Config {
         self.client_secret.map(SecretHandle)
     }
 
-    /// The settings read out of `value`, and what reading found. A document in an older shape (a `null` optional,
-    /// a retired key) is converted; a document in no shape this plugin takes is refused.
+    /// The settings read out of `value`, and one line per conversion step taken (never a value). A document in an
+    /// older shape (a `null` optional, a retired key) is converted, so it has a line; a document in no shape this
+    /// plugin takes is refused.
     ///
     /// # Errors
     /// `R_CONFIG`, naming the key and never echoing a value.
-    pub(crate) fn read(value: &Value) -> Result<(Config, Report), Fail> {
+    pub(crate) fn read(value: &Value) -> Result<(Config, Vec<String>), Fail> {
         let Some(members) = value.as_object() else {
             return Err(config_refusal("settings: must be an object"));
         };
-        let mut report = Report::default();
+        let mut notes = Vec::new();
         for (key, member) in members.iter() {
             if let Some((_, note)) = RETIRED.iter().find(|(name, _)| *name == key) {
-                report.notes.push((*note).to_owned());
-                report.changed = true;
+                notes.push((*note).to_owned());
             } else if !KNOWN.contains(&key) {
                 return Err(config_refusal(format!(
                     "settings.{}: not a setting of this plugin",
                     word(key)
                 )));
-            } else if member.is_null() && OPTIONAL.contains(&key) {
-                report.notes.push(format!(
+            } else if member.is_null() && !NEVER_NULL.contains(&key) {
+                notes.push(format!(
                     "settings.{key}: null is the same as absent; dropped"
                 ));
-                report.changed = true;
             }
         }
         let issuer = required(value, "issuer")?;
@@ -163,7 +153,7 @@ impl Config {
             client_secret: optional_ref(value, "client_secret", "$secret")?,
         };
         config.check_urls()?;
-        Ok((config, report))
+        Ok((config, notes))
     }
 
     /// The URLs the settings name: each must be a plain http(s) URL. Whether a plaintext one may be dialed is the
@@ -243,17 +233,8 @@ const KNOWN: &[&str] = &[
     "client_secret",
 ];
 
-/// The keys whose `null` reads as absent.
-const OPTIONAL: &[&str] = &[
-    "jwks_url",
-    "role_claim",
-    "jwks_ttl_secs",
-    "ca_cert_pem",
-    "client_id",
-    "authorization_endpoint",
-    "token_endpoint",
-    "client_secret",
-];
+/// The keys whose `null` does not read as absent (every other key's does).
+const NEVER_NULL: &[&str] = &["issuer", "audience", "scopes"];
 
 /// `key` as a Fail text names it: short and printable (a key from the document is the operator's, but it is cut
 /// and escaped all the same).

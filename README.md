@@ -97,7 +97,9 @@ The plugin implements `verify`, `login` and `refresh`:
   the held key set does not name answers `KEYS_STALE`, and core refreshes once and asks again.
 - `refresh` re-fetches the issuer's discovery document and its key set and states when
   to run again (`jwks_ttl_secs`).
-- `login` runs the browser flow; core mints the PKCE pair, the state key and the nonce.
+- `login` runs the browser flow; core mints the state key and the nonce, and the plugin mints
+  its own PKCE pair with the host's `random` and `digest` and keeps the verifier in the
+  login's STATE (sealed by core).
 
 Core owns the verdict cache (keyed on the credential bytes and bounded by the token's
 `exp`, which `verify` states), the redaction of secrets, the rate limit and single-flight

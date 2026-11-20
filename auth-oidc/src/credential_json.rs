@@ -5,6 +5,7 @@
 //! decoded bytes belong to the caller's guarded arena. No JSON grammar or owned DOM lives here.
 
 use std::fmt;
+use std::ops::Deref;
 
 use busbar_plugin_abi::secure::SecureVec;
 use serde::{de, Deserialize};
@@ -27,7 +28,8 @@ impl<'de> Deserialize<'de> for Fields<'de> {
                 f.write_str("a JSON object")
             }
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut members = Vec::new();
+                // Room for eight members at once: a first push took room for four, and a fifth copied them.
+                let mut members = Vec::with_capacity(map.size_hint().unwrap_or(8));
                 while let Some(key) = map.next_key::<&'de str>()? {
                     members.push((key, map.next_value::<BorrowedRaw<'de>>()?));
                 }
@@ -43,15 +45,15 @@ impl<'de> Deserialize<'de> for Fields<'de> {
 
 impl<'de> Fields<'de> {
     pub(crate) fn read(input: &'de [u8], decoded: &'de mut [u8]) -> Result<Self, BorrowedError> {
-        // Complete native validation precedes any selection, even for unknown fields and scalars.
-        let object = {
-            let root: BorrowedRaw<'_> = from_slice_borrowed_native(input, decoded)?;
-            root.kind() == JsonType::Object
-        };
-        if object {
-            from_slice_borrowed(input, decoded)
+        // Complete native validation precedes any selection, even for unknown fields and scalars. A valid
+        // document whose first byte after JSON whitespace is `{` is an object; any other valid one has no members.
+        let first = input
+            .iter()
+            .find(|b| !matches!(**b, b' ' | b'\t' | b'\n' | b'\r'));
+        if first == Some(&b'{') {
+            from_slice_borrowed_native(input, decoded)
         } else {
-            Ok(Self::default())
+            from_slice_borrowed_native::<BorrowedRaw<'_>>(input, decoded).map(|_| Self::default())
         }
     }
 
@@ -68,13 +70,47 @@ impl<'de> Fields<'de> {
     }
 }
 
-pub(crate) fn string(raw: BorrowedRaw<'_>) -> Option<SecureVec> {
+/// A string value of a validated document: the document's own bytes when the value holds no escape (no copy is
+/// made), else the decoded text in a wiped buffer.
+pub(crate) enum Text<'a> {
+    Plain(&'a str),
+    Decoded(SecureVec),
+}
+
+impl Deref for Text<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Text::Plain(plain) => plain,
+            Text::Decoded(bytes) => text(bytes),
+        }
+    }
+}
+
+impl Text<'_> {
+    /// The text in a wiped buffer of its own.
+    pub(crate) fn into_wiped(self) -> SecureVec {
+        match self {
+            Text::Plain(plain) => SecureVec::from(plain.as_bytes()),
+            Text::Decoded(bytes) => bytes,
+        }
+    }
+}
+
+/// The string `raw` is, `None` when it is not one. `raw` is a span of a document [`Fields::read`] validated, so a
+/// string holding no backslash is its own text between the quotes.
+pub(crate) fn string(raw: BorrowedRaw<'_>) -> Option<Text<'_>> {
     if raw.kind() != JsonType::String {
         return None;
     }
-    let mut decoded = SecureVec::zeroed(raw.as_json().len());
-    let text: &str = from_slice_borrowed(raw.as_json().as_bytes(), &mut decoded).ok()?;
-    Some(SecureVec::from(text.as_bytes()))
+    let json = raw.as_json();
+    let plain = json.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    if let Some(plain) = plain.filter(|s| !s.contains('\\')) {
+        return Some(Text::Plain(plain));
+    }
+    let mut decoded = SecureVec::zeroed(json.len());
+    let text: &str = from_slice_borrowed(json.as_bytes(), &mut decoded).ok()?;
+    Some(Text::Decoded(SecureVec::from(text.as_bytes())))
 }
 
 pub(crate) fn text(bytes: &[u8]) -> &str {
@@ -82,14 +118,22 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("shared decoder returned UTF-8")
 }
 
-pub(crate) fn array_strings(raw: BorrowedRaw<'_>) -> Option<Vec<Option<SecureVec>>> {
+/// Hands `each` every element of the array `raw` is, in order: its text, or `None` for one that is not a string.
+/// `false` when `raw` is not an array.
+pub(crate) fn each_string(raw: BorrowedRaw<'_>, each: &mut dyn FnMut(Option<&str>)) -> bool {
     if raw.kind() != JsonType::Array {
-        return None;
+        return false;
     }
     let mut decoded = SecureVec::zeroed(raw.as_json().len());
-    let elements: Vec<BorrowedRaw<'_>> =
-        from_slice_borrowed(raw.as_json().as_bytes(), &mut decoded).ok()?;
-    Some(elements.into_iter().map(string).collect())
+    let Ok(elements) =
+        from_slice_borrowed::<Vec<BorrowedRaw<'_>>>(raw.as_json().as_bytes(), &mut decoded)
+    else {
+        return false;
+    };
+    for element in elements {
+        each(string(element).as_deref());
+    }
+    true
 }
 
 /// Policy accessors shared with the existing synthetic Value fixtures. Production implements
@@ -97,8 +141,9 @@ pub(crate) fn array_strings(raw: BorrowedRaw<'_>) -> Option<Vec<Option<SecureVec
 pub(crate) trait Claims {
     fn has(&self, key: &str) -> bool;
     fn is_null(&self, key: &str) -> bool;
-    fn string(&self, key: &str) -> Option<SecureVec>;
-    fn strings(&self, key: &str) -> Option<Vec<Option<SecureVec>>>;
+    fn string(&self, key: &str) -> Option<Text<'_>>;
+    /// [`each_string`] over the array at `key`; `false` when `key` is absent or not an array.
+    fn strings(&self, key: &str, each: &mut dyn FnMut(Option<&str>)) -> bool;
     fn number(&self, key: &str, round: fn(f64) -> f64) -> Option<i64>;
     fn object_has(&self, key: &str, child: &str) -> bool;
 }
@@ -110,11 +155,11 @@ impl Claims for Fields<'_> {
     fn is_null(&self, key: &str) -> bool {
         self.get(key).is_some_and(|v| v.kind() == JsonType::Null)
     }
-    fn string(&self, key: &str) -> Option<SecureVec> {
+    fn string(&self, key: &str) -> Option<Text<'_>> {
         string(self.get(key)?)
     }
-    fn strings(&self, key: &str) -> Option<Vec<Option<SecureVec>>> {
-        array_strings(self.get(key)?)
+    fn strings(&self, key: &str, each: &mut dyn FnMut(Option<&str>)) -> bool {
+        self.get(key).is_some_and(|raw| each_string(raw, each))
     }
     fn number(&self, key: &str, round: fn(f64) -> f64) -> Option<i64> {
         let raw = self.get(key)?;
@@ -122,16 +167,23 @@ impl Claims for Fields<'_> {
             return None;
         }
         let input = raw.as_json().as_bytes();
-        let mut decoded = SecureVec::zeroed(input.len());
+        // The decoder asks for scratch as long as its input. A date is no credential and a NumericDate is short,
+        // so the scratch is the stack's unless the number is longer than any date.
+        let (mut short, mut long) = ([0u8; 32], Vec::new());
+        let decoded: &mut [u8] = match short.get_mut(..input.len()) {
+            Some(scratch) => scratch,
+            None => {
+                long.resize(input.len(), 0);
+                &mut long
+            }
+        };
         // Value::as_number uses Sonic's native numeric conversion too. Do not substitute
         // Rust's decimal parser or accept numeric strings through a coercing schema.
-        from_slice_borrowed::<i64>(input, &mut decoded)
-            .ok()
-            .or_else(|| {
-                from_slice_borrowed::<f64>(input, &mut decoded)
-                    .ok()
-                    .map(|n| round(n) as i64)
-            })
+        from_slice_borrowed::<i64>(input, decoded).ok().or_else(|| {
+            from_slice_borrowed::<f64>(input, decoded)
+                .ok()
+                .map(|n| round(n) as i64)
+        })
     }
     fn object_has(&self, key: &str, child: &str) -> bool {
         let Some(raw) = self.get(key).filter(|v| v.kind() == JsonType::Object) else {
@@ -153,21 +205,17 @@ impl Claims for sonic_rs::Value {
         use sonic_rs::JsonValueTrait;
         self.get(key).is_some_and(JsonValueTrait::is_null)
     }
-    fn string(&self, key: &str) -> Option<SecureVec> {
+    fn string(&self, key: &str) -> Option<Text<'_>> {
         use sonic_rs::JsonValueTrait;
-        self.get(key)?
-            .as_str()
-            .map(|s| SecureVec::from(s.as_bytes()))
+        self.get(key)?.as_str().map(Text::Plain)
     }
-    fn strings(&self, key: &str) -> Option<Vec<Option<SecureVec>>> {
+    fn strings(&self, key: &str, each: &mut dyn FnMut(Option<&str>)) -> bool {
         use sonic_rs::{JsonContainerTrait, JsonValueTrait};
-        Some(
-            self.get(key)?
-                .as_array()?
-                .iter()
-                .map(|v| v.as_str().map(|s| SecureVec::from(s.as_bytes())))
-                .collect(),
-        )
+        let Some(list) = self.get(key).and_then(|v| v.as_array()) else {
+            return false;
+        };
+        list.iter().for_each(|v| each(v.as_str()));
+        true
     }
     fn number(&self, key: &str, round: fn(f64) -> f64) -> Option<i64> {
         use sonic_rs::JsonValueTrait;

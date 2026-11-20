@@ -8,7 +8,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::jwt::{ALG_ES256, ALG_RS256};
+use crate::jwt::{Why, ALG_ES256, ALG_RS256};
 
 /// The decoded, verify-ready key material of one [`Jwk`]. `Unusable` carries the reason a per-request decode
 /// would raise, so one odd key in a set never poisons the parse of the whole set.
@@ -50,21 +50,30 @@ pub(crate) struct Jwk {
 }
 
 impl Jwk {
-    /// Whether this key may verify a token signed with `alg`: the key type `alg` needs (`RS256`: RSA, `ES256`: EC on
-    /// P-256), an `alg` absent or equal to it, not encryption-only, and `key_ops` absent or naming `verify`.
-    pub(crate) fn signs(&self, alg: &str) -> bool {
-        let shape_fits = match alg {
-            ALG_RS256 => self.kty == "RSA",
-            ALG_ES256 => self.kty == "EC" && self.crv.as_deref() == Some("P-256"),
-            _ => false,
-        };
-        shape_fits
-            && self.alg.as_deref().is_none_or(|a| a == alg)
-            && self.key_use.as_deref() != Some("enc")
-            && self
-                .key_ops
-                .as_ref()
-                .is_none_or(|ops| ops.iter().any(|op| op == "verify"))
+    /// Why this key may not verify a token signed with `alg`, `None` when it may: not encryption-only, an `alg`
+    /// absent or equal to it, `key_ops` absent or naming `verify`, and the key type `alg` needs (`RS256`: RSA,
+    /// `ES256`: EC on P-256; no other algorithm fits any key).
+    pub(crate) fn unfit(&self, alg: &str) -> Option<Why> {
+        if self.key_use.as_deref() == Some("enc") {
+            return Some(Why::EncryptionOnly);
+        }
+        if self.alg.as_deref().is_some_and(|a| a != alg) {
+            return Some(Why::KeyAlg);
+        }
+        if self
+            .key_ops
+            .as_ref()
+            .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
+        {
+            return Some(Why::KeyOps);
+        }
+        match alg {
+            ALG_RS256 if self.kty == "RSA" => None,
+            ALG_ES256 if self.kty == "EC" => {
+                (self.crv.as_deref() != Some("P-256")).then_some(Why::Curve)
+            }
+            _ => Some(Why::Kty),
+        }
     }
 }
 
@@ -119,18 +128,20 @@ impl JwkSet {
     /// The keys a token naming `kid`, signed with `alg`, is tried against: every key whose `kid` matches (RFC 7517
     /// §4.5 lets more than one share one); for a token naming no kid, the set's single usable signing key for
     /// `alg` if there is exactly one, else none.
-    pub(crate) fn select<'a>(&'a self, kid: &str, alg: &str) -> Vec<&'a Jwk> {
-        if kid.is_empty() {
-            let mut signers = self.keys.iter().filter(|k| k.signs(alg));
-            return match (signers.next(), signers.next()) {
-                (Some(only), None) => vec![only],
-                _ => Vec::new(),
-            };
-        }
-        self.keys
-            .iter()
-            .filter(|k| k.kid.as_deref() == Some(kid))
-            .collect()
+    pub(crate) fn select<'a>(
+        &'a self,
+        kid: &'a str,
+        alg: &'a str,
+    ) -> impl Iterator<Item = &'a Jwk> {
+        let fits = move |k: &&Jwk| k.unfit(alg).is_none();
+        let lone = kid.is_empty() && self.keys.iter().filter(fits).count() == 1;
+        self.keys.iter().filter(move |k| {
+            if kid.is_empty() {
+                lone && fits(k)
+            } else {
+                k.kid.as_deref() == Some(kid)
+            }
+        })
     }
 }
 

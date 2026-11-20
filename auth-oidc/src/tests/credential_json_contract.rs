@@ -47,7 +47,7 @@ fn header_selection_keeps_first_key_and_critical_extension_shapes() {
                 .map(|s| std::str::from_utf8(s).unwrap()),
             kid
         );
-        assert!(parts.header.crit.is_empty());
+        assert!(!parts.header.crit);
     }
     for header in [
         r#"{"alg":null,"alg":"RS256"}"#,

@@ -101,10 +101,11 @@ pub(crate) fn outage(what: &str, answer: &Answer, code: Option<&str>, now_s: u64
         ),
     )
     .with_fact(fact::FACT_BACKEND_STATUS, u64::from(answer.status));
-    if let Some(secs) = answer
-        .header("retry-after")
-        .and_then(|v| retry_after_at(v, now_s))
-    {
+    let retry_after = answer
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"));
+    if let Some(secs) = retry_after.and_then(|(_, v)| retry_after_at(v, now_s)) {
         fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
     }
     fail
@@ -127,21 +128,13 @@ pub(crate) fn plain_word(code: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// A `Retry-After` `delay-seconds` value (RFC 9110 §10.2.3).
-fn retry_after_s(value: &[u8]) -> Option<u64> {
+/// A `Retry-After` header (RFC 9110 §10.2.3) as seconds from `now_s`: `delay-seconds` as stated, or the
+/// IMF-fixdate's distance from now.
+pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
     let text = std::str::from_utf8(value).ok()?.trim();
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(text.parse().unwrap_or(u64::MAX));
     }
-    None
-}
-
-/// A `Retry-After` header as seconds from `now_s`: seconds as stated, or the IMF-fixdate's distance from now.
-pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
-    if let Some(secs) = retry_after_s(value) {
-        return Some(secs);
-    }
-    let text = std::str::from_utf8(value).ok()?.trim();
     http_date(text).map(|at| at.saturating_sub(now_s))
 }
 

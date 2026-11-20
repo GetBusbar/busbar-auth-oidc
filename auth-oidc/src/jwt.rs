@@ -7,7 +7,7 @@
 //!
 //! The decoded payload and signature are wiped when they drop: with the header they re-encode to the token.
 
-use crate::credential_json::{self, text, Claims, Fields};
+use crate::credential_json::{self, text, Claims, Fields, Text};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Key, Sig};
@@ -29,9 +29,9 @@ pub(crate) struct Header {
     pub alg: SecureVec,
     /// The key id selecting which JWKS key signed this token.
     pub kid: Option<SecureVec>,
-    /// RFC 7515 §4.1.11 `crit`: header parameters the producer marks critical. This verifier implements none, so a
-    /// non-empty `crit` is a refusal.
-    pub crit: Vec<SecureVec>,
+    /// RFC 7515 §4.1.11 `crit`: whether the producer marks any header parameter critical. This verifier implements
+    /// none, so a non-empty `crit` is a refusal.
+    pub crit: bool,
 }
 
 /// The pieces of a compact JWS the signature check needs: the header, the decoded signature and the signing
@@ -95,25 +95,32 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
     if !value.is_object() {
         return Err("malformed JWT header: it is not a JSON object (RFC 7515 §4)");
     }
-    let Some(alg) = value.string("alg") else {
+    let Some(alg) = value.string("alg").map(Text::into_wiped) else {
         return Err("malformed JWT header: no string `alg`");
     };
     let kid = match value.get("kid") {
         None => None,
         Some(v) if v.kind() == sonic_rs::JsonType::Null => None,
-        Some(v) => {
-            Some(credential_json::string(v).ok_or("malformed JWT header: `kid` is not a string")?)
-        }
+        Some(v) => Some(
+            credential_json::string(v)
+                .ok_or("malformed JWT header: `kid` is not a string")?
+                .into_wiped(),
+        ),
     };
-    let mut crit = Vec::new();
+    let (mut crit, mut strings) = (false, true);
     match value.get("crit") {
         None => {}
         Some(v) if v.kind() == sonic_rs::JsonType::Null => {}
         Some(v) => {
-            let list = credential_json::array_strings(v)
-                .ok_or("malformed JWT header: `crit` is not a list")?;
-            for name in list {
-                crit.push(name.ok_or("malformed JWT header: `crit` holds a non-string")?);
+            let list = credential_json::each_string(v, &mut |name| {
+                crit = true;
+                strings &= name.is_some();
+            });
+            if !list {
+                return Err("malformed JWT header: `crit` is not a list");
+            }
+            if !strings {
+                return Err("malformed JWT header: `crit` holds a non-string");
             }
         }
     }
@@ -140,8 +147,6 @@ pub(crate) enum Why {
     Material(&'static str),
     /// The signature does not verify.
     Signature,
-    /// The token's alg is not one this verifier accepts.
-    Alg,
 }
 
 impl Why {
@@ -154,9 +159,8 @@ impl Why {
             Why::KeyOps => "the key's key_ops does not name verify",
             Why::Kty => "the key type does not fit the token's algorithm",
             Why::Curve => "an ES256 token needs a P-256 key",
-            Why::Material(why) => *why,
+            Why::Material(why) => why,
             Why::Signature => "the signature does not verify",
-            Why::Alg => "the token's algorithm is not RS256 or ES256",
         }
     }
 }
@@ -171,7 +175,8 @@ pub(crate) enum Checked {
 }
 
 /// Verify the JWS signature of `parts` against the JWKS key `key`, enforcing that the token's `alg` matches the key
-/// type (RS256 with RSA, ES256 with EC): the alg-confusion guard. A host crypto failure is the caller's to `?`.
+/// type (RS256 with RSA, ES256 with EC; [`Jwk::unfit`] refuses any other algorithm): the alg-confusion guard. A
+/// host crypto failure is the caller's to `?`.
 ///
 /// # Errors
 /// The host's crypto failure as a `Fail` (a self-test failure is FAILED, an unsupported algorithm REFUSED).
@@ -180,64 +185,32 @@ pub(crate) fn verify_signature<C: Crypto + ?Sized>(
     parts: &Parts<'_>,
     key: &Jwk,
 ) -> Result<Checked, Fail> {
-    if !parts.header.crit.is_empty() {
+    if parts.header.crit {
         return Ok(Checked::Invalid(Why::Crit));
     }
-    if key.key_use.as_deref() == Some("enc") {
-        return Ok(Checked::Invalid(Why::EncryptionOnly));
-    }
     let alg = text(&parts.header.alg);
-    let accepted = alg == ALG_RS256 || alg == ALG_ES256;
-    if let Some(key_alg) = key.alg.as_deref().filter(|_| accepted) {
-        if key_alg != alg {
-            return Ok(Checked::Invalid(Why::KeyAlg));
-        }
-    }
-    if accepted
-        && key
-            .key_ops
-            .as_ref()
-            .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
-    {
-        return Ok(Checked::Invalid(Why::KeyOps));
+    if let Some(why) = key.unfit(alg) {
+        return Ok(Checked::Invalid(why));
     }
     let message = parts.signing_input.as_bytes();
     let signature: &[u8] = &parts.signature;
-    let valid = if alg == ALG_RS256 {
-        if key.kty != "RSA" {
-            return Ok(Checked::Invalid(Why::Kty));
+    let valid = match &key.material {
+        Material::Rsa { n, e } if alg == ALG_RS256 => {
+            crypto.check_signature(Sig::Rs256, Key::Rsa { n, e }, message, signature)?
         }
-        let Material::Rsa { n, e } = &key.material else {
-            return Ok(Checked::Invalid(material_why(&key.material)));
-        };
-        crypto.check_signature(Sig::Rs256, Key::Rsa { n, e }, message, signature)?
-    } else if alg == ALG_ES256 {
-        if key.kty != "EC" {
-            return Ok(Checked::Invalid(Why::Kty));
+        Material::Ec { point } if alg == ALG_ES256 => {
+            crypto.check_signature(Sig::Es256, Key::EcPoint(point), message, signature)?
         }
-        if key.crv.as_deref() != Some("P-256") {
-            return Ok(Checked::Invalid(Why::Curve));
+        Material::Unusable(why) => return Ok(Checked::Invalid(Why::Material(why))),
+        Material::Rsa { .. } | Material::Ec { .. } => {
+            return Ok(Checked::Invalid(Why::Material(
+                "the key material is not the kind its type names",
+            )))
         }
-        let Material::Ec { point } = &key.material else {
-            return Ok(Checked::Invalid(material_why(&key.material)));
-        };
-        crypto.check_signature(Sig::Es256, Key::EcPoint(point), message, signature)?
-    } else {
-        return Ok(Checked::Invalid(Why::Alg));
     };
     Ok(if valid {
         Checked::Valid
     } else {
         Checked::Invalid(Why::Signature)
     })
-}
-
-/// Why a key's material cannot verify.
-fn material_why(material: &Material) -> Why {
-    match material {
-        Material::Unusable(why) => Why::Material(*why),
-        Material::Rsa { .. } | Material::Ec { .. } => {
-            Why::Material("the key material is not the kind its type names")
-        }
-    }
 }

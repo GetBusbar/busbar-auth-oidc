@@ -17,7 +17,7 @@ use std::task::{Context, Poll, Waker};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_abi::auth;
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Key, Sig};
+use busbar_plugin_abi::host::{CryptoErr, Hash, Key, Sig};
 use busbar_plugin_abi::need::need::NeedErr;
 use busbar_plugin_abi::need::{egress, SecretHandle};
 use busbar_plugin_abi::records::{tag, Records, Writer};
@@ -31,7 +31,7 @@ use crate::http::errors;
 use crate::io::{Answer, Call, Crypto, Io};
 use crate::jwks::JwkSet;
 use crate::keys::{parse_discovery, Provider};
-use crate::login::{self, authorize_url, nonce_binds, scope_value};
+use crate::login::{self, authorize_url, nonce_binds, scope_value, split_state};
 use crate::verify::{judge, Verdict};
 use crate::{migrate, Oidc};
 
@@ -55,6 +55,17 @@ const NOW: u64 = 1_800_000_000;
 const GOOD_SIG: &[u8] = b"sig-ok";
 const JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"k1","n":"AQAB","e":"AQAB"}]}"#;
 const DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
+/// RFC 7636 Appendix B: the 32 octets the scripted DRBG answers, their base64url-no-pad verifier, and that
+/// verifier's S256 challenge.
+const RFC_OCTETS: [u8; 32] = [
+    116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77,
+    105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
+];
+const RFC_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const RFC_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+/// The PKCE values core still sends until E01 phase 2; the plugin never reads either.
+const CORE_CHALLENGE: &[u8] = b"challenge-abc";
+const CORE_VERIFIER: &[u8] = b"the-verifier";
 
 // ---------------------------------------------------------------------------------------------- the scripted host
 
@@ -73,6 +84,12 @@ struct Host {
     sent: Mutex<Vec<Sent>>,
     secret: Option<Vec<u8>>,
     logs: Mutex<Vec<(u32, u16, String)>>,
+    /// What the DRBG answers (repeated to fill the buffer); `None` is a failed DRBG.
+    rng: Option<[u8; 32]>,
+    /// A failing digest service.
+    digest_fails: bool,
+    /// Every input the digest was asked to hash.
+    digested: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Host {
@@ -83,7 +100,17 @@ impl Host {
             sent: Mutex::new(Vec::new()),
             secret: None,
             logs: Mutex::new(Vec::new()),
+            rng: Some(RFC_OCTETS),
+            digest_fails: false,
+            digested: Mutex::new(Vec::new()),
         }
+    }
+
+    fn digested(&self) -> Vec<Vec<u8>> {
+        self.digested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn answer(&self, status: u16, headers: &[(&str, &str)], body: &str) -> &Self {
@@ -142,6 +169,37 @@ impl Crypto for Host {
 impl Io for Host {
     fn now_s(&self) -> u64 {
         self.now
+    }
+
+    fn random_into(&self, buf: &mut [u8]) -> Result<(), CryptoErr> {
+        let octets = self.rng.ok_or(CryptoErr::Rng)?;
+        for (i, byte) in buf.iter_mut().enumerate() {
+            *byte = octets[i % octets.len()];
+        }
+        Ok(())
+    }
+
+    /// The scripted host knows one SHA-256, RFC 7636 Appendix B's (the real digest is the host's): any other
+    /// input or algorithm is a test bug, not an answer.
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec, CryptoErr> {
+        if self.digest_fails {
+            return Err(CryptoErr::Rng);
+        }
+        self.digested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(data.to_vec());
+        assert_eq!(hash, Hash::Sha256, "the PKCE challenge is S256");
+        assert_eq!(
+            data,
+            RFC_VERIFIER.as_bytes(),
+            "the scripted digest knows only the RFC 7636 verifier"
+        );
+        Ok(SecureVec::from(
+            URL_SAFE_NO_PAD
+                .decode(RFC_CHALLENGE)
+                .expect("RFC challenge"),
+        ))
     }
 
     async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
@@ -679,7 +737,7 @@ fn discovery_matters_only_while_an_endpoint_is_unnamed() {
 // ------------------------------------------------------------------------------------------------------- the login
 
 /// One input record, its body coerced to a slice.
-fn rec<'a>(record: u16, body: &'a [u8]) -> (u16, &'a [u8]) {
+fn rec(record: u16, body: &[u8]) -> (u16, &[u8]) {
     (record, body)
 }
 
@@ -696,21 +754,49 @@ fn begin_input(extra: &[(u16, &[u8])]) -> Vec<u8> {
         rec(auth::tag::L_RETURN_TO, b"/console"),
         rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
         rec(auth::tag::L_STATE_KEY, b"state-key"),
-        rec(auth::tag::L_CODE_CHALLENGE, b"challenge-abc"),
+        // Core still sends its retired challenge: the plugin must not use it.
+        rec(auth::tag::L_CODE_CHALLENGE, CORE_CHALLENGE),
         rec(auth::tag::L_NONCE, b"nonce-1"),
     ];
     all.extend_from_slice(extra);
     input(&all)
 }
 
-fn complete_input(query: &[u8], nonce: &[u8], state: &[u8]) -> Vec<u8> {
+/// A STATE in the plugin's layout, built independently of it: the issuer's length (2 bytes, big-endian), the
+/// issuer, the verifier.
+fn sealed(issuer: &str, verifier: &str) -> Vec<u8> {
+    let mut state = u16::try_from(issuer.len())
+        .expect("short issuer")
+        .to_be_bytes()
+        .to_vec();
+    state.extend_from_slice(issuer.as_bytes());
+    state.extend_from_slice(verifier.as_bytes());
+    state
+}
+
+/// COMPLETE's input with `state` as the STATE BEGIN answered, and core's retired L_CODE_VERIFIER beside it.
+fn complete_with_state(query: &[u8], nonce: &[u8], state: &[u8]) -> Vec<u8> {
     input(&[
         rec(auth::tag::L_CALLBACK_QUERY, query),
         rec(auth::tag::L_STATE, state),
         rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
-        rec(auth::tag::L_CODE_VERIFIER, b"the-verifier"),
+        rec(auth::tag::L_CODE_VERIFIER, CORE_VERIFIER),
         rec(auth::tag::L_NONCE, nonce),
     ])
+}
+
+/// COMPLETE's input for a login BEGIN started against `issuer` with the RFC 7636 verifier.
+fn complete_input(query: &[u8], nonce: &[u8], issuer: &str) -> Vec<u8> {
+    complete_with_state(query, nonce, &sealed(issuer, RFC_VERIFIER))
+}
+
+/// The raw bodies of the `wanted` records.
+fn bodies(reply: &busbar_plugin_abi::records::Reply, wanted: u16) -> Vec<Vec<u8>> {
+    Records::new(reply.as_bytes())
+        .filter_map(Result::ok)
+        .filter(|r| r.tag == wanted)
+        .map(|r| r.body.to_vec())
+        .collect()
 }
 
 fn run_login(
@@ -734,27 +820,97 @@ fn texts(reply: &busbar_plugin_abi::records::Reply, wanted: u16) -> Vec<String> 
 const WIRED: &str = r#","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token""#;
 
 #[test]
-fn begin_answers_the_authorize_url_with_core_s_pkce_pair_state_and_nonce() {
+fn begin_answers_the_authorize_url_with_its_own_s256_challenge_core_s_state_and_nonce() {
     let p = provider(&format!(r#","scopes":["profile","openid"]{WIRED}"#));
+    let host = Host::new();
     let reply = run_login(
-        &Host::new(),
+        &host,
         &p,
         auth::LOGIN_BEGIN,
         &begin_input(&[rec(auth::tag::L_SCOPE, b"email profile")]),
     )
     .unwrap();
     let url = &texts(&reply, auth::tag::REDIRECT)[0];
+    // The challenge is the plugin's own (RFC 7636 Appendix B's, from the scripted DRBG), never core's.
     assert_eq!(
         url,
         "https://idp.example.com/authorize?response_type=code&client_id=api%3A%2F%2Fbusbar\
          &redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb&scope=openid%20profile%20email\
-         &state=state-key&code_challenge=challenge-abc&code_challenge_method=S256&nonce=nonce-1"
+         &state=state-key&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+         &code_challenge_method=S256&nonce=nonce-1"
     );
-    assert!(!url.contains("secret"));
-    // STATE is the issuer asked and holds neither a verifier nor the nonce.
-    let state = &texts(&reply, auth::tag::STATE)[0];
-    assert_eq!(state, ISSUER);
-    assert!(!state.contains("nonce"));
+    assert!(!url.contains("challenge-abc"));
+    assert!(!url.contains("secret") && !url.contains(RFC_VERIFIER));
+    // The challenge is the host's SHA-256 of exactly the verifier, which is 43 base64url characters.
+    assert_eq!(host.digested(), [RFC_VERIFIER.as_bytes().to_vec()]);
+    assert_eq!(RFC_VERIFIER.len(), login::VERIFIER_LEN);
+    // STATE is the issuer asked and the verifier, length-prefixed, and never the nonce.
+    let state = &bodies(&reply, auth::tag::STATE)[0];
+    assert_eq!(state, &sealed(ISSUER, RFC_VERIFIER));
+    assert_eq!(
+        split_state(state),
+        Some((ISSUER.as_bytes(), RFC_VERIFIER.as_bytes()))
+    );
+    assert!(!state.windows(b"nonce".len()).any(|w| w == b"nonce"));
+    // No verifier reaches a log line.
+    for line in host.logs() {
+        assert!(!line.contains(RFC_VERIFIER), "{line}");
+    }
+}
+
+#[test]
+fn the_challenge_begin_sends_is_the_s256_of_the_verifier_complete_exchanges() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let begun = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap();
+    let url = texts(&begun, auth::tag::REDIRECT).remove(0);
+    let challenge = url
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("code_challenge="))
+        .expect("a code_challenge")
+        .to_owned();
+    let state = bodies(&begun, auth::tag::STATE).remove(0);
+    // Core seals BEGIN's STATE and hands it back to COMPLETE, beside its own (retired) L_CODE_VERIFIER.
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    run_login(
+        &host,
+        &p,
+        auth::LOGIN_COMPLETE,
+        &complete_with_state(b"code=c", b"nonce-1", &state),
+    )
+    .unwrap();
+    let body = String::from_utf8(host.sent()[0].body.clone()).unwrap();
+    let sent = body
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("code_verifier="))
+        .expect("a code_verifier");
+    assert_eq!(sent, RFC_VERIFIER);
+    assert!(!body.contains("the-verifier"));
+    // S256: base64url-no-pad(SHA-256(verifier)), RFC 7636 §4.2 (the Appendix B pair).
+    let digest = host.digest(Hash::Sha256, sent.as_bytes()).unwrap();
+    assert_eq!(challenge, b64(digest.as_slice()));
+    assert_eq!(challenge, RFC_CHALLENGE);
+}
+
+#[test]
+fn begin_is_failed_when_the_host_cannot_draw_or_hash_the_verifier() {
+    let p = provider(WIRED);
+    let mut host = Host::new();
+    host.rng = None;
+    let fail = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+    // No fallback: the digest is never asked for a verifier that was not drawn.
+    assert!(host.digested().is_empty());
+    let mut host = Host::new();
+    host.digest_fails = true;
+    let fail = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
 }
 
 #[test]
@@ -788,7 +944,7 @@ fn begin_refuses_what_it_cannot_serve() {
             .code(),
         refused::R_INVALID
     );
-    // A caller connection is auth-oauth's, a username and password is ldap's.
+    // A caller connection and a username-and-password login are not a redirect login of this plugin.
     let connect = begin_input(&[rec(auth::tag::L_CONNECT, b"upstream")]);
     assert_eq!(
         run_login(&host, &p, auth::LOGIN_BEGIN, &connect)
@@ -862,11 +1018,7 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
         &[],
         &token_answer(&id_token(r#","groups":["g1"],"name":"Ada""#, GOOD_SIG)),
     );
-    let bytes = complete_input(
-        b"code=abc%20123&state=state-key",
-        b"nonce-1",
-        ISSUER.as_bytes(),
-    );
+    let bytes = complete_input(b"code=abc%20123&state=state-key", b"nonce-1", ISSUER);
     let reply = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap();
     assert_eq!(
         texts(&reply, tag::ID_SUBJECT),
@@ -881,15 +1033,21 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
     );
     assert_eq!((sent[0].egress, sent[0].trust), (egress::DEFAULT, 4));
     let body = String::from_utf8(sent[0].body.clone()).unwrap();
+    // The verifier is the STATE's, not the L_CODE_VERIFIER core also sent.
     assert_eq!(
         body,
         "grant_type=authorization_code&code=abc%20123&redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb\
-         &code_verifier=the-verifier&client_id=api%3A%2F%2Fbusbar&client_secret=s3cret%20%26%20more"
+         &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\
+         &client_id=api%3A%2F%2Fbusbar&client_secret=s3cret%20%26%20more"
     );
+    assert!(!body.contains("the-verifier"));
     // No secret, code or verifier reaches a log line.
     for line in host.logs() {
         assert!(
-            !line.contains("s3cret") && !line.contains("abc") && !line.contains("the-verifier"),
+            !line.contains("s3cret")
+                && !line.contains("abc")
+                && !line.contains(RFC_VERIFIER)
+                && !line.contains("the-verifier"),
             "{line}"
         );
     }
@@ -904,7 +1062,7 @@ fn complete_sends_no_secret_when_core_bound_none() {
         &host,
         &p,
         auth::LOGIN_COMPLETE,
-        &complete_input(b"code=c", b"nonce-1", ISSUER.as_bytes()),
+        &complete_input(b"code=c", b"nonce-1", ISSUER),
     )
     .unwrap();
     let body = String::from_utf8(host.sent()[0].body.clone()).unwrap();
@@ -916,16 +1074,17 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
     let p = provider(WIRED);
     let host = Host::new();
     let code = |fail: Fail| (fail.status(), fail.code());
-    // A login begun for another issuer.
-    let other = complete_input(b"code=c", b"nonce-1", b"https://other.example.com");
+    // A login begun for another issuer, its STATE otherwise well formed.
+    let other = complete_input(b"code=c", b"nonce-1", "https://other.example.com");
     assert_eq!(
         code(run_login(&host, &p, auth::LOGIN_COMPLETE, &other).unwrap_fail()),
         (Status::REFUSED, auth::SECURITY_CHECK)
     );
     // No nonce.
+    let state = sealed(ISSUER, RFC_VERIFIER);
     let none = input(&[
         rec(auth::tag::L_CALLBACK_QUERY, b"code=c"),
-        rec(auth::tag::L_STATE, ISSUER.as_bytes()),
+        rec(auth::tag::L_STATE, &state),
         rec(auth::tag::L_REDIRECT_URI, b"https://r"),
         rec(auth::tag::L_CODE_VERIFIER, b"v"),
     ]);
@@ -935,7 +1094,7 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
     );
     // An id_token bound to another nonce.
     host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
-    let stale = complete_input(b"code=c", b"nonce-2", ISSUER.as_bytes());
+    let stale = complete_input(b"code=c", b"nonce-2", ISSUER);
     assert_eq!(
         code(run_login(&host, &p, auth::LOGIN_COMPLETE, &stale).unwrap_fail()),
         (Status::REFUSED, auth::SECURITY_CHECK)
@@ -950,6 +1109,50 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
 }
 
 #[test]
+fn complete_refuses_a_state_without_a_verifier_as_security_check_even_beside_core_s_verifier() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let code = |fail: Fail| (fail.status(), fail.code());
+    let long = format!("{RFC_VERIFIER}A");
+    let bad = "dBjftJeZ4CVP+mB92K27uhbUJU1p1r/wW1gFWFOEjXk";
+    let mut past_the_end = sealed(ISSUER, RFC_VERIFIER);
+    past_the_end[1] = past_the_end[1].wrapping_add(1);
+    let states: [(&str, Vec<u8>); 7] = [
+        // The pre-phase-2 STATE: the issuer alone, no verifier.
+        ("issuer only", ISSUER.as_bytes().to_vec()),
+        ("layout without a verifier", sealed(ISSUER, "")),
+        ("verifier cut short", sealed(ISSUER, &RFC_VERIFIER[..42])),
+        ("verifier too long", sealed(ISSUER, &long)),
+        ("verifier not base64url", sealed(ISSUER, bad)),
+        ("length prefix past the end", past_the_end),
+        ("empty", Vec::new()),
+    ];
+    for (what, state) in &states {
+        // Core's L_CODE_VERIFIER rides along in every one: it is never a fallback.
+        let bytes = complete_with_state(b"code=c", b"nonce-1", state);
+        assert_eq!(
+            code(run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail()),
+            (Status::REFUSED, auth::SECURITY_CHECK),
+            "{what}"
+        );
+        assert_eq!(split_state(state), None, "{what}");
+    }
+    // No STATE at all.
+    let stateless = input(&[
+        rec(auth::tag::L_CALLBACK_QUERY, b"code=c"),
+        rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        rec(auth::tag::L_CODE_VERIFIER, CORE_VERIFIER),
+        rec(auth::tag::L_NONCE, b"nonce-1"),
+    ]);
+    assert_eq!(
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &stateless).unwrap_fail()),
+        (Status::REFUSED, auth::SECURITY_CHECK)
+    );
+    // None of them reached the token endpoint.
+    assert!(host.sent().is_empty());
+}
+
+#[test]
 fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_verify() {
     let p = provider(WIRED);
     let host = Host::new();
@@ -958,7 +1161,7 @@ fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_
             &host,
             &p,
             auth::LOGIN_COMPLETE,
-            &complete_input(query, b"nonce-1", ISSUER.as_bytes()),
+            &complete_input(query, b"nonce-1", ISSUER),
         )
     };
     // The provider sent the user back with an error, or the callback has no code: no token call is made.
@@ -1004,7 +1207,7 @@ fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
             &host,
             &p,
             auth::LOGIN_COMPLETE,
-            &complete_input(b"code=c", b"nonce-1", ISSUER.as_bytes()),
+            &complete_input(b"code=c", b"nonce-1", ISSUER),
         )
     };
     let facts = |fail: &Fail| fail.facts().collect::<Vec<_>>();
@@ -1058,7 +1261,7 @@ fn a_destination_the_guard_refuses_is_raised_once_as_the_declared_diagnostic() {
             &host,
             &p,
             auth::LOGIN_COMPLETE,
-            &complete_input(b"code=c", b"nonce-1", ISSUER.as_bytes()),
+            &complete_input(b"code=c", b"nonce-1", ISSUER),
         )
     };
     host.unreachable(NeedErr::Denied);
@@ -1105,7 +1308,7 @@ fn an_unknown_key_at_login_is_one_refetch_of_the_key_set_then_a_verdict() {
         &host,
         &p,
         auth::LOGIN_COMPLETE,
-        &complete_input(b"code=c", b"nonce-1", ISSUER.as_bytes()),
+        &complete_input(b"code=c", b"nonce-1", ISSUER),
     )
     .unwrap();
     assert_eq!(texts(&reply, tag::ID_SUBJECT).len(), 1);
@@ -1228,3 +1431,87 @@ mod custody;
 
 mod claims_json_contract;
 mod credential_json_contract;
+
+// -------------------------------------------------------------------------------------------- verdict facts (E01)
+
+/// The FACT and FACT_TEXT records of a verify answer: (key, value) and (key, text).
+fn verdict_facts(
+    reply: &busbar_plugin_abi::records::Reply,
+) -> (Vec<(u32, u64)>, Vec<(u32, String)>) {
+    let (mut facts, mut texts) = (Vec::new(), Vec::new());
+    for rec in Records::new(reply.as_bytes()).filter_map(Result::ok) {
+        if rec.tag == tag::FACT {
+            let f: busbar_plugin_abi::records::FactRec = rec.pod().expect("a FACT");
+            facts.push((f.key, f.value));
+        } else if rec.tag == tag::FACT_TEXT {
+            let (head, text): (busbar_plugin_abi::records::FactTextRec, &[u8]) =
+                rec.pod_tail().expect("a FACT_TEXT");
+            texts.push((head.key, String::from_utf8_lossy(text).into_owned()));
+        }
+    }
+    (facts, texts)
+}
+
+/// The verify answer for a bearer whose `aud` is `aud` (JSON), as the plugin writes it.
+fn answered_for(aud: &str) -> busbar_plugin_abi::records::Reply {
+    let identity = bearer()
+        .validate(
+            &value(&format!(
+                r#"{{"iss":"{ISSUER}","aud":{aud},"sub":"s","exp":1900000000}}"#
+            )),
+            1,
+        )
+        .expect("a valid bearer");
+    let mut reply = busbar_plugin_abi::records::Reply::new();
+    crate::verdict_answer(&mut reply, &identity).expect("the answer fits");
+    reply
+}
+
+#[test]
+fn a_verified_bearer_states_its_standing_and_its_one_audience_as_verdict_facts() {
+    for aud in [r#""api://busbar""#, r#"["api://busbar"]"#] {
+        let (facts, texts) = verdict_facts(&answered_for(aud));
+        assert!(
+            facts.contains(&(auth::VF_LIVE_UNTIL, 1_900_000_000)),
+            "VF_LIVE_UNTIL is the token's exp ({aud})"
+        );
+        assert!(facts.contains(&(auth::F_EXPIRES_AT_S, 1_900_000_000)));
+        assert_eq!(
+            texts,
+            [(auth::VF_AUDIENCE, AUDIENCE.to_owned())],
+            "VF_AUDIENCE is the one audience the token is bound to ({aud})"
+        );
+        assert!(
+            !facts.iter().any(|(key, _)| *key == auth::VF_BOUND),
+            "no sender-constraint proof was verified, so VF_BOUND is never stated"
+        );
+    }
+}
+
+#[test]
+fn a_bearer_naming_several_audiences_states_none() {
+    let (facts, texts) = verdict_facts(&answered_for(r#"["other","api://busbar"]"#));
+    assert!(
+        texts.iter().all(|(key, _)| *key != auth::VF_AUDIENCE),
+        "the plugin does not know which audience the route wants"
+    );
+    assert!(facts.contains(&(auth::VF_LIVE_UNTIL, 1_900_000_000)));
+    assert!(!facts.iter().any(|(key, _)| *key == auth::VF_BOUND));
+}
+
+#[test]
+fn the_identity_names_its_one_audience_only_for_a_single_audience_token() {
+    let aud = |v: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","aud":{v},"sub":"s","exp":1900000000}}"#
+        ))
+    };
+    let one = bearer().validate(&aud(r#""api://busbar""#), 1).unwrap();
+    assert_eq!(one.audience.as_deref(), Some(AUDIENCE));
+    let listed_one = bearer().validate(&aud(r#"["api://busbar"]"#), 1).unwrap();
+    assert_eq!(listed_one.audience.as_deref(), Some(AUDIENCE));
+    let several = bearer()
+        .validate(&aud(r#"["other","api://busbar"]"#), 1)
+        .unwrap();
+    assert_eq!(several.audience, None);
+}

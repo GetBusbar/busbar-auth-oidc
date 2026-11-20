@@ -9,6 +9,8 @@
 //! and any failure of the token is a refusal. A key id the held key set does not name is [`Verdict::KeysStale`]:
 //! core refreshes once and asks again; this module never refetches on its own.
 
+use std::borrow::Cow;
+
 use crate::credential_json::{text, Claims, Fields};
 use busbar_plugin_abi::auth;
 use busbar_plugin_abi::fail::{failed, Fail};
@@ -27,7 +29,7 @@ pub(crate) enum Verdict {
     /// Verified: the identity.
     Identity(Identity),
     /// Not this provider's credential, and the words a debug line gives it.
-    NotMine(String),
+    NotMine(Cow<'static, str>),
     /// This provider's credential, and it fails: the refusal code (`BAD_CREDENTIAL` or `EXPIRED`) and the words a
     /// log line gives it.
     Rejected {
@@ -60,29 +62,26 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
     now_s: u64,
 ) -> Result<Verdict, Fail> {
     let Some(payload) = jwt::payload(token) else {
-        return Ok(Verdict::NotMine(String::from(
+        return Ok(Verdict::NotMine(Cow::Borrowed(
             "the bearer is not a JWT: not this provider's credential",
         )));
     };
     let mut decoded = SecureVec::zeroed(payload.len());
-    let claims = match Fields::read(&payload, &mut decoded) {
-        Ok(claims) => claims,
-        Err(_) => {
-            return Ok(Verdict::NotMine(String::from(
-                "the bearer's payload is not JSON: not this provider's credential",
-            )))
-        }
+    let Ok(claims) = Fields::read(&payload, &mut decoded) else {
+        return Ok(Verdict::NotMine(Cow::Borrowed(
+            "the bearer's payload is not JSON: not this provider's credential",
+        )));
     };
-    match claims.string("iss").as_deref().map(text) {
+    match claims.string("iss").as_deref() {
         Some(iss) if iss == verifier.issuer() => {}
         Some(other) => {
-            return Ok(Verdict::NotMine(format!(
+            return Ok(Verdict::NotMine(Cow::Owned(format!(
                 "the token names issuer '{}', which is not this provider's",
                 untrusted(other)
-            )))
+            ))))
         }
         None => {
-            return Ok(Verdict::NotMine(String::from(
+            return Ok(Verdict::NotMine(Cow::Borrowed(
                 "the token names no issuer: not this provider's credential",
             )))
         }
@@ -112,25 +111,23 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         )));
     }
     let kid = parts.header.kid.as_deref().map(text).unwrap_or_default();
-    let candidates = keys.select(kid, alg);
-    if candidates.is_empty() {
-        return Ok(Verdict::KeysStale);
-    }
-    let mut last = None;
-    for key in candidates {
-        match jwt::verify_signature(crypto, &parts, key)? {
-            Checked::Valid => {
-                last = None;
-                break;
-            }
-            Checked::Invalid(why) => last = Some(why),
+    // What the last key tried made of the token: none tried is a key id the held set does not name.
+    let mut checked = None;
+    for key in keys.select(kid, alg) {
+        checked = Some(jwt::verify_signature(crypto, &parts, key)?);
+        if checked == Some(Checked::Valid) {
+            break;
         }
     }
-    if let Some(why) = last {
-        return Ok(rejected(format!(
-            "no key in the key set verifies the token: {}",
-            why.words()
-        )));
+    match checked {
+        None => return Ok(Verdict::KeysStale),
+        Some(Checked::Invalid(why)) => {
+            return Ok(rejected(format!(
+                "no key in the key set verifies the token: {}",
+                why.words()
+            )))
+        }
+        Some(Checked::Valid) => {}
     }
     drop(parts);
     match verifier.validate(&claims, now) {

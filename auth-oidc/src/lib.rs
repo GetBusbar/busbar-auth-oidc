@@ -66,7 +66,7 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{settled, tag, Full, Out, Reply, Writer};
 use busbar_plugin_abi::Auth;
 
-use crate::claims::Verifier;
+use crate::claims::{Identity, Verifier};
 use crate::io::{HostIo, Io};
 use crate::keys::Provider;
 use crate::verify::{judge, Verdict};
@@ -79,6 +79,8 @@ const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
 /// The request line the Bearer arrives on (lower-case), as `Bearer <token>`.
 const AUTHORIZATION_HEADER: &str = "authorization";
+/// The scheme word the `authorization` line's value starts with (the carrier's DC_SCHEME).
+const BEARER_SCHEME: &str = "Bearer";
 
 /// One open instance: the provider it holds (settings, keys, discovery) and the verifier built from the settings.
 pub struct Oidc {
@@ -166,7 +168,7 @@ impl Open for Oidc {
             h.log(level::INFO, note);
         }
         let oidc = Oidc::over(settled);
-        oidc.warm(&HostIo::new(h)).await?;
+        oidc.warm(&HostIo(h)).await?;
         Ok(oidc)
     }
 
@@ -199,8 +201,48 @@ impl Open for Oidc {
             .secret_path("/client_secret")
             .trust_path("/ca_cert_pem")
             .errors(ERRORS)
-            .item_text(atag::D_CRED_HEADER, AUTHORIZATION_HEADER);
+            // Both names until E01 phase 2: the cohort engine reads only D_CRED_HEADER.
+            .item_text(atag::D_CRED_HEADER, AUTHORIZATION_HEADER)
+            .item_pod_nested(
+                atag::D_CARRIER,
+                &auth::CarrierRec {
+                    place: auth::CF_HEADER,
+                    flags: 0,
+                },
+                |carrier| {
+                    carrier.put_text(atag::DC_FIELD, AUTHORIZATION_HEADER)?;
+                    carrier.put_text(atag::DC_SCHEME, BEARER_SCHEME)
+                },
+            );
     }
+}
+
+/// The longest VF_AUDIENCE text a verify answer may state (busbar-plugin-abi auth `VF_AUDIENCE`: at most 512 bytes).
+const VF_AUDIENCE_MAX: usize = 512;
+
+/// The OK answer of a verify for a verified identity: ID_SUBJECT, ID_GROUP*, ID_CLAIM(name)?, F_EXPIRES_AT_S, and
+/// the E01 verdict facts this plugin can state truthfully: VF_LIVE_UNTIL (the token's `exp`: the verdict stands until
+/// then) and VF_AUDIENCE (the one audience the token is bound to, when it names exactly one and that text fits the
+/// fact; a multi-audience token states none). VF_BOUND is never stated: this plugin verifies no sender-constraint
+/// proof (RFC 9449), so it never claims one was verified.
+pub(crate) fn verdict_answer<W: Writer>(out: &mut W, identity: &Identity) -> Result<(), Full> {
+    out.put_text(tag::ID_SUBJECT, &identity.subject)?;
+    for group in &identity.groups {
+        out.put_text(tag::ID_GROUP, group)?;
+    }
+    if let Some(name) = &identity.name {
+        out.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
+    }
+    out.put_fact(auth::F_EXPIRES_AT_S, identity.expires_at)?;
+    out.put_fact(auth::VF_LIVE_UNTIL, identity.expires_at)?;
+    if let Some(audience) = identity
+        .audience
+        .as_deref()
+        .filter(|audience| (1..=VF_AUDIENCE_MAX).contains(&audience.len()))
+    {
+        out.put_fact_text(auth::VF_AUDIENCE, audience)?;
+    }
+    Ok(())
 }
 
 /// A field value as header text (as `HeaderValue::to_str`): visible ASCII, space or tab; any other byte makes the
@@ -253,7 +295,7 @@ fn presented<'r>(req: &'r AuthReq<'_>) -> Presented<'r> {
 }
 
 impl Auth for Oidc {
-    /// Judge the Bearer. The `authorization` line is declared `D_CRED_HEADER`, so core strips it upstream whatever
+    /// Judge the Bearer. The `authorization` line is declared (`D_CRED_HEADER`, `D_CARRIER`), so core strips it upstream whatever
     /// the verdict and keys its verdict cache on it.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
         let token = match presented(req) {
@@ -268,7 +310,13 @@ impl Auth for Oidc {
             }
         };
         let keys = self.provider.keys();
-        match judge(h, keys.as_deref(), &self.verifier, token, req.now_s)? {
+        match judge(
+            &HostIo(h),
+            keys.as_deref(),
+            &self.verifier,
+            token,
+            req.now_s,
+        )? {
             Verdict::Identity(identity) => {
                 if identity.unreadable_groups {
                     h.log(
@@ -276,14 +324,7 @@ impl Auth for Oidc {
                         "the role claim holds values that are not strings; only string roles are used",
                     );
                 }
-                out.put_text(tag::ID_SUBJECT, &identity.subject)?;
-                for group in &identity.groups {
-                    out.put_text(tag::ID_GROUP, group)?;
-                }
-                if let Some(name) = &identity.name {
-                    out.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
-                }
-                out.put_fact(auth::F_EXPIRES_AT_S, identity.expires_at)?;
+                verdict_answer(out, &identity)?;
                 Ok(())
             }
             Verdict::NotMine(why) => {
@@ -300,11 +341,11 @@ impl Auth for Oidc {
 
     async fn login(&self, h: &'static Host, step: u32, input: ChainBytes) -> Result<Reply, Fail> {
         let step = input.with(|bytes| login::Step::parse(step, bytes))?;
-        login::login(&HostIo::new(h), &self.provider, step).await
+        login::login(&HostIo(h), &self.provider, step).await
     }
 
     async fn refresh(&self, h: &'static Host) -> Result<Reply, Fail> {
-        self.refreshed(&HostIo::new(h)).await
+        self.refreshed(&HostIo(h)).await
     }
 }
 

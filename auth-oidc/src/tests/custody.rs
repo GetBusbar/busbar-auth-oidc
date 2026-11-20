@@ -82,17 +82,24 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
         fn now_s(&self) -> u64 {
             NOW
         }
+        fn random_into(&self, buf: &mut [u8]) -> Result<(), CryptoErr> {
+            self.inner.random_into(buf)
+        }
+        fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec, CryptoErr> {
+            self.inner.digest(hash, data)
+        }
         async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
             self.inner.secret(handle).await
         }
         async fn call(&self, call: &Call<'_>) -> Result<Answer, NeedErr> {
             let _cancelled = Cancelled(&self.cancelled);
+            let verifier = format!("&code_verifier={RFC_VERIFIER}&");
             std::future::poll_fn(|_| {
                 assert!(call.body.ends_with(b"&client_secret=secret%20%26%20value"));
                 assert!(call
                     .body
-                    .windows(b"&code_verifier=the-verifier&".len())
-                    .any(|part| part == b"&code_verifier=the-verifier&"));
+                    .windows(verifier.len())
+                    .any(|part| part == verifier.as_bytes()));
                 self.entered.store(true, Ordering::SeqCst);
                 Poll::<Result<Answer, NeedErr>>::Pending
             })
@@ -110,7 +117,7 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
         cancelled: AtomicBool::new(false),
     };
     let p = provider(&format!(r#", "client_secret":{{"$secret":5}}{WIRED}"#));
-    let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER.as_bytes());
+    let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER);
     let step = login::Step::parse(auth::LOGIN_COMPLETE, &bytes).unwrap();
     let mut future = Box::pin(login::login(&host, &p, step));
     let mut context = Context::from_waker(Waker::noop());
@@ -128,7 +135,7 @@ fn invalid_secret_utf8_refuses_before_sending_a_form() {
     let mut host = Host::new();
     host.secret = Some(vec![0xff, b's', b'e', b'c', b'r', b'e', b't']);
     let p = provider(&format!(r#", "client_secret":{{"$secret":5}}{WIRED}"#));
-    let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER.as_bytes());
+    let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER);
     let failure = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail();
     assert_eq!(failure.status(), Status::FAILED);
     assert_eq!(failure.code(), failed::F_INTERNAL);
