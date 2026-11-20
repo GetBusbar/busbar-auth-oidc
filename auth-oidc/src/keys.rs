@@ -207,7 +207,7 @@ impl Provider {
     ///
     /// # Errors
     /// The request's `Fail`, or FAILED `F_PROTOCOL` for a document that is not a key set.
-    pub(crate) async fn refresh_keys<I: Io>(&self, io: &I) -> Result<usize, Fail> {
+    pub(crate) async fn refresh_keys<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let url = self.jwks_url(io).await?;
         let answer = self.get(io, &url, "key-set").await?;
         let parsed = JwkSet::parse(&answer.body)
@@ -222,9 +222,8 @@ impl Provider {
                 ),
             );
         }
-        let count = parsed.set.keys.len();
         self.hold_keys(parsed.set);
-        Ok(count)
+        Ok(())
     }
 
     /// One GET of a document the issuer serves: discovery or the key set (egress OPEN_WEB, the operator CA when the
@@ -242,6 +241,7 @@ impl Provider {
             body: &[],
             max_body: MAX_BODY,
             trust: self.cfg.trust(),
+            cert: None,
             egress: egress::OPEN_WEB,
         };
         let answer = io

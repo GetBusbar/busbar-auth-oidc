@@ -9,8 +9,9 @@
 //! admin scope. And it keeps no verdict cache: core owns it (IF §12.28), keyed on the credential bytes, and bounds
 //! it by the `F_EXPIRES_AT_S` this verdict states.
 
-use crate::credential_json::{text, Claims};
-use busbar_plugin_abi::secure::SecureVec;
+use std::fmt::{self, Write};
+
+use crate::credential_json::{Claims, Text};
 
 use crate::config::DEFAULT_ROLE_CLAIM;
 
@@ -45,16 +46,17 @@ pub(crate) fn clock_or_fail_closed(t: i64) -> i64 {
 
 /// A FAR-END string (a JWKS key's `kty`, a discovery document's `issuer`) or an ATTACKER one (a token's `alg`,
 /// `kid`, `iss`) as a log line repeats it: escaped and capped at [`UNTRUSTED_MAX`] characters, then `...`.
-pub(crate) fn untrusted(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    for c in chars.by_ref().take(UNTRUSTED_MAX) {
-        out.extend(c.escape_debug());
-    }
-    if chars.next().is_some() {
-        out.push('\u{2026}');
-    }
-    out
+pub(crate) fn untrusted(s: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        let mut chars = s.chars();
+        for c in chars.by_ref().take(UNTRUSTED_MAX) {
+            c.escape_debug().try_for_each(|e| f.write_char(e))?;
+        }
+        if chars.next().is_some() {
+            f.write_char('\u{2026}')?;
+        }
+        Ok(())
+    })
 }
 
 /// The identity a verified token comes to.
@@ -68,6 +70,10 @@ pub(crate) struct Identity {
     pub groups: Vec<String>,
     /// The token's `exp`, whole seconds since the epoch.
     pub expires_at: u64,
+    /// The one audience the token is bound to, when its `aud` names exactly one (a string, or a list of one): the
+    /// configured audience, which the `aud` rule proved it is. `None` for a token naming several: which of them a
+    /// route wants is core's to judge, so none is stated (E01 VF_AUDIENCE, phase 1).
+    pub audience: Option<String>,
     /// Whether the role claim held values that are not strings (ignored, and worth a log line).
     pub unreadable_groups: bool,
 }
@@ -78,21 +84,17 @@ pub(crate) enum Rejection {
     /// The token has expired (`exp` is past, beyond the skew).
     Expired,
     /// Any other claim failure, as the words a log line gives it.
-    Claims(String),
+    Claims(&'static str),
 }
 
 impl Rejection {
     /// The words for a log line.
-    pub(crate) fn words(&self) -> &str {
+    pub(crate) fn words(&self) -> &'static str {
         match self {
             Rejection::Expired => "token has expired",
             Rejection::Claims(why) => why,
         }
     }
-}
-
-fn claims_fail(why: impl Into<String>) -> Rejection {
-    Rejection::Claims(why.into())
 }
 
 /// The pure token VERIFIER: config-derived policy, with the current time passed to each check rather than held.
@@ -136,7 +138,8 @@ impl Verifier {
         &self.issuer
     }
 
-    /// Validate a decoded claims object (signature ALREADY verified) and build the [`Identity`].
+    /// Validate the claims of a token `judge` has taken this far (its `iss` IS [`Self::issuer`], its signature
+    /// verified, `now_unix` a clock reading that passed [`clock_or_fail_closed`]) and build the [`Identity`].
     ///
     /// # Errors
     /// [`Rejection::Expired`] for an `exp` in the past, [`Rejection::Claims`] for every other failure.
@@ -145,26 +148,15 @@ impl Verifier {
         claims: &impl Claims,
         now_unix: i64,
     ) -> Result<Identity, Rejection> {
-        if now_unix == i64::MAX {
-            return Err(claims_fail(CLOCK_UNREADABLE));
-        }
-        match claims.string("iss").as_deref().map(text) {
-            Some(iss) if iss == self.issuer => {}
-            Some(other) => {
-                return Err(claims_fail(format!(
-                    "token issuer '{}' does not match the configured issuer",
-                    untrusted(other)
-                )))
-            }
-            None => return Err(claims_fail("token has no 'iss' claim")),
-        }
-        self.check_audience(claims)?;
+        let single_audience = self.check_audience(claims)?;
         let exp = match claims.number("exp", f64::floor) {
             Some(exp) if exp.saturating_add(CLOCK_SKEW_SECS) > now_unix => exp,
             Some(_) => return Err(Rejection::Expired),
-            None if !claims.has("exp") => return Err(claims_fail("token has no 'exp' claim")),
+            None if !claims.has("exp") => {
+                return Err(Rejection::Claims("token has no 'exp' claim"))
+            }
             None => {
-                return Err(claims_fail(
+                return Err(Rejection::Claims(
                     "token has an 'exp' claim that is not a NumericDate",
                 ))
             }
@@ -172,11 +164,13 @@ impl Verifier {
         if claims.has("nbf") && !claims.is_null("nbf") {
             match claims.number("nbf", f64::ceil) {
                 Some(nbf) if nbf.saturating_sub(CLOCK_SKEW_SECS) > now_unix => {
-                    return Err(claims_fail("token is not yet valid (nbf in the future)"));
+                    return Err(Rejection::Claims(
+                        "token is not yet valid (nbf in the future)",
+                    ));
                 }
                 Some(_) => {}
                 None => {
-                    return Err(claims_fail(
+                    return Err(Rejection::Claims(
                         "token has an 'nbf' claim that is not a NumericDate; refusing to ignore a \
                          not-before constraint it cannot evaluate",
                     ));
@@ -184,7 +178,7 @@ impl Verifier {
             }
         }
         if self.role_claim == DEFAULT_ROLE_CLAIM && is_groups_overage(claims) {
-            return Err(claims_fail(
+            return Err(Rejection::Claims(
                 "token carries an Entra groups OVERAGE marker (_claim_names/_claim_sources): the user is \
                  in too many groups to fit the token, so the 'groups' claim was omitted. busbar does not \
                  call the Graph API to expand it. Switch this app to APP-ROLES and set role_claim: roles \
@@ -195,18 +189,16 @@ impl Verifier {
         let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
         let subject = non_empty_claim(claims.string("oid"))
             .or_else(|| non_empty_claim(claims.string("sub")))
-            .ok_or_else(|| {
-                claims_fail(
-                    "token has no non-empty 'oid' or 'sub' claim (both are absent or blank, so no \
-                     IMMUTABLE identifier is available); refusing to derive identity from a mutable claim \
-                     like preferred_username/upn/email or from an empty subject: this IdP is not OIDC \
-                     Core 1.0 compliant (sub is a REQUIRED, non-empty claim)",
-                )
-            })?;
+            .ok_or(Rejection::Claims(
+                "token has no non-empty 'oid' or 'sub' claim (both are absent or blank, so no \
+                 IMMUTABLE identifier is available); refusing to derive identity from a mutable claim \
+                 like preferred_username/upn/email or from an empty subject: this IdP is not OIDC \
+                 Core 1.0 compliant (sub is a REQUIRED, non-empty claim)",
+            ))?;
         let name = ["name", "preferred_username", "upn", "email"]
             .into_iter()
             .find_map(|k| claims.string(k))
-            .map(|value| text(&value).to_owned());
+            .map(|value| String::from(&*value));
         // Subjects are unique only inside their verified issuer. Base64url keeps the issuer's URL separators out of
         // the subject path; its alphabet excludes ':' so the issuer/subject boundary is unambiguous.
         let mut id = String::with_capacity(
@@ -215,39 +207,47 @@ impl Verifier {
         id.push_str(PRINCIPAL_PREFIX);
         id.push_str(&self.issuer_namespace);
         id.push(':');
-        id.push_str(text(&subject));
+        id.push_str(&subject);
         Ok(Identity {
             subject: id,
             name,
             groups,
             expires_at: u64::try_from(exp).unwrap_or(0),
+            // The token names exactly one audience and check_audience proved it is the configured one.
+            audience: single_audience.then(|| self.audience.clone()),
             unreadable_groups,
         })
     }
 
     /// The `aud` rule: a string equal to the audience, or a list of strings containing it (and, for an `id_token`,
-    /// no untrusted additional audience without an `azp` naming the trusted client).
-    fn check_audience(&self, claims: &impl Claims) -> Result<(), Rejection> {
+    /// no untrusted additional audience without an `azp` naming the trusted client). `Ok(true)` when the `aud`
+    /// names exactly one audience (a string, or a list of one), `Ok(false)` when it names several.
+    fn check_audience(&self, claims: &impl Claims) -> Result<bool, Rejection> {
         let trusted = self.audience.as_str();
-        let azp_owner = claims.string("azp");
-        let azp = azp_owner.as_deref().map(text);
-        let listed = if let Some(aud) = claims.string("aud") {
-            text(&aud) == trusted
-        } else if let Some(list) = claims.strings("aud") {
-            let strings_only = list.iter().all(Option::is_some);
-            let trusted_present = list.iter().any(|v| v.as_deref().map(text) == Some(trusted));
-            let untrusted_extra = list.iter().any(|v| v.as_deref().map(text) != Some(trusted));
-            strings_only
-                && trusted_present
-                && !(self.id_token && untrusted_extra && azp != Some(trusted))
+        let azp = claims.string("azp");
+        let azp = azp.as_deref();
+        let (listed, single) = if let Some(aud) = claims.string("aud") {
+            (&*aud == trusted, true)
         } else {
-            false
+            let (mut strings_only, mut trusted_present, mut untrusted_extra) = (true, false, false);
+            let mut count = 0_usize;
+            let list = claims.strings("aud", &mut |aud| {
+                count += 1;
+                strings_only &= aud.is_some();
+                trusted_present |= aud == Some(trusted);
+                untrusted_extra |= aud != Some(trusted);
+            });
+            let listed = list
+                && strings_only
+                && trusted_present
+                && !(self.id_token && untrusted_extra && azp != Some(trusted));
+            (listed, count == 1)
         };
         let ok = listed && !(self.id_token && claims.has("azp") && azp != Some(trusted));
         if ok {
-            return Ok(());
+            return Ok(single);
         }
-        Err(claims_fail(if self.id_token {
+        Err(Rejection::Claims(if self.id_token {
             "token audience does not match the configured client (or lists an untrusted additional \
              audience without an azp naming the trusted client)"
         } else {
@@ -263,8 +263,8 @@ fn is_groups_overage(claims: &impl Claims) -> bool {
 }
 
 /// The identity anchor must not be empty or whitespace-only.
-fn non_empty_claim(value: Option<SecureVec>) -> Option<SecureVec> {
-    value.filter(|value| !text(value).trim().is_empty())
+fn non_empty_claim(value: Option<Text<'_>>) -> Option<Text<'_>> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 /// Convert only verified identity facts to ordinary output strings. Non-string array members
@@ -274,20 +274,12 @@ fn string_list(claims: &impl Claims, key: &str) -> (Vec<String>, bool) {
         return (Vec::new(), false);
     }
     if let Some(value) = claims.string(key) {
-        return (vec![text(&value).to_owned()], false);
+        return (vec![String::from(&*value)], false);
     }
-    match claims.strings(key) {
-        Some(list) => {
-            let mut all_strings = true;
-            let mut out = Vec::with_capacity(list.len());
-            for item in list {
-                match item {
-                    Some(value) => out.push(text(&value).to_owned()),
-                    None => all_strings = false,
-                }
-            }
-            (out, !all_strings)
-        }
-        None => (Vec::new(), true),
-    }
+    let (mut out, mut unreadable) = (Vec::new(), false);
+    let list = claims.strings(key, &mut |item| match item {
+        Some(value) => out.push(value.to_owned()),
+        None => unreadable = true,
+    });
+    (out, unreadable || !list)
 }

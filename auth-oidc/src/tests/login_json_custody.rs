@@ -29,7 +29,7 @@ fn document(proof: &WipeProof, prefix: &[u8], suffix: &[u8], escaped: bool) -> S
     let target = &mut out[prefix.len()..prefix.len() + encoded_len];
     if escaped {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        for (byte, slot) in text.iter().zip(target.chunks_exact_mut(6)) {
+        for (byte, slot) in text.iter().zip(target.as_chunks_mut::<6>().0) {
             slot.copy_from_slice(&[
                 b'\\',
                 b'u',

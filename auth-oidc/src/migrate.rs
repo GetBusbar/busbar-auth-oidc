@@ -37,11 +37,11 @@ pub(crate) struct Settled {
 pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let value: Value =
         sonic_rs::from_slice(bag).map_err(|_| config_refusal("settings: must be a JSON object"))?;
-    let (config, report) = Config::read(&value)?;
-    let canonical = report.changed.then(|| config.canonical());
+    let (config, notes) = Config::read(&value)?;
+    let canonical = (!notes.is_empty()).then(|| config.canonical());
     Ok(Settled {
         config,
-        notes: report.notes,
+        notes,
         canonical,
     })
 }

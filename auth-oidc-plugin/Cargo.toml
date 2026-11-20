@@ -17,6 +17,14 @@ workspace = true
 # BUSBAR_PLUGIN_CDYLIB (IF §15.11).
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may export
+# it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or beside others,
+# must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by default; the
+# dropped-in artifact is the lib of this package built with `--features dropped-in` (CI's release cdylib step,
+# and the engine's scripts/test-libs.sh row).
+dropped-in = []
+
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-auth-oidc = { path = "../auth-oidc" }
