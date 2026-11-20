@@ -1461,10 +1461,11 @@ mod credential_json_contract;
 
 // -------------------------------------------------------------------------------------------- verdict facts (E01)
 
+/// The (key, value) facts and (key, text) text facts of a verify answer.
+type VerdictFacts = (Vec<(u32, u64)>, Vec<(u32, String)>);
+
 /// The FACT and FACT_TEXT records of a verify answer: (key, value) and (key, text).
-fn verdict_facts(
-    reply: &busbar_plugin_abi::records::Reply,
-) -> (Vec<(u32, u64)>, Vec<(u32, String)>) {
+fn verdict_facts(reply: &busbar_plugin_abi::records::Reply) -> VerdictFacts {
     let (mut facts, mut texts) = (Vec::new(), Vec::new());
     for rec in Records::new(reply.as_bytes()).filter_map(Result::ok) {
         if rec.tag == tag::FACT {
