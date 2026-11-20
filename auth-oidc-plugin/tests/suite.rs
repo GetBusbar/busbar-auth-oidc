@@ -164,11 +164,15 @@ fn settings_in_no_known_shape_are_refused() {
     }
 }
 
-/// E01 (1.6 names, phase 1): the image states its credential carriers by BOTH names until phase 2 retires
-/// D_CRED_HEADER (NEEDS AUTH-PLUGINS-SWITCH): `D_CARRIER`, which the loader reads as the instance's carriers, and
-/// `D_CRED_HEADER`, which an engine older than the cred_headers union still reads.
+/// The number of the auth describe item `D_CRED_HEADER`, retired in E01 phase 2 for `D_CARRIER`
+/// (docs/plugin-interface-1.6-growth.md, "Retired in phase 2 (auth)"); the number stays reserved, the name leaves.
+const RETIRED_D_CRED_HEADER: u16 = 0x0180;
+
+/// E01 (1.6 names): the image states its credential carriers as `D_CARRIER` only, never the retired
+/// `D_CRED_HEADER`. The loader reads the carriers' header fields as the instance's cred headers, so core's strip
+/// set and verdict cache key are unchanged.
 #[test]
-fn the_image_states_its_carriers_as_d_carrier_and_d_cred_header() {
+fn the_image_states_its_carriers_as_d_carrier_only() {
     let harness = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, needs())
         .expect("the image is admitted");
     let port = harness
@@ -200,11 +204,22 @@ fn the_image_states_its_carriers_as_d_carrier_and_d_cred_header() {
             .collect::<Vec<_>>(),
         "D_CARRIER: one header carrier per credential line, no proof flag"
     );
-    // D_CRED_HEADER is still stated: every carrier field is among the cred headers (the loader joins both names).
+    // The cred headers come from the D_CARRIER fields alone.
     let cred: Vec<&str> = port.cred_headers().iter().map(|h| &**h).collect();
     assert_eq!(
         cred,
         expected.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
         "the cred headers are exactly the carrier fields, once each"
+    );
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image's describe");
+    assert!(
+        described
+            .items
+            .iter()
+            .all(|(tag, _)| *tag != RETIRED_D_CRED_HEADER),
+        "the describe states no retired D_CRED_HEADER item"
     );
 }
