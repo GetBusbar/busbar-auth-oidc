@@ -16,7 +16,6 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::level;
-use busbar_plugin_abi::need::egress;
 use sonic_rs::{JsonValueTrait, Value};
 
 use crate::claims::untrusted;
@@ -226,8 +225,8 @@ impl Provider {
         Ok(())
     }
 
-    /// One GET of a document the issuer serves: discovery or the key set (egress OPEN_WEB, the operator CA when the
-    /// settings name one).
+    /// One GET of a document the issuer serves: discovery or the key set, in the issuer class (`Config::issuer_egress`:
+    /// OPEN_WEB with the public roots only, or DEFAULT carrying the operator CA when the settings name one).
     async fn get<I: Io>(
         &self,
         io: &I,
@@ -242,7 +241,7 @@ impl Provider {
             max_body: MAX_BODY,
             trust: self.cfg.trust(),
             cert: None,
-            egress: egress::OPEN_WEB,
+            egress: self.cfg.issuer_egress(),
         };
         let answer = io
             .call(&call)

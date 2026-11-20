@@ -1372,7 +1372,34 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
     );
     assert!(sent
         .iter()
-        .all(|s| s.method == "GET" && s.egress == egress::OPEN_WEB));
+        .all(|s| s.method == "GET" && s.egress == egress::OPEN_WEB && s.trust == 0));
+}
+
+#[test]
+fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
+    // Core's open-web class trusts the public roots only and denies a Need adding an anchor, so an operator CA
+    // must never ride OPEN_WEB: discovery and the key set go out in the default class, carrying the CA.
+    let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent
+        .iter()
+        .all(|s| s.method == "GET" && s.egress == egress::DEFAULT && s.trust == 7));
+    let with_ca = migrate::settle(
+        format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","ca_cert_pem":{{"$trust":7}}}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(with_ca.config.issuer_egress(), egress::DEFAULT);
+    let without =
+        migrate::settle(format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"}}"#).as_bytes())
+            .unwrap();
+    assert_eq!(without.config.issuer_egress(), egress::OPEN_WEB);
 }
 
 #[test]
