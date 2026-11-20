@@ -132,7 +132,8 @@ Endpoints (every URL the settings name, and the discovery document's) are declar
 through `check`, each with its scheme's TLS mode: discovery and the key set go out as FETCH
 Needs with the open-web egress class (public roots only), the token exchange with the default class.
 When `ca_cert_pem` is set, discovery and the key set go out in the default class too, carrying that CA:
-an operator CA names a destination of the operator's own, and the open-web class never trusts an added root. The plugin
+an operator CA names a destination of the operator's own, and the open-web class never trusts an added root
+(its private or loopback addresses are still reached only when `outbound.block_private_addresses` is false). The plugin
 has no plaintext, loopback or private-address rule of its own: whether a destination may be
 dialed is the host's destination guard's (`advanced.block_private_addresses` with
 `advanced.allow_destinations`, the one setting that governs every outbound connection: an IdP
