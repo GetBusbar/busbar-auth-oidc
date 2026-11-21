@@ -25,8 +25,8 @@
 //! **Core owns the rest** (IF §12.2, §12.28, §17 P r21 to r23): the verdict cache (this plugin holds none, and has no
 //! `verdicts` module), the redaction of secrets, the single-flight and rate limit of a refresh, the retry and the
 //! page a login outage shows. Discovery and the key set go out as FETCH Needs, egress OPEN_WEB (public roots only), or
-//! egress DEFAULT when an operator CA is set (the open-web class refuses an added anchor); the token call as a
-//! FETCH, egress DEFAULT. The plugin has no HTTP client, no TLS, no socket, no crypto and no plaintext or loopback
+//! egress DEFAULT when an operator CA is set (the open-web class refuses an added anchor; core trusts that CA
+//! alone); the token call as a FETCH, egress DEFAULT. The plugin has no HTTP client, no TLS, no socket, no crypto and no plaintext or loopback
 //! rule of its own (TRANSPORT-SECURITY-POLICY §5): `check` declares every URL the settings name through
 //! `Endpoints`, and the host's destination guard decides.
 //!

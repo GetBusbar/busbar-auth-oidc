@@ -105,9 +105,10 @@ impl Config {
     /// The egress class of the issuer's own documents (discovery and the key set). With no operator CA the issuer
     /// is a public destination: open web, the public roots only. An operator CA means the operator pinned a
     /// destination of their own (a private or internally-rooted IdP): the open-web class trusts the public roots
-    /// only and refuses an added anchor, so these Needs go out in the default class, the operator-destination class
-    /// that carries the instance's trust anchor. Its private and loopback addresses stay the host guard's: reached
-    /// only when `outbound.block_private_addresses` is false (core's PRIVATE_REFUSED_IN holds the default class).
+    /// only and refuses an added anchor, so these Needs go out in the default class carrying the instance's trust
+    /// anchor, which core makes the only root of the dial (never the public roots beside it). Its private and
+    /// loopback addresses stay the host guard's: reached only when `outbound.block_private_addresses` is false
+    /// (core's PRIVATE_REFUSED_IN holds the default class).
     pub(crate) fn issuer_egress(&self) -> u32 {
         if self.trust.is_some() {
             egress::DEFAULT

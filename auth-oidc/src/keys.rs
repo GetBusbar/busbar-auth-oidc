@@ -226,7 +226,8 @@ impl Provider {
     }
 
     /// One GET of a document the issuer serves: discovery or the key set, in the issuer class (`Config::issuer_egress`:
-    /// OPEN_WEB with the public roots only, or DEFAULT carrying the operator CA when the settings name one).
+    /// OPEN_WEB with the public roots only, or DEFAULT carrying the operator CA, its only root, when the settings
+    /// name one).
     async fn get<I: Io>(
         &self,
         io: &I,
