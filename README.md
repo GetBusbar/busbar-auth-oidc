@@ -121,7 +121,7 @@ fetched again on every `refresh`; the previous one serves if that fetch fails.
 | `jwks_url` | no | discovered from `issuer` | The IdP's JWKS endpoint (an http(s) URL; whether plaintext may be dialed is the host's destination guard's). When omitted, resolved at `open` via OIDC discovery (`<issuer>/.well-known/openid-configuration`); a discovery failure refuses the boot. |
 | `role_claim` | no | `groups` | The claim mapped onto the resulting identity's groups; set `roles` to use Entra app-roles instead. |
 | `jwks_ttl_secs` | no | `3600` | How long the key set is held before `refresh` runs again (stated to core as `F_NEXT_REFRESH_S`). A key the set does not name is refreshed at once whatever this says. |
-| `ca_cert_pem` | no | — | An extra root CA, bound by core as a trust anchor (`{"$trust": n}`) and lent to every request the plugin sends, in addition to the policy roots. |
+| `ca_cert_pem` | no | — | The issuer's own root CA, bound by core as a trust anchor (`{"$trust": n}`) and lent to every request the plugin sends. It pins the issuer: core trusts that CA alone for those requests, never the public roots or the other policy roots beside it. |
 | `client_id` | no | `audience` | The OAuth `client_id` presented on the browser-login authorize URL and token exchange; the login's `id_token` must name it in `aud` (and in `azp` when it carries one, OIDC Core §3.1.3.7). |
 | `client_secret` | no | — | A SECRET REFERENCE bound by core (`{"$secret": n}`, from the browser login's `client_secret`), never the secret itself: the plugin reads it through the SECRET Need at the one login step that sends it (the token exchange's form body) and wipes it after. Absent for a public client. |
 | `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. A blank entry is refused at load. Entra ID needs `profile` here: it puts `oid` in an id_token only then, and its `sub` is pairwise per application, so without it login identities would not match bearer identities (`oid`). |
@@ -130,7 +130,11 @@ fetched again on every `refresh`; the previous one serves if that fetch fails.
 
 Endpoints (every URL the settings name, and the discovery document's) are declared to core
 through `check`, each with its scheme's TLS mode: discovery and the key set go out as FETCH
-Needs with the open-web egress class, the token exchange with the default class. The plugin
+Needs with the open-web egress class (public roots only), the token exchange with the default class.
+When `ca_cert_pem` is set, the issuer is a pinned destination of the operator's own: discovery and the key set go
+out in the default class too, carrying that CA, and core trusts that CA alone for them (never the public roots); its
+private or loopback addresses are still reached only when `outbound.block_private_addresses` is false. The open-web
+class never trusts an added root. The plugin
 has no plaintext, loopback or private-address rule of its own: whether a destination may be
 dialed is the host's destination guard's (`advanced.block_private_addresses` with
 `advanced.allow_destinations`, the one setting that governs every outbound connection: an IdP

@@ -13,7 +13,7 @@
 //! Every refusal is `R_CONFIG`, names the key and never echoes a value.
 
 use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::need::{SecretHandle, TrustHandle};
+use busbar_plugin_abi::need::{egress, SecretHandle, TrustHandle};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 /// The default role/group claim name: the token claim read into the identity's groups when the operator does not
@@ -100,6 +100,21 @@ impl Config {
     /// The operator CA as the `trust` of a Need (`TrustHandle::NONE` = the policy roots only).
     pub(crate) fn trust(&self) -> TrustHandle {
         self.trust.map_or(TrustHandle::NONE, TrustHandle)
+    }
+
+    /// The egress class of the issuer's own documents (discovery and the key set). With no operator CA the issuer
+    /// is a public destination: open web, the public roots only. An operator CA means the operator pinned a
+    /// destination of their own (a private or internally-rooted IdP): the open-web class trusts the public roots
+    /// only and refuses an added anchor, so these Needs go out in the default class carrying the instance's trust
+    /// anchor, which core makes the only root of the dial (never the public roots beside it). Its private and
+    /// loopback addresses stay the host guard's: reached only when `outbound.block_private_addresses` is false
+    /// (core's PRIVATE_REFUSED_IN holds the default class).
+    pub(crate) fn issuer_egress(&self) -> u32 {
+        if self.trust.is_some() {
+            egress::DEFAULT
+        } else {
+            egress::OPEN_WEB
+        }
     }
 
     /// The client secret's handle, when configured.

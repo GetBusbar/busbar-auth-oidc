@@ -1372,7 +1372,36 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
     );
     assert!(sent
         .iter()
-        .all(|s| s.method == "GET" && s.egress == egress::OPEN_WEB));
+        .all(|s| s.method == "GET" && s.egress == egress::OPEN_WEB && s.trust == 0));
+}
+
+#[test]
+fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
+    // Rule 37: an issuer with ca_cert_pem is a pinned destination. Core's open-web class trusts the public roots only
+    // and denies a Need adding an anchor, so an operator CA must never ride OPEN_WEB: discovery and the key set go
+    // out in the default class carrying the CA, which core makes the dial's only root (busbar-core-connector
+    // tls::store a_need_carrying_its_own_ca_trusts_that_ca_alone); without a CA they stay open web, trust 0.
+    let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent
+        .iter()
+        .all(|s| s.method == "GET" && s.egress == egress::DEFAULT && s.trust == 7));
+    let with_ca = migrate::settle(
+        format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","ca_cert_pem":{{"$trust":7}}}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(with_ca.config.issuer_egress(), egress::DEFAULT);
+    let without =
+        migrate::settle(format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"}}"#).as_bytes())
+            .unwrap();
+    assert_eq!(without.config.issuer_egress(), egress::OPEN_WEB);
 }
 
 #[test]
@@ -1434,10 +1463,11 @@ mod credential_json_contract;
 
 // -------------------------------------------------------------------------------------------- verdict facts (E01)
 
+/// The (key, value) facts and (key, text) text facts of a verify answer.
+type VerdictFacts = (Vec<(u32, u64)>, Vec<(u32, String)>);
+
 /// The FACT and FACT_TEXT records of a verify answer: (key, value) and (key, text).
-fn verdict_facts(
-    reply: &busbar_plugin_abi::records::Reply,
-) -> (Vec<(u32, u64)>, Vec<(u32, String)>) {
+fn verdict_facts(reply: &busbar_plugin_abi::records::Reply) -> VerdictFacts {
     let (mut facts, mut texts) = (Vec::new(), Vec::new());
     for rec in Records::new(reply.as_bytes()).filter_map(Result::ok) {
         if rec.tag == tag::FACT {

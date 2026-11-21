@@ -24,8 +24,9 @@
 //!
 //! **Core owns the rest** (IF §12.2, §12.28, §17 P r21 to r23): the verdict cache (this plugin holds none, and has no
 //! `verdicts` module), the redaction of secrets, the single-flight and rate limit of a refresh, the retry and the
-//! page a login outage shows. Discovery and the key set go out as FETCH Needs, egress OPEN_WEB; the token call as a
-//! FETCH, egress DEFAULT. The plugin has no HTTP client, no TLS, no socket, no crypto and no plaintext or loopback
+//! page a login outage shows. Discovery and the key set go out as FETCH Needs, egress OPEN_WEB (public roots only), or
+//! egress DEFAULT when an operator CA is set (the open-web class refuses an added anchor; core trusts that CA
+//! alone); the token call as a FETCH, egress DEFAULT. The plugin has no HTTP client, no TLS, no socket, no crypto and no plaintext or loopback
 //! rule of its own (TRANSPORT-SECURITY-POLICY §5): `check` declares every URL the settings name through
 //! `Endpoints`, and the host's destination guard decides.
 //!
@@ -183,10 +184,10 @@ impl Open for Oidc {
         let settled = migrate::settle(config)?;
         let cfg = &settled.config;
         if cfg.needs_discovery() {
-            ends.fetch(&cfg.discovery_url(), egress::OPEN_WEB);
+            ends.fetch(&cfg.discovery_url(), cfg.issuer_egress());
         }
         if let Some(url) = &cfg.jwks_url {
-            ends.fetch(url, egress::OPEN_WEB);
+            ends.fetch(url, cfg.issuer_egress());
         }
         if let Some(url) = &cfg.token_endpoint {
             ends.fetch(url, egress::DEFAULT);
