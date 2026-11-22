@@ -65,8 +65,8 @@ test-only-features = []
 [workspace.dependencies]
 # MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-abi is the only busbar dependency, busbar-plugin-test
 # the only busbar dev-dependency. Pinned to core dev (the `.busbar-ref` revision).
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "c5fdd6fc316b406f572103904686b749757fb890" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "c5fdd6fc316b406f572103904686b749757fb890" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "39eae771cb81d59c7dbf1770d479a3fac61e688d" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "39eae771cb81d59c7dbf1770d479a3fac61e688d" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -166,7 +166,7 @@ ulid = "1"
 
 [patch.'https://github.com/GetBusbar/busbar']
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "c5fdd6fc316b406f572103904686b749757fb890", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "39eae771cb81d59c7dbf1770d479a3fac61e688d", version = "=1.6.0" }
 
 # busbar-contract's YAML options (null_scalars_as_text, lowercase_radix_prefixes_only,
 # bom_inside_document_as_content) exist only in core's serde-saphyr/granit-parser forks, and a
