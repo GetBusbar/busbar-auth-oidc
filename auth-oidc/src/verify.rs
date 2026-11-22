@@ -52,8 +52,8 @@ fn rejected(why: impl Into<String>) -> Verdict {
 /// Judge `token` at `now_s` against `keys`, under `verifier`'s policy.
 ///
 /// # Errors
-/// FAILED `F_UNAVAILABLE` when the clock cannot be trusted or no key set has been fetched yet (an outage, never
-/// a verdict on the token), and the host's crypto failure.
+/// FAILED `F_UNAVAILABLE` when the clock cannot be trusted (an outage, never a verdict on the token), and the host's
+/// crypto failure. No key set held is [`Verdict::KeysStale`]: the host fetches one.
 pub(crate) fn judge<C: Crypto + ?Sized>(
     crypto: &C,
     keys: Option<&JwkSet>,
@@ -97,11 +97,9 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         Ok(parts) => parts,
         Err(why) => return Ok(rejected(format!("the token is malformed: {why}"))),
     };
+    // No key set held: the host must fetch one (KEYS_STALE), not an outage.
     let Some(keys) = keys else {
-        return Err(Fail::failed_because(
-            failed::F_UNAVAILABLE,
-            "the provider's key set has not been fetched yet; the token cannot be judged",
-        ));
+        return Ok(Verdict::KeysStale);
     };
     let alg = text(&parts.header.alg);
     if alg != ALG_RS256 && alg != ALG_ES256 {
