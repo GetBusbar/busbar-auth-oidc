@@ -542,12 +542,12 @@ fn an_expired_token_is_refused_expired_and_a_wrong_claim_is_a_bad_credential() {
 }
 
 #[test]
-fn an_unknown_key_id_is_keys_stale_and_no_key_set_at_all_is_an_outage() {
+fn an_unknown_key_id_and_no_key_set_at_all_are_both_keys_stale() {
     let unknown = jwt(r#"{"alg":"RS256","kid":"k9"}"#, &claims(""), GOOD_SIG);
     assert_eq!(judged(&unknown).unwrap(), Verdict::KeysStale);
-    let fail = judge(&Host::new(), None, &bearer(), &good_token(""), NOW).expect_err("an outage");
-    assert_eq!(fail.status(), Status::FAILED);
-    assert_eq!(fail.code(), failed::F_UNAVAILABLE);
+    // LAND-OK: EXPECTED-VALUE no_key_set abi auth.rs KEYS_STALE: keys not held => KEYS_STALE, so the host refreshes
+    let none = judge(&Host::new(), None, &bearer(), &good_token(""), NOW);
+    assert_eq!(none.unwrap(), Verdict::KeysStale);
 }
 
 #[test]
