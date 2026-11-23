@@ -27,7 +27,7 @@ use sonic_rs::Value;
 
 use crate::claims::{clock_or_fail_closed, Rejection, Verifier, CLOCK_SANITY_FLOOR_UNIX};
 use crate::config::Config;
-use crate::http::errors;
+use crate::http::{errors, retry_after_at};
 use crate::io::{Answer, Call, Crypto, Io};
 use crate::jwks::JwkSet;
 use crate::jwt::ALG_RS256;
@@ -1320,6 +1320,72 @@ fn complete_classifies_callback_errors_without_exchanging_a_code() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn retry_after_accepts_http_dates_and_rejects_malformed_dates() {
+    // 1994-11-06 08:49:37 UTC.
+    let date_s = 784_111_777;
+    for date in [
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+    ] {
+        assert_eq!(
+            retry_after_at(date.as_bytes(), date_s - 90),
+            Some(90),
+            "{date}"
+        );
+        assert_eq!(
+            retry_after_at(date.as_bytes(), date_s + 5),
+            Some(0),
+            "{date}"
+        );
+    }
+    for date in [
+        "Thu, 31 Nov 1994 08:49:37 GMT",
+        "Mon, 29 Feb 2021 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 GMT trailing",
+    ] {
+        assert_eq!(retry_after_at(date.as_bytes(), date_s), None, "{date}");
+    }
+}
+
+#[test]
+fn retry_after_rejects_a_missing_rfc850_separator() {
+    assert_eq!(
+        retry_after_at(b"Sunday, 06-Nov-94_08:49:37 GMT", 784_111_777),
+        None
+    );
+}
+
+#[test]
+fn retry_after_places_an_rfc850_year_using_the_callers_clock() {
+    let start_of_2026 = 1_767_225_600;
+    let start_of_2076 = 3_345_062_400;
+    // One second before the 50-year boundary, "76" must refer to 1976.
+    assert_eq!(
+        retry_after_at(b"Thursday, 01-Jan-76 00:00:00 GMT", start_of_2026 - 1),
+        Some(0)
+    );
+    // At exactly 50 years ahead, "76" refers to 2076.
+    assert_eq!(
+        retry_after_at(b"Wednesday, 01-Jan-76 00:00:00 GMT", start_of_2026),
+        Some(start_of_2076 - start_of_2026)
+    );
+}
+
+#[test]
+fn retry_after_accepts_a_leap_second() {
+    assert_eq!(
+        retry_after_at(b"Sat, 31 Dec 2016 23:59:60 GMT", 1_483_228_799),
+        Some(1)
+    );
+}
+
+#[test]
+fn retry_after_clamps_valid_pre_epoch_dates_to_zero() {
+    assert_eq!(retry_after_at(b"Wed, 31 Dec 1969 23:59:59 GMT", 0), Some(0));
 }
 
 #[test]

@@ -13,6 +13,10 @@ use std::sync::{Mutex, PoisonError};
 use busbar_plugin_abi::fail::{fact, failed, Fail};
 use busbar_plugin_abi::host::level;
 use busbar_plugin_abi::need::need::NeedErr;
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
+use time::parsing::Parsed;
+use time::{Date, Month, Time, UtcDateTime};
 
 use crate::io::{Answer, Io};
 
@@ -105,58 +109,76 @@ fn named(answer: &Answer, code: Option<&str>) -> String {
 }
 
 /// A `Retry-After` header (RFC 9110 §10.2.3) as seconds from `now_s`: `delay-seconds` as stated, or the
-/// IMF-fixdate's distance from now.
+/// HTTP date's distance from now, floored at zero.
 pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
     let text = std::str::from_utf8(value).ok()?.trim();
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(text.parse().unwrap_or(u64::MAX));
     }
-    http_date(text).map(|at| at.saturating_sub(now_s))
+    let at = http_date(text, now_s)?;
+    Some(u64::try_from(at).unwrap_or(0).saturating_sub(now_s))
 }
 
-/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds.
-fn http_date(text: &str) -> Option<u64> {
-    let mut parts = text.split_whitespace();
-    let _weekday = parts.next()?;
-    let day: u64 = parts.next()?.parse().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
+/// The three HTTP date forms in RFC 9110 §5.6.7, as Unix seconds.
+fn http_date(text: &str, now_s: u64) -> Option<i64> {
+    // The fixed widths keep the four-digit year unsigned.
+    let format: &[BorrowedFormatItem<'_>] = match text.as_bytes() {
+        [_, _, _, b',', ..] if text.len() == 29 => format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+        ),
+        [_, _, _, b' ', ..] if text.len() == 24 => format_description!(
+            "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]"
+        ),
+        _ => format_description!(
+            "[weekday repr:long], [day]-[month repr:short]-[year repr:last_two] [hour]:[minute]:[second] GMT"
+        ),
     };
-    let year: u64 = parts.next()?.parse().ok()?;
-    let mut clock = parts.next()?.split(':');
-    let hour: u64 = clock.next()?.parse().ok()?;
-    let minute: u64 = clock.next()?.parse().ok()?;
-    let second: u64 = clock.next()?.parse().ok()?;
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
-    {
+    let mut parsed = Parsed::new();
+    if !parsed.parse_items(text.as_bytes(), format).ok()?.is_empty() {
         return None;
     }
-    Some(days_from_civil(year, month, day)? * 86_400 + hour * 3_600 + minute * 60 + second)
+
+    let month = parsed.month()?;
+    let day = parsed.day()?.get();
+    let (hour, minute, second) = (parsed.hour_24()?, parsed.minute()?, parsed.second()?);
+    let year = match parsed.year() {
+        Some(year) => year,
+        None => rfc850_year(
+            parsed.year_last_two()?,
+            month,
+            day,
+            (hour, minute, second),
+            now_s,
+        ),
+    };
+    if year < 1900 {
+        return None;
+    }
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    if date.weekday() != parsed.weekday()? {
+        return None;
+    }
+
+    let leap_second = second == 60;
+    if leap_second && (hour != 23 || minute != 59 || day != month.length(year)) {
+        return None;
+    }
+    // Map a leap second to the first Unix second of the following day.
+    let time = Time::from_hms(hour, minute, if leap_second { 59 } else { second }).ok()?;
+    Some(UtcDateTime::new(date, time).unix_timestamp() + i64::from(leap_second))
 }
 
-/// Days from 1970-01-01 to the civil date (proleptic Gregorian), `None` before 1970.
-fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
-    let y = if month <= 2 {
-        year.checked_sub(1)?
+fn rfc850_year(last_two: u8, month: Month, day: u8, hms: (u8, u8, u8), now_s: u64) -> i32 {
+    let now = UtcDateTime::from_unix_timestamp(i64::try_from(now_s).unwrap_or(i64::MAX))
+        .unwrap_or(UtcDateTime::MAX);
+    let (this_year, this_month, this_day) = now.to_calendar_date();
+    let cutoff_year = this_year + 50;
+    let latest_year = cutoff_year.min(9999);
+    let year = latest_year - (latest_year - i32::from(last_two)).rem_euclid(100);
+    // RFC 850 uses the past century only when the timestamp is more than 50 years ahead.
+    if year == cutoff_year && (month, day, hms) > (this_month, this_day, now.as_hms()) {
+        year - 100
     } else {
         year
-    };
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146_097 + doe).checked_sub(719_468)
+    }
 }
