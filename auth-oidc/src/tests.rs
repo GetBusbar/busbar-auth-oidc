@@ -1199,6 +1199,39 @@ fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_
 }
 
 #[test]
+fn complete_classifies_callback_errors_without_exchanging_a_code() {
+    let p = provider(WIRED);
+    for (error, status, code) in [
+        ("server_error", Status::FAILED, failed::F_UPSTREAM),
+        (
+            "temporarily_unavailable",
+            Status::FAILED,
+            failed::F_UPSTREAM,
+        ),
+        ("access_denied", Status::REFUSED, refused::R_DENIED),
+        ("application_error", Status::REFUSED, refused::R_DENIED),
+    ] {
+        let host = Host::new();
+        let query = format!("error={error}");
+        let fail = run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(query.as_bytes(), b"nonce-1", ISSUER),
+        )
+        .unwrap_fail();
+        assert_eq!((fail.status(), fail.code()), (status, code), "{error}");
+        assert!(!fail.text().contains(error), "{error}");
+        assert!(host.sent().is_empty(), "{error}");
+        assert_eq!(
+            host.logs().iter().any(|line| line.contains(error)),
+            error != "application_error",
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
     let p = provider(WIRED);
     let host = Host::new();

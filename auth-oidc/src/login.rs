@@ -37,11 +37,31 @@ use busbar_plugin_abi::secure::SecureVec;
 
 use crate::claims::Verifier;
 use crate::form::{query_value, Form};
-use crate::http::{outage, plain_word, FORM_HEADERS, MAX_BODY};
+use crate::http::{outage, FORM_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
 use crate::jwt;
 use crate::keys::Provider;
 use crate::verify::{judge, Verdict};
+
+/// Authorization callback error codes safe to name in logs (RFC 6749 §4.1.2.1 and OIDC Core §3.1.2.6).
+const CALLBACK_ERRORS: &[&str] = &[
+    "invalid_request",
+    "unauthorized_client",
+    "access_denied",
+    "unsupported_response_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "interaction_required",
+    "login_required",
+    "account_selection_required",
+    "consent_required",
+    "invalid_request_uri",
+    "invalid_request_object",
+    "request_not_supported",
+    "request_uri_not_supported",
+    "registration_not_supported",
+];
 
 /// The RFC 6749 §5.2 error codes a token endpoint answers a refused exchange with.
 const OAUTH_ERRORS: &[&str] = &[
@@ -331,20 +351,31 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     let query =
         std::str::from_utf8(query).map_err(|_| invalid("the callback query is not UTF-8"))?;
     if let Some(error) = query_value(query, "error") {
-        // The provider declined the user (access_denied, login_required, ...): not an outage.
-        let word = std::str::from_utf8(&error)
-            .ok()
-            .filter(|word| plain_word(word))
-            .unwrap_or("?");
+        let code = CALLBACK_ERRORS
+            .iter()
+            .copied()
+            .find(|code| code.as_bytes() == error.as_slice())
+            .unwrap_or("an unrecognized error");
+        let (log_level, failure) = if matches!(code, "server_error" | "temporarily_unavailable") {
+            (
+                level::WARN,
+                Fail::failed_because(
+                    failed::F_UPSTREAM,
+                    "the authorization endpoint is unavailable",
+                ),
+            )
+        } else {
+            (
+                level::INFO,
+                Fail::refused_because(refused::R_DENIED, "the provider declined the login"),
+            )
+        };
         io.log(
-            level::INFO,
+            log_level,
             0,
-            &format!("the provider answered the callback with error {word}; login declined"),
+            &format!("the authorization endpoint reported {code}"),
         );
-        return Err(Fail::refused_because(
-            refused::R_DENIED,
-            "the provider declined the login",
-        ));
+        return Err(failure);
     }
     let (Some(code), Some(redirect_uri)) = (
         query_value(query, "code").filter(|c| !c.is_empty()),

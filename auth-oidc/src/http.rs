@@ -111,21 +111,12 @@ pub(crate) fn outage(what: &str, answer: &Answer, code: Option<&str>, now_s: u64
     fail
 }
 
-/// The status (and the error code, when it is a plain word) as a Fail text names them.
+/// The status and any supplied error code as a Fail text names them.
 fn named(answer: &Answer, code: Option<&str>) -> String {
     match code {
         Some(c) => format!("status {}, error {c}", answer.status),
         None => format!("status {}", answer.status),
     }
-}
-
-/// Whether `code` is a short plain word (an RFC 6749 error code), safe to put in a Fail text or a log line.
-pub(crate) fn plain_word(code: &str) -> bool {
-    !code.is_empty()
-        && code.len() <= 64
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// A `Retry-After` header (RFC 9110 §10.2.3) as seconds from `now_s`: `delay-seconds` as stated, or the
