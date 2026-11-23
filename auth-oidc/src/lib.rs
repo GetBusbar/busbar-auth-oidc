@@ -20,15 +20,17 @@
 //!   `exp`); this plugin names no cache time, so core's default applies, bounded by that expiry.
 //! * `login` (async, `FB_LOGIN_REDIRECT`): BEGIN answers the authorize URL, COMPLETE the token exchange and the
 //!   verified `id_token`'s identity (module `login`).
-//! * `refresh` (async): re-fetch the discovery document and the key set, and state `F_NEXT_REFRESH_S`.
+//! * `refresh` (async): re-fetch discovery when a setting omits an endpoint, re-fetch the key set, and state
+//!   `F_NEXT_REFRESH_S`.
 //!
 //! **Core owns the rest** (IF §12.2, §12.28, §17 P r21 to r23): the verdict cache (this plugin holds none, and has no
 //! `verdicts` module), the redaction of secrets, the single-flight and rate limit of a refresh, the retry and the
 //! page a login outage shows. Discovery and the key set go out as FETCH Needs, egress OPEN_WEB (public roots only), or
 //! egress DEFAULT when an operator CA is set (the open-web class refuses an added anchor; core trusts that CA
-//! alone); the token call as a FETCH, egress DEFAULT. The plugin has no HTTP client, no TLS, no socket, no crypto and no plaintext or loopback
-//! rule of its own (TRANSPORT-SECURITY-POLICY §5): `check` declares every URL the settings name through
-//! `Endpoints`, and the host's destination guard decides.
+//! alone). The token call uses FETCH with egress DEFAULT. The host supplies HTTP and cryptography and enforces
+//! destination policy (TRANSPORT-SECURITY-POLICY §5). Through `Endpoints`, `check` declares the discovery URL when
+//! needed and the JWKS and token URLs when configured. The authorization URL goes to the browser as a redirect,
+//! and the host checks URLs learned from discovery at fetch time.
 //!
 //! ## `open` is the migration
 //!
