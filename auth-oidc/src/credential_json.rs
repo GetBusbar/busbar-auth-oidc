@@ -154,6 +154,7 @@ pub(crate) trait Claims {
     fn has(&self, key: &str) -> bool;
     fn is_null(&self, key: &str) -> bool;
     fn is_true(&self, key: &str) -> bool;
+    fn is_number(&self, key: &str) -> bool;
     fn string(&self, key: &str) -> Option<Text<'_>>;
     /// [`each_string`] over the array at `key`; `false` when `key` is absent or not an array.
     fn strings(&self, key: &str, each: &mut dyn FnMut(Option<&str>)) -> bool;
@@ -170,6 +171,9 @@ impl Claims for Fields<'_> {
     }
     fn is_true(&self, key: &str) -> bool {
         self.get(key).is_some_and(|v| v.as_json() == "true")
+    }
+    fn is_number(&self, key: &str) -> bool {
+        self.get(key).is_some_and(|v| v.kind() == JsonType::Number)
     }
     fn string(&self, key: &str) -> Option<Text<'_>> {
         string(self.get(key)?)
@@ -224,6 +228,10 @@ impl Claims for sonic_rs::Value {
     fn is_true(&self, key: &str) -> bool {
         use sonic_rs::JsonValueTrait;
         self.get(key).and_then(JsonValueTrait::as_bool) == Some(true)
+    }
+    fn is_number(&self, key: &str) -> bool {
+        use sonic_rs::JsonValueTrait;
+        self.get(key).is_some_and(JsonValueTrait::is_number)
     }
     fn string(&self, key: &str) -> Option<Text<'_>> {
         use sonic_rs::JsonValueTrait;

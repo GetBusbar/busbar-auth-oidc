@@ -104,9 +104,7 @@ pub(crate) struct Verifier {
     issuer_namespace: String,
     audience: String,
     role_claim: String,
-    /// Whether this verifier judges a browser-login `id_token` (OIDC Core 1.0 §3.1.3.7's authorized-party rules
-    /// against `audience`, the client id) rather than a bearer access token (RFC 9068 §4: `aud` contains the
-    /// resource audience, no `azp` rule).
+    /// Whether to enforce the browser-login ID token requirements (OIDC Core 1.0 §§2 and 3.1.3.7).
     id_token: bool,
 }
 
@@ -124,8 +122,8 @@ impl Verifier {
         }
     }
 
-    /// The browser-login `id_token` verifier: as [`Self::new`] with the OAuth `client_id` as the audience, plus OIDC
-    /// Core 1.0 §3.1.3.7's authorized-party rules against it.
+    /// The browser-login `id_token` verifier requires `iat` and `sub` and trusts only the OAuth `client_id` in
+    /// `aud` and `azp`.
     pub(crate) fn for_id_token(issuer: &str, client_id: &str, role_claim: &str) -> Self {
         Self {
             id_token: true,
@@ -177,6 +175,21 @@ impl Verifier {
                 }
             }
         }
+        if self.id_token && !claims.is_number("iat") {
+            return Err(Rejection::Claims("ID token requires a numeric 'iat' claim"));
+        }
+        let sub = || non_empty_claim(claims.string("sub"));
+        let id_token_sub = if self.id_token {
+            Some(
+                sub()
+                    .filter(|value| value.is_ascii() && value.len() <= 255)
+                    .ok_or(Rejection::Claims(
+                        "ID token requires a nonblank ASCII 'sub' claim of at most 255 characters",
+                    ))?,
+            )
+        } else {
+            None
+        };
         if self.role_claim == DEFAULT_ROLE_CLAIM && is_groups_overage(claims) {
             return Err(Rejection::Claims(
                 "token carries an Entra groups OVERAGE marker (_claim_names.groups or hasgroups): the user is \
@@ -188,7 +201,8 @@ impl Verifier {
         }
         let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
         let subject = non_empty_claim(claims.string("oid"))
-            .or_else(|| non_empty_claim(claims.string("sub")))
+            .or(id_token_sub)
+            .or_else(sub)
             .ok_or(Rejection::Claims(
                 "token has no non-empty 'oid' or 'sub' claim (both are absent or blank, so no \
                  IMMUTABLE identifier is available); refusing to derive identity from a mutable claim \
@@ -219,13 +233,10 @@ impl Verifier {
         })
     }
 
-    /// The `aud` rule: a string equal to the audience, or a list of strings containing it (and, for an `id_token`,
-    /// no untrusted additional audience without an `azp` naming the trusted client). `Ok(true)` when the `aud`
-    /// names exactly one audience (a string, or a list of one), `Ok(false)` when it names several.
+    /// The `aud` rule: a string equal to the configured audience or a list of strings containing it. An ID token
+    /// can list only the configured client ID. `Ok(true)` for a string or a list of one, `Ok(false)` for a longer list.
     fn check_audience(&self, claims: &impl Claims) -> Result<bool, Rejection> {
         let trusted = self.audience.as_str();
-        let azp = claims.string("azp");
-        let azp = azp.as_deref();
         let (listed, single) = if let Some(aud) = claims.string("aud") {
             (&*aud == trusted, true)
         } else {
@@ -237,22 +248,23 @@ impl Verifier {
                 trusted_present |= aud == Some(trusted);
                 untrusted_extra |= aud != Some(trusted);
             });
-            let listed = list
-                && strings_only
-                && trusted_present
-                && !(self.id_token && untrusted_extra && azp != Some(trusted));
+            let listed =
+                list && strings_only && trusted_present && !(self.id_token && untrusted_extra);
             (listed, count == 1)
         };
-        let ok = listed && !(self.id_token && claims.has("azp") && azp != Some(trusted));
-        if ok {
-            return Ok(single);
+        if !listed {
+            return Err(Rejection::Claims(if self.id_token {
+                "ID token 'aud' must contain only the configured client ID"
+            } else {
+                "token audience does not contain the configured audience"
+            }));
         }
-        Err(Rejection::Claims(if self.id_token {
-            "token audience does not match the configured client (or lists an untrusted additional \
-             audience without an azp naming the trusted client)"
-        } else {
-            "token audience does not contain the configured audience"
-        }))
+        if self.id_token && claims.has("azp") && claims.string("azp").as_deref() != Some(trusted) {
+            return Err(Rejection::Claims(
+                "ID token 'azp' must match the configured client ID",
+            ));
+        }
+        Ok(single)
     }
 }
 

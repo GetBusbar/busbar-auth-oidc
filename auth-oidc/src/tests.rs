@@ -340,7 +340,7 @@ fn a_token_for_this_issuer_and_audience_is_an_identity_with_its_expiry() {
 }
 
 #[test]
-fn the_audience_must_be_contained_and_an_id_token_adds_the_authorized_party_rules() {
+fn a_bearer_audience_must_contain_the_configured_audience() {
     let aud = |v: &str| {
         value(&format!(
             r#"{{"iss":"{ISSUER}","aud":{v},"sub":"s","exp":1900000000}}"#
@@ -361,20 +361,91 @@ fn the_audience_must_be_contained_and_an_id_token_adds_the_authorized_party_rule
             1
         )
         .is_err());
+}
+
+#[test]
+fn an_id_token_trusts_only_the_client_as_audience_and_authorized_party() {
     let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
-    assert!(login.validate(&aud(r#""api://busbar""#), 1).is_ok());
-    // An id_token listing an untrusted extra audience needs an azp naming the client.
-    assert!(login
-        .validate(&aud(r#"["api://busbar","evil"]"#), 1)
-        .is_err());
-    let with_azp = value(&format!(
-        r#"{{"iss":"{ISSUER}","aud":["api://busbar","evil"],"azp":"{AUDIENCE}","sub":"s","exp":1900000000}}"#
-    ));
-    assert!(login.validate(&with_azp, 1).is_ok());
-    let other_azp = value(&format!(
-        r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","azp":"someone-else","sub":"s","exp":1900000000}}"#
-    ));
-    assert!(login.validate(&other_azp, 1).is_err());
+    let with = |audience_claims: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","sub":"s","iat":1,"exp":1900000000,{audience_claims}}}"#
+        ))
+    };
+    for audience_claims in [
+        r#""aud":"api://busbar""#,
+        r#""aud":["api://busbar"]"#,
+        r#""aud":["api://busbar","api://busbar"]"#,
+        r#""aud":"api://busbar","azp":"api://busbar""#,
+    ] {
+        assert!(
+            login.validate(&with(audience_claims), 1).is_ok(),
+            "{audience_claims}"
+        );
+    }
+    for audience_claims in [
+        r#""aud":"other""#,
+        r#""aud":["api://busbar","other"]"#,
+        r#""aud":["api://busbar","other"],"azp":"api://busbar""#,
+        r#""aud":["api://busbar",1]"#,
+        r#""aud":"api://busbar","azp":"other""#,
+        r#""aud":"api://busbar","azp":null"#,
+    ] {
+        assert!(
+            login.validate(&with(audience_claims), 1).is_err(),
+            "{audience_claims}"
+        );
+    }
+}
+
+#[test]
+fn an_id_token_requires_numeric_issued_at_without_an_age_limit() {
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+    let now = 1_800_000_000;
+    for tail in [r#","iat":1799999999"#, r#","iat":1.5"#] {
+        assert!(login.validate(&value(&claims(tail)), now).is_ok(), "{tail}");
+    }
+    for tail in [
+        "",
+        r#","iat":"1799999999""#,
+        r#","iat":null"#,
+        r#","iat":true"#,
+    ] {
+        let claims = value(&claims(tail));
+        assert!(login.validate(&claims, now).is_err(), "{tail}");
+        assert!(bearer().validate(&claims, now).is_ok(), "{tail}");
+    }
+}
+
+#[test]
+fn an_id_token_requires_a_valid_subject_even_with_an_oid() {
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+    let with = |tail: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000{tail}}}"#
+        ))
+    };
+    for tail in [
+        String::new(),
+        r#","sub":" \t""#.to_owned(),
+        r#","sub":"é""#.to_owned(),
+        r#","sub":123"#.to_owned(),
+        format!(r#","sub":"{}""#, "s".repeat(256)),
+    ] {
+        let claims = with(&format!(r#","oid":"o"{tail}"#));
+        assert!(login.validate(&claims, 1).is_err(), "{tail}");
+        assert!(bearer()
+            .validate(&claims, 1)
+            .unwrap()
+            .subject
+            .ends_with(":o"));
+    }
+    let max_subject = "s".repeat(255);
+    let projected_sub = login
+        .validate(&with(&format!(r#","sub":"{max_subject}""#)), 1)
+        .unwrap();
+    assert!(projected_sub.subject.ends_with(&format!(":{max_subject}")));
+    let projected_oid = login.validate(&with(r#","oid":"o","sub":"s""#), 1).unwrap();
+    assert!(projected_oid.subject.ends_with(":o"));
 }
 
 #[test]
@@ -1069,7 +1140,7 @@ fn begin_discovers_the_authorize_endpoint_once_and_holds_it() {
 fn id_token(extra: &str, signature: &[u8]) -> String {
     jwt(
         HEADER,
-        &claims(&format!(r#","nonce":"nonce-1"{extra}"#)),
+        &claims(&format!(r#","iat":1800000000,"nonce":"nonce-1"{extra}"#)),
         signature,
     )
 }
