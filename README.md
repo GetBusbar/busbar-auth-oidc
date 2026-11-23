@@ -1,7 +1,7 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-auth-oidc
 
-The OIDC auth module as a droppable busbar plugin: a cdylib exporting the auth C ABI. Drop it in the plugins folder and add oidc to auth.chain with its settings nested under it.
+The OIDC auth plugin verifies bearer tokens. Define a provider with module oidc and its verification settings under identity-providers, then add the provider's name to auth.chain.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
@@ -140,7 +140,7 @@ even when `azp` matches the configured `client_id`. An audience array may repeat
 `check` declares the server-side FETCH URLs known from settings. It includes the discovery URL
 when any endpoint is omitted, plus `jwks_url` and `token_endpoint` when configured, each
 with the TLS mode indicated by its scheme. The authorization endpoint is sent to the browser
-as a redirect. The host checks URLs learned from discovery when the plugin fetches them.
+as a redirect. A discovered authorization URL requires HTTPS outside loopback. The host checks URLs learned from discovery when the plugin fetches them.
 
 Discovery and key-set fetches use the open-web egress class with public roots. When
 `ca_cert_pem` is configured, they use the default class with that CA as their sole trust
@@ -176,7 +176,7 @@ The plugin holds no data of its own, so it has no data marker and nothing to ref
 - **No plaintext, loopback or private rule, and no https-only check of `jwks_url`** in the plugin
   (see above): a configured plaintext `jwks_url` loads, and the host's guard decides at the fetch.
 - A successful `{"keys":[]}` JWKS response authoritatively withdraws all signing keys. The
-  previous key set is retained only for a failed fetch or a malformed document.
+  previous key set is retained for a failed fetch or a structurally malformed document. The host validates cryptographic key properties when it checks a signature.
 - At load, a blank optional setting or an invalid configured OAuth scope token is refused.
   A blank scope supplied at login is left out of the authorize URL (RFC 6749 §3.3).
 - A JWT whose JOSE header is not a JSON object, a JWKS that is not an object and a `keys` entry

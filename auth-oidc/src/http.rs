@@ -30,8 +30,12 @@ pub mod errors {
     pub const DESTINATION_REFUSED: u16 = 4031;
 }
 
-/// The headers of a discovery or key-set request.
+/// The headers of a discovery request.
 pub(crate) const JSON_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/json")];
+
+/// A JWKS can use its registered media type or ordinary JSON.
+pub(crate) const JWKS_HEADERS: &[(&str, &[u8])] =
+    &[("accept", b"application/jwk-set+json, application/json")];
 
 /// The headers of the token request: a form body, a JSON answer.
 pub(crate) const FORM_HEADERS: &[(&str, &[u8])] = &[
@@ -108,7 +112,7 @@ impl Reports {
 /// `Retry-After`, when it sent one, as `FACT_RETRY_AFTER_S` (core clamps and shows it, IF section 8.3 login outcomes).
 pub(crate) fn outage(endpoint: Endpoint, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
     let name = endpoint.name();
-    let mut fail = Fail::failed_because(
+    let fail = Fail::failed_because(
         failed::F_UPSTREAM,
         format!(
             "the {name} endpoint is not serving ({})",
@@ -116,11 +120,20 @@ pub(crate) fn outage(endpoint: Endpoint, answer: &Answer, code: Option<&str>, no
         ),
     )
     .with_fact(fact::FACT_BACKEND_STATUS, u64::from(answer.status));
+    with_retry_after(fail, answer, now_s)
+}
+
+/// Carry a provider's delay on failed protocol responses as well as failed HTTP status codes.
+pub(crate) fn with_retry_after(mut fail: Fail, answer: &Answer, now_s: u64) -> Fail {
     let retry_after = answer
         .headers
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"));
-    if let Some(secs) = retry_after.and_then(|(_, v)| retry_after_at(v, now_s)) {
+    let clock = i64::try_from(now_s)
+        .ok()
+        .filter(|&s| crate::claims::clock_or_fail_closed(s) != i64::MAX)
+        .map(|_| now_s);
+    if let Some(secs) = retry_after.and_then(|(_, v)| retry_after_at(v, clock)) {
         fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
     }
     fail
@@ -136,11 +149,12 @@ fn named(answer: &Answer, code: Option<&str>) -> String {
 
 /// A `Retry-After` header (RFC 9110 §10.2.3) as seconds from `now_s`: `delay-seconds` as stated, or the
 /// HTTP date's distance from now, floored at zero.
-pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
+pub(crate) fn retry_after_at(value: &[u8], now_s: Option<u64>) -> Option<u64> {
     let text = std::str::from_utf8(value).ok()?.trim();
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(text.parse().unwrap_or(u64::MAX));
     }
+    let now_s = now_s?;
     let at = http_date(text, now_s)?;
     Some(u64::try_from(at).unwrap_or(0).saturating_sub(now_s))
 }

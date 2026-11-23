@@ -90,6 +90,7 @@ const CORE_VERIFIER: &[u8] = b"the-verifier";
 #[derive(Clone, Debug)]
 struct Sent {
     method: String,
+    accept: Vec<u8>,
     url: String,
     body: Vec<u8>,
     egress: u32,
@@ -103,6 +104,7 @@ struct Host {
     secret: Option<Vec<u8>>,
     logs: Mutex<Vec<(u32, u16, String)>>,
     pause_calls: bool,
+    pause_secret: bool,
     /// What the DRBG answers (repeated to fill the buffer); `None` is a failed DRBG.
     rng: Option<[u8; 32]>,
     /// A failing digest service.
@@ -120,6 +122,7 @@ impl Host {
             secret: None,
             logs: Mutex::new(Vec::new()),
             pause_calls: false,
+            pause_secret: false,
             rng: Some(RFC_OCTETS),
             digest_fails: false,
             digested: Mutex::new(Vec::new()),
@@ -224,6 +227,9 @@ impl Io for Host {
 
     async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
         let _ = handle;
+        if self.pause_secret {
+            yield_once().await;
+        }
         self.secret
             .as_deref()
             .map(SecureVec::from)
@@ -236,22 +242,19 @@ impl Io for Host {
             .unwrap_or_else(PoisonError::into_inner)
             .push(Sent {
                 method: call.method.to_owned(),
+                accept: call
+                    .headers
+                    .iter()
+                    .find(|(name, _)| *name == "accept")
+                    .map(|(_, val)| val.to_vec())
+                    .unwrap_or_default(),
                 url: call.url.to_owned(),
                 body: call.body.to_vec(),
                 egress: call.egress,
                 trust: call.trust.0,
             });
         if self.pause_calls {
-            let mut first_poll = true;
-            std::future::poll_fn(|cx| {
-                if std::mem::replace(&mut first_poll, false) {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            })
-            .await;
+            yield_once().await;
         }
         self.answers
             .lock()
@@ -266,6 +269,19 @@ impl Io for Host {
             .unwrap_or_else(PoisonError::into_inner)
             .push((level, error, msg.to_owned()));
     }
+}
+
+async fn yield_once() {
+    let mut first = true;
+    std::future::poll_fn(|cx| {
+        if std::mem::take(&mut first) {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
 }
 
 fn block_on<F: Future>(f: F) -> F::Output {
@@ -761,6 +777,17 @@ fn a_key_set_skips_entries_that_are_not_keys_and_refuses_one_that_is_nothing_but
 }
 
 #[test]
+fn a_named_selection_keeps_all_equal_ids_in_document_order() {
+    let parsed = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"shared","use":"enc","n":"$modulus","e":"Aw"},{"kty":"RSA","kid":"other","n":"$modulus","e":"Aw"},{"kty":"RSA","kid":"shared","use":"sig","n":"$modulus","e":"Aw"}]}"#).unwrap();
+    let uses: Vec<_> = parsed
+        .set
+        .select(Some("shared"), ALG_RS256)
+        .map(|key| key.key_use.as_deref())
+        .collect();
+    assert_eq!(uses, [Some("enc"), Some("sig")]);
+}
+
+#[test]
 fn a_key_set_rejects_an_array_of_malformed_supported_keys() {
     assert!(JwkSet::parse(MALFORMED_JWKS.as_bytes()).is_err());
 }
@@ -807,6 +834,20 @@ fn ec_keys_need_a_curve_name() {
 }
 
 #[test]
+fn public_key_sets_refuse_private_entries_even_with_a_usable_sibling() {
+    for private in [
+        r#"{"kty":"RSA","d":null}"#,
+        r#"{"kty":"EC","d":null}"#,
+        r#"{"kty":"OKP","d":null}"#,
+        r#"{"kty":"oct","k":null}"#,
+        r#"{"kty":"AKP","priv":null}"#,
+    ] {
+        let body = format!(r#"{{"keys":[{{"kty":"RSA","n":"$modulus","e":"Aw"}},{private}]}}"#);
+        assert!(parse_fixture_keys(&body).is_err());
+    }
+}
+
+#[test]
 fn a_key_set_accepts_withdrawal_of_all_signing_keys() {
     for body in [
         r#"{"keys":[]}"#,
@@ -831,6 +872,11 @@ fn an_ec_key_needs_two_32_byte_coordinates() {
     point.extend_from_slice(&x_bytes);
     point.extend_from_slice(&y_bytes);
     assert_eq!(ok.set.keys[0].material, crate::jwks::Material::Ec { point });
+    let outside = b64(&[0xff; 32]);
+    for (a, b) in [(&outside, &y), (&x, &outside)] {
+        let body = format!(r#"{{"keys":[{{"kty":"EC","crv":"P-256","x":"{a}","y":"{b}"}}]}}"#);
+        assert!(JwkSet::parse(body.as_bytes()).is_err());
+    }
     let short = parse_fixture_keys(r#"{"keys":[{"kty":"EC","kid":"e","crv":"P-256","x":"AQAB","y":"AQAB"},{"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"}]}"#)
     .unwrap();
     assert!(matches!(
@@ -861,9 +907,15 @@ fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
         r#"{"issuer":"https://idp.example.com","token_endpoint":"ftp://x/t"}"#,
         r#"{"issuer":"https://idp.example.com","authorization_endpoint":"https://x/a#frag"}"#,
         r#"{"issuer":"https://idp.example.com","authorization_endpoint":"https://x/a "}"#,
+        r#"{"issuer":"https://idp.example.com","authorization_endpoint":"http://id.example/a"}"#,
     ] {
         assert!(parse_discovery(bad.as_bytes(), &cfg).is_err(), "{bad}");
     }
+    assert!(parse_discovery(
+        br#"{"issuer":"https://idp.example.com","authorization_endpoint":"http://127.0.0.1/a"}"#,
+        &cfg
+    )
+    .is_ok());
     // A member that is absent is just absent.
     let bare = parse_discovery(SPARSE_DISCOVERY.as_bytes(), &cfg).unwrap();
     assert!(bare.jwks_uri.is_none() && bare.token_endpoint.is_none());
@@ -985,6 +1037,12 @@ fn discovery_matters_only_while_an_endpoint_is_unnamed() {
     assert!(settings("").needs_discovery());
     let all = r#","jwks_url":"https://x/k","authorization_endpoint":"https://x/a","token_endpoint":"https://x/t""#;
     assert!(!settings(all).needs_discovery());
+    let mut nested = settings("");
+    nested.issuer = "https://id.example/tenant//".to_owned();
+    assert_eq!(
+        nested.discovery_url(),
+        "https://id.example/tenant//.well-known/openid-configuration"
+    );
     assert_eq!(
         settings("").discovery_url(),
         "https://idp.example.com/.well-known/openid-configuration"
@@ -1194,14 +1252,15 @@ fn begin_is_failed_when_the_host_cannot_draw_or_hash_the_verifier() {
 #[test]
 fn begin_replaces_generated_parameters_and_retains_other_endpoint_parameters() {
     let url = authorize_url(
-        "https://x/a?tenant=t%2bx+y&state=old&%73tate=stale&client%5fid=old&nonce&flag&tenant=other",
+        "https:x/a?tenant=t%2bx+y&state=old&%73tate=stale&client%5fid=old&nonce&flag&tenant=other",
         "c",
         "openid",
         "https://r",
         "s",
         "ch",
         "n",
-    );
+    )
+    .unwrap();
     assert_eq!(
         url,
         "https://x/a?tenant=t%2bx+y&flag&tenant=other&response_type=code&client_id=c\
@@ -1395,20 +1454,52 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
 }
 
 #[test]
-fn complete_refuses_an_id_token_for_another_issuer_as_security_check() {
+fn a_token_endpoint_republished_while_the_secret_is_pending_receives_the_exchange() {
+    let p = provider(r#","client_secret":{"$secret":5},"jwks_url":"https://idp.example.com/keys""#);
+    let metadata = Host::new();
+    metadata.answer(200, &[], DISCOVERY);
+    block_on(p.warm_discovery(&metadata)).unwrap();
+    let host = Host {
+        pause_secret: true,
+        secret: Some(b"example".to_vec()),
+        ..Host::new()
+    };
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    let bytes = complete_input(b"code=c", b"nonce-1", ISSUER);
+    let step = login::Step::parse(auth::LOGIN_COMPLETE, &bytes).unwrap();
+    let mut login = std::pin::pin!(login::login(&host, &p, step));
+    assert!(login
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    let changed = DISCOVERY.replace("/token", "/new-token");
+    metadata.answer(200, &[], &changed);
+    block_on(p.warm_discovery(&metadata)).unwrap();
+    block_on(login).unwrap();
+    assert_eq!(host.sent()[0].url, "https://idp.example.com/new-token");
+}
+
+#[test]
+fn complete_refuses_an_id_token_without_the_configured_issuer() {
     let p = provider(WIRED);
     let host = Host::new();
-    let payload = claims(r#","nonce":"nonce-1""#).replace(ISSUER, "https://other.example.com");
-    let token = jwt(HEADER, &payload, GOOD_SIG);
-    host.answer(200, &[], &token_answer(&token));
-
     let bytes = complete_input(b"code=c", b"nonce-1", ISSUER);
-    let fail = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail();
-    assert_eq!(fail.text(), "the id_token names another issuer");
-    assert_eq!(
-        (fail.status(), fail.code()),
-        (Status::REFUSED, auth::SECURITY_CHECK)
-    );
+    for payload in [
+        claims(r#","iat":1800000000,"nonce":"nonce-1""#)
+            .replace(ISSUER, "https://other.example.com"),
+        String::from(r#"{"nonce":"nonce-1","iat":1800000000}"#),
+    ] {
+        host.answer(200, &[], &token_answer(&jwt(HEADER, &payload, GOOD_SIG)));
+        let fail = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail();
+        assert_eq!(
+            fail.text(),
+            "the id_token does not name the configured issuer"
+        );
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, auth::SECURITY_CHECK)
+        );
+    }
 }
 
 #[test]
@@ -1537,6 +1628,12 @@ fn complete_classifies_callback_errors_without_exchanging_a_code() {
 }
 
 #[test]
+fn delay_seconds_do_not_need_a_readable_host_clock() {
+    assert_eq!(retry_after_at(b"15", None), Some(15));
+    assert_eq!(retry_after_at(b"Fri, 01 Jan 2027 00:00:00 GMT", None), None);
+}
+
+#[test]
 fn retry_after_accepts_http_dates_and_rejects_malformed_dates() {
     // 1994-11-06 08:49:37 UTC.
     let date_s = 784_111_777;
@@ -1546,12 +1643,12 @@ fn retry_after_accepts_http_dates_and_rejects_malformed_dates() {
         "Sun Nov  6 08:49:37 1994",
     ] {
         assert_eq!(
-            retry_after_at(date.as_bytes(), date_s - 90),
+            retry_after_at(date.as_bytes(), Some(date_s - 90)),
             Some(90),
             "{date}"
         );
         assert_eq!(
-            retry_after_at(date.as_bytes(), date_s + 5),
+            retry_after_at(date.as_bytes(), Some(date_s + 5)),
             Some(0),
             "{date}"
         );
@@ -1561,14 +1658,18 @@ fn retry_after_accepts_http_dates_and_rejects_malformed_dates() {
         "Mon, 29 Feb 2021 08:49:37 GMT",
         "Sun, 06 Nov 1994 08:49:37 GMT trailing",
     ] {
-        assert_eq!(retry_after_at(date.as_bytes(), date_s), None, "{date}");
+        assert_eq!(
+            retry_after_at(date.as_bytes(), Some(date_s)),
+            None,
+            "{date}"
+        );
     }
 }
 
 #[test]
 fn retry_after_rejects_a_missing_rfc850_separator() {
     assert_eq!(
-        retry_after_at(b"Sunday, 06-Nov-94_08:49:37 GMT", 784_111_777),
+        retry_after_at(b"Sunday, 06-Nov-94_08:49:37 GMT", Some(784_111_777)),
         None
     );
 }
@@ -1579,12 +1680,12 @@ fn retry_after_places_an_rfc850_year_using_the_callers_clock() {
     let start_of_2076 = 3_345_062_400;
     // One second before the 50-year boundary, "76" must refer to 1976.
     assert_eq!(
-        retry_after_at(b"Thursday, 01-Jan-76 00:00:00 GMT", start_of_2026 - 1),
+        retry_after_at(b"Thursday, 01-Jan-76 00:00:00 GMT", Some(start_of_2026 - 1)),
         Some(0)
     );
     // At exactly 50 years ahead, "76" refers to 2076.
     assert_eq!(
-        retry_after_at(b"Wednesday, 01-Jan-76 00:00:00 GMT", start_of_2026),
+        retry_after_at(b"Wednesday, 01-Jan-76 00:00:00 GMT", Some(start_of_2026)),
         Some(start_of_2076 - start_of_2026)
     );
 }
@@ -1592,14 +1693,17 @@ fn retry_after_places_an_rfc850_year_using_the_callers_clock() {
 #[test]
 fn retry_after_accepts_a_leap_second() {
     assert_eq!(
-        retry_after_at(b"Sat, 31 Dec 2016 23:59:60 GMT", 1_483_228_799),
+        retry_after_at(b"Sat, 31 Dec 2016 23:59:60 GMT", Some(1_483_228_799)),
         Some(1)
     );
 }
 
 #[test]
 fn retry_after_clamps_valid_pre_epoch_dates_to_zero() {
-    assert_eq!(retry_after_at(b"Wed, 31 Dec 1969 23:59:59 GMT", 0), Some(0));
+    assert_eq!(
+        retry_after_at(b"Wed, 31 Dec 1969 23:59:59 GMT", Some(0)),
+        Some(0)
+    );
 }
 
 #[test]
@@ -1646,8 +1750,9 @@ fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
         r#"{"id_token":null}"#,
         r#"{"id_token":7}"#,
     ] {
-        host.answer(200, &[], body);
+        host.answer(200, &[("retry-after", "25")], body);
         let fail = go().unwrap_fail();
+        assert!(facts(&fail).contains(&(fact::FACT_RETRY_AFTER_S, 25)));
         assert_eq!(
             (fail.status(), fail.code()),
             (Status::FAILED, failed::F_PROTOCOL),
@@ -1774,6 +1879,20 @@ fn a_browser_client_setting_leaves_the_bearer_audience_in_effect() {
             NOW
         )),
         auth::BAD_CREDENTIAL
+    );
+}
+
+#[test]
+fn key_fetch_negotiates_a_jwk_set_and_discovery_negotiates_json() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    let sent = host.sent();
+    assert_eq!(sent[0].accept, b"application/json");
+    assert_eq!(
+        sent[1].accept,
+        b"application/jwk-set+json, application/json"
     );
 }
 

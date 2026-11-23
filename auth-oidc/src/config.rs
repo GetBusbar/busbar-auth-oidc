@@ -86,7 +86,7 @@ impl Config {
     pub(crate) fn discovery_url(&self) -> String {
         format!(
             "{}/.well-known/openid-configuration",
-            self.issuer.trim_end_matches('/')
+            self.issuer.strip_suffix('/').unwrap_or(&self.issuer)
         )
     }
 

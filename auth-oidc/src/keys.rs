@@ -21,7 +21,9 @@ use sonic_rs::{JsonValueTrait, Value};
 
 use crate::claims::untrusted;
 use crate::config::Config;
-use crate::http::{outage, Endpoint, Reports, JSON_HEADERS, MAX_BODY};
+use crate::http::{
+    outage, with_retry_after, Endpoint, Reports, JSON_HEADERS, JWKS_HEADERS, MAX_BODY,
+};
 use crate::io::{Call, Io};
 use crate::jwks::JwkSet;
 
@@ -81,8 +83,8 @@ pub(crate) fn parse_discovery(body: &[u8], cfg: &Config) -> Result<Discovered, S
     })
 }
 
-/// A discovered endpoint's shape: an http(s) URL with no control characters (and, for the authorize endpoint, no
-/// fragment). WHETHER it may be dialed in plaintext is the host's destination guard's, never this plugin's.
+/// Validate the HTTP(S) endpoint and apply HTTPS outside loopback to the browser redirect.
+/// The host destination guard checks the addresses used for server-side requests.
 fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
     if url.trim() != url {
         return Err(format!(
@@ -102,6 +104,23 @@ fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
         return Err(format!(
             "the discovery document's {name} is not an http(s) URL"
         ));
+    }
+    // This endpoint goes to the browser. Only server-side FETCH requests pass the host guard.
+    if name == "authorization_endpoint" && parsed.scheme() == "http" {
+        let loopback = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(domain)) => {
+                let name = domain.strip_suffix('.').unwrap_or(domain);
+                name == "localhost" || name.ends_with(".localhost")
+            }
+            None => false,
+        };
+        if !loopback {
+            return Err(String::from(
+                "the discovered authorization endpoint must use HTTPS outside loopback",
+            ));
+        }
     }
     Ok(())
 }
@@ -190,9 +209,15 @@ impl Provider {
     async fn fetch_discovery<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
         let url = self.cfg.discovery_url();
         let answer = self.get(io, &url, Endpoint::Discovery).await?;
-        let found = parse_discovery(&answer.body, &self.cfg)
-            .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
-        required_key_source(self.key_source(Some(&found)))?;
+        let found = parse_discovery(&answer.body, &self.cfg).map_err(|why| {
+            with_retry_after(
+                Fail::failed_because(failed::F_PROTOCOL, why),
+                &answer,
+                io.now_s(),
+            )
+        })?;
+        required_key_source(self.key_source(Some(&found)))
+            .map_err(|fail| with_retry_after(fail, &answer, io.now_s()))?;
         Ok(Arc::new(found))
     }
 
@@ -348,8 +373,13 @@ impl Provider {
     /// Fetch and parse a key set without publishing it.
     async fn fetch_keys<I: Io>(&self, io: &I, url: &str) -> Result<JwkSet, Fail> {
         let answer = self.get(io, url, Endpoint::KeySet).await?;
-        let parsed = JwkSet::parse(&answer.body)
-            .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
+        let parsed = JwkSet::parse(&answer.body).map_err(|why| {
+            with_retry_after(
+                Fail::failed_because(failed::F_PROTOCOL, why),
+                &answer,
+                io.now_s(),
+            )
+        })?;
         if parsed.malformed > 0 {
             io.log(
                 level::WARN,
@@ -375,7 +405,11 @@ impl Provider {
         let call = Call {
             method: "GET",
             url,
-            headers: JSON_HEADERS,
+            headers: if endpoint == Endpoint::KeySet {
+                JWKS_HEADERS
+            } else {
+                JSON_HEADERS
+            },
             body: &[],
             max_body: MAX_BODY,
             trust: self.cfg.trust(),

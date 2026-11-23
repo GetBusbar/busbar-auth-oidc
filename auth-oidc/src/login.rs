@@ -37,7 +37,7 @@ use busbar_plugin_abi::secure::SecureVec;
 
 use crate::claims::Verifier;
 use crate::form::{query_value, Form};
-use crate::http::{outage, Endpoint, FORM_HEADERS, MAX_BODY};
+use crate::http::{outage, with_retry_after, Endpoint, FORM_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
 use crate::jwt;
 use crate::keys::Provider;
@@ -230,7 +230,7 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         state_key,
         &challenge,
         nonce,
-    );
+    )?;
     let mut reply = Reply::new();
     reply.put_text(atag::REDIRECT, &url)?;
     reply.put(atag::STATE, &state)?;
@@ -391,17 +391,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     drop(input.callback_query);
     let code_text =
         std::str::from_utf8(&code).map_err(|_| invalid("the callback code is not UTF-8"))?;
-    let Some(token_url) = provider.token_endpoint(io).await? else {
-        io.log(
-            level::WARN,
-            0,
-            "no token_endpoint is configured and the discovery document names none; login unavailable",
-        );
-        return Err(Fail::failed_because(
-            failed::F_UNAVAILABLE,
-            "no token_endpoint is configured or discovered",
-        ));
-    };
+    let mut token_url = token_endpoint_for_login(io, provider).await?;
     let secret: Option<SecureVec> = match cfg.secret() {
         Some(handle) => {
             let value = io.secret(handle).await?;
@@ -434,6 +424,10 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     drop(code);
     drop(input.state);
     drop(secret);
+    // A secret Need can suspend this login while a refresh changes its discovered endpoint.
+    if cfg.secret().is_some() && cfg.token_endpoint.is_none() {
+        token_url = token_endpoint_for_login(io, provider).await?;
+    }
     let call = Call {
         method: "POST",
         url: &token_url,
@@ -453,7 +447,8 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     if !(200..300).contains(&answer.status) {
         return Err(refused_exchange(io, &answer));
     }
-    let id_token = id_token_of(&answer.body)?;
+    let id_token =
+        id_token_of(&answer.body).map_err(|fail| with_retry_after(fail, &answer, io.now_s()))?;
     drop(answer);
     let id_token_text = std::str::from_utf8(&id_token).map_err(|_| {
         Fail::failed_because(
@@ -497,7 +492,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
                 0,
                 &format!("the provider's id_token is not accepted: {why}"),
             );
-            Err(security("the id_token names another issuer"))
+            Err(security("the id_token does not name the configured issuer"))
         }
         Verdict::Rejected { why, .. } => {
             io.log(level::INFO, 0, &format!("the id_token is rejected: {why}"));
@@ -510,14 +505,29 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
             io.log(
                 level::INFO,
                 0,
-                "the id_token names a key the provider's key set does not hold",
+                "the provider's key set has no unambiguous signing key for the id_token",
             );
             Err(Fail::refused_because(
                 refused::R_DENIED,
-                "the id_token's key is unknown",
+                "the provider could not select a signing key for the id_token",
             ))
         }
     }
+}
+
+async fn token_endpoint_for_login<I: Io>(io: &I, provider: &Provider) -> Result<String, Fail> {
+    let Some(token_url) = provider.token_endpoint(io).await? else {
+        io.log(
+            level::WARN,
+            0,
+            "no token_endpoint is configured and the discovery document names none; login unavailable",
+        );
+        return Err(Fail::failed_because(
+            failed::F_UNAVAILABLE,
+            "no token_endpoint is configured or discovered",
+        ));
+    };
+    Ok(token_url)
 }
 
 /// What a non-2xx token answer is: a 400 or 401 carrying an RFC 6749 §5.2 error code is the provider declining the
@@ -544,7 +554,7 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
             }
             return Fail::refused_because(
                 refused::R_DENIED,
-                "the token endpoint declined the code",
+                "the token endpoint declined the exchange",
             );
         }
     }
@@ -649,7 +659,16 @@ pub(crate) fn authorize_url(
     state: &str,
     code_challenge: &str,
     nonce: &str,
-) -> String {
+) -> Result<String, Fail> {
+    // Serialize the absolute URL the settings/discovery validator understood.
+    // Browsers can resolve a raw spelling without the authority slashes as a relative reference.
+    let parsed = url::Url::parse(endpoint).map_err(|_| {
+        Fail::failed_because(
+            failed::F_PROTOCOL,
+            "the authorization endpoint is not a URL",
+        )
+    })?;
+    let endpoint = parsed.as_str();
     let fields = [
         ("response_type", "code"),
         ("client_id", client_id),
@@ -678,7 +697,7 @@ pub(crate) fn authorize_url(
         query = query.pair(name, value);
     }
     url.push_str(&query.into_query());
-    url
+    Ok(url)
 }
 
 #[cfg(test)]

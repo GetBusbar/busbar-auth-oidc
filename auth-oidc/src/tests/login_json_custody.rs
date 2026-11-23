@@ -54,6 +54,7 @@ fn selected_id_token_leaves_no_parser_or_final_owner_copy() {
         {
             let input = document(&proof, br#"{"id_token":""#, br#""}"#, escaped);
             let selected = id_token_of(&input).expect("valid token response");
+            drop(input);
             assert_eq!(selected.len(), PAYLOAD_LEN);
             std::hint::black_box(selected.as_slice());
             proof.assert_held("OIDC actual id_token_of selected owner remains live");

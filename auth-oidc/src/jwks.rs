@@ -5,7 +5,7 @@
 //! JWKS is the provider's set of PUBLIC signing keys, each tagged by `kid`; a JWT header's `kid` selects which one
 //! verified it. The key material is decoded once, when the set is parsed (once per refresh), never per request.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -84,6 +84,7 @@ impl Jwk {
 pub(crate) struct JwkSet {
     /// The parsed entries of the document's `keys` array.
     pub keys: Vec<Jwk>,
+    by_kid: HashMap<String, Vec<usize>>,
 }
 
 /// The keys a JWKS document holds, and how many entries were malformed.
@@ -118,7 +119,18 @@ impl JwkSet {
         let mut seen = 0usize;
         for entry in entries.iter() {
             seen += 1;
+            // OIDC Discovery §3 requires public key sets. A response containing a
+            // private or symmetric key is a provider protocol error even if a sibling is usable.
+            if contains_private_key(entry) {
+                return Err("the public key set contains private or symmetric key material");
+            }
             if let Some(key) = jwk(entry) {
+                if let Some(kid) = &key.kid {
+                    set.by_kid
+                        .entry(kid.clone())
+                        .or_default()
+                        .push(set.keys.len());
+                }
                 set.keys.push(key);
             }
         }
@@ -152,12 +164,31 @@ impl JwkSet {
                     (ALG_RS256, Material::Rsa { .. }) | (ALG_ES256, Material::Ec { .. })
                 )
         };
-        let lone = kid.is_none() && self.keys.iter().filter(fits).take(2).count() == 1;
-        self.keys.iter().filter(move |k| match kid {
-            Some(kid) => k.kid.as_deref() == Some(kid),
-            None => lone && fits(k),
-        })
+        let named = kid
+            .and_then(|id| self.by_kid.get(id))
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.keys[index]);
+        let lone = if kid.is_none() {
+            let mut usable = self.keys.iter().filter(fits);
+            let first = usable.next();
+            first.filter(|_| usable.next().is_none())
+        } else {
+            None
+        };
+        named.chain(lone)
     }
+}
+
+fn contains_private_key(entry: &Value) -> bool {
+    let private: &[&str] = match entry.get("kty").and_then(|k| k.as_str()) {
+        Some("RSA") => &["d", "p", "q", "dp", "dq", "qi", "oth"],
+        Some("EC" | "OKP") => &["d"],
+        Some("AKP") => &["priv"],
+        Some("oct") => &["k"],
+        _ => return false,
+    };
+    private.iter().any(|&name| entry.get(name).is_some())
 }
 
 /// One `keys` entry as a [`Jwk`]; `None` when it is not a usable key.
@@ -200,9 +231,6 @@ fn jwk(entry: &Value) -> Option<Jwk> {
     }
     if kty == "AKP" {
         let name = alg.as_deref().filter(|name| !name.is_empty())?;
-        if entry.get("priv").is_some() {
-            return None;
-        }
         let public = URL_SAFE_NO_PAD.decode(entry.get("pub")?.as_str()?).ok()?;
         let size = match name {
             "ML-DSA-44" => Some(1312),
@@ -310,6 +338,17 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
             };
             if size.is_some_and(|size| point.len() != size || y.len() != size) {
                 return Material::Unusable("an EC coordinate has the wrong length");
+            }
+            if crv == "P-256" {
+                // SEC 2 §2.4.2: uncompressed coordinates are unsigned field elements below p.
+                const P: [u8; 32] = [
+                    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                ];
+                if point.as_slice() >= P.as_slice() || y.as_slice() >= P.as_slice() {
+                    return Material::Unusable("a P-256 coordinate is outside its field");
+                }
             }
             point.insert(0, 0x04);
             point.extend_from_slice(&y);
