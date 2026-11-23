@@ -464,23 +464,11 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         return Err(security("the id_token does not carry this login's nonce"));
     }
     let verifier = Verifier::for_id_token(&cfg.issuer, cfg.client_id(), cfg.role_claim());
-    let mut verdict = judge(
-        io,
-        provider.keys().as_deref(),
-        &verifier,
-        id_token_text,
-        io.now_s(),
-    )?;
+    let held = provider.keys();
+    let mut verdict = judge(io, held.as_deref(), &verifier, id_token_text, io.now_s())?;
     if verdict == Verdict::KeysStale {
-        // Login is not `verify`: it may do I/O, so an unknown key id is one refetch of the key set, once.
-        provider.refresh_keys(io).await?;
-        verdict = judge(
-            io,
-            provider.keys().as_deref(),
-            &verifier,
-            id_token_text,
-            io.now_s(),
-        )?;
+        let keys = provider.login_keys(io, held.as_ref()).await?;
+        verdict = judge(io, keys.as_deref(), &verifier, id_token_text, io.now_s())?;
     }
     match verdict {
         Verdict::Identity(identity) => {

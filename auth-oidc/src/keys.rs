@@ -9,8 +9,9 @@
 //! Core owns the single-flight, the rate limit and the failure window of a refresh (IF §8.3); this module keeps no
 //! timer, no backoff, no ticket and no rate floor.
 //!
-//! The discovery document's own `issuer` must equal the issuer it was requested from (RFC 8414 §3.3), so a
-//! poisoned response cannot repoint `jwks_uri`. A failed refresh keeps serving the keys already held.
+//! The discovery document's own `issuer` must equal the issuer it was requested from (RFC 8414 §3.3).
+//! A failed refresh keeps serving the keys already held. A browser login can fetch keys for its own retry.
+//! Only `open` and core's `refresh` publish the keys used by subsequent requests.
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -94,12 +95,18 @@ fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What this instance holds of its provider: the key set and the discovered endpoints. Replaced whole by a
-/// successful refresh; a read clones an `Arc`, so no lock is held across a verify.
+/// Published together when a refresh changes the source of the keys. Readers clone the relevant `Arc`s
+/// and release the lock before verification or I/O.
+#[derive(Default)]
+struct Published {
+    keys: Option<Arc<JwkSet>>,
+    found: Option<Arc<Discovered>>,
+}
+
+/// The issuer's configuration, published documents and shared diagnostics.
 pub(crate) struct Provider {
     cfg: Config,
-    keys: RwLock<Option<Arc<JwkSet>>>,
-    found: RwLock<Option<Arc<Discovered>>>,
+    published: RwLock<Published>,
     reports: Reports,
 }
 
@@ -107,8 +114,7 @@ impl Provider {
     pub(crate) fn new(cfg: Config) -> Self {
         Provider {
             cfg,
-            keys: RwLock::new(None),
-            found: RwLock::new(None),
+            published: RwLock::default(),
             reports: Reports::default(),
         }
     }
@@ -120,61 +126,87 @@ impl Provider {
 
     /// The key set held, `None` until one has been fetched.
     pub(crate) fn keys(&self) -> Option<Arc<JwkSet>> {
-        self.keys
+        self.published
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .keys
             .clone()
     }
 
-    /// Hold `set` as the key set (a refresh, or a test).
+    /// Install a fixture key set.
+    #[cfg(test)]
     pub(crate) fn hold_keys(&self, set: JwkSet) {
-        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(set));
+        self.publish_keys(set, None);
+    }
+
+    /// Publish the set and any discovery document staged with it.
+    fn publish_keys(&self, set: JwkSet, discovery: Option<Arc<Discovered>>) {
+        let keys = Arc::new(set);
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = discovery {
+            published.found = Some(found);
+        }
+        published.keys = Some(keys);
     }
 
     /// The discovered endpoints held, `None` until the document has been fetched.
     pub(crate) fn discovered(&self) -> Option<Arc<Discovered>> {
-        self.found
+        self.published
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .found
             .clone()
     }
 
-    /// Fetch the discovery document and hold it.
+    /// Install the discovery document at open, before the instance serves requests.
     ///
     /// # Errors
     /// The request's `Fail`, or FAILED `F_PROTOCOL` for a document that is not usable. What was held stays.
-    pub(crate) async fn discover<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
+    pub(crate) async fn warm_discovery<I: Io>(&self, io: &I) -> Result<(), Fail> {
+        let found = self.fetch_discovery(io).await?;
+        self.published
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .found = Some(found);
+        Ok(())
+    }
+
+    /// Fetch and validate discovery without publishing it.
+    async fn fetch_discovery<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
         let url = self.cfg.discovery_url();
         let answer = self.get(io, &url, "discovery").await?;
-        let found = parse_discovery(&answer.body, &self.cfg.issuer)
-            .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
-        let found = Arc::new(found);
-        *self.found.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&found));
+        parse_discovery(&answer.body, &self.cfg.issuer)
+            .map(Arc::new)
+            .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))
+    }
+
+    /// Fill an empty discovery slot on demand. A concurrent publication wins even if this fetch failed.
+    async fn endpoints<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
+        if let Some(found) = self.discovered() {
+            return Ok(found);
+        }
+        let fetched = self.fetch_discovery(io).await;
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = &published.found {
+            return Ok(Arc::clone(found));
+        }
+        let found = fetched?;
+        published.found = Some(Arc::clone(&found));
         Ok(found)
     }
 
-    /// The discovered endpoints: held, else fetched.
-    async fn endpoints<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
-        match self.discovered() {
-            Some(found) => Ok(found),
-            None => self.discover(io).await,
-        }
-    }
-
     /// The key-set URL: the configured `jwks_url`, else the discovery document's `jwks_uri`.
-    ///
-    /// # Errors
-    /// The discovery `Fail`, or FAILED `F_PROTOCOL` when the document names none.
-    pub(crate) async fn jwks_url<I: Io>(&self, io: &I) -> Result<String, Fail> {
-        if let Some(url) = &self.cfg.jwks_url {
-            return Ok(url.clone());
-        }
-        self.endpoints(io).await?.jwks_uri.clone().ok_or_else(|| {
-            Fail::failed_because(
-                failed::F_PROTOCOL,
-                "the discovery document has no 'jwks_uri'; set jwks_url explicitly",
-            )
-        })
+    fn key_source<'a>(&'a self, found: Option<&'a Discovered>) -> Option<&'a str> {
+        self.cfg
+            .jwks_url
+            .as_deref()
+            .or_else(|| found.and_then(|found| found.jwks_uri.as_deref()))
     }
 
     /// The IdP authorize endpoint: configured, else discovered; `None` when neither names one.
@@ -202,13 +234,105 @@ impl Provider {
         Ok(self.endpoints(io).await?.token_endpoint.clone())
     }
 
-    /// Fetch the key set and hold it. What was held stays on any failure.
+    /// Install the key set at open. Discovery is already loaded if it was required.
     ///
     /// # Errors
     /// The request's `Fail`, or FAILED `F_PROTOCOL` for a document that is not a key set.
-    pub(crate) async fn refresh_keys<I: Io>(&self, io: &I) -> Result<(), Fail> {
-        let url = self.jwks_url(io).await?;
-        let answer = self.get(io, &url, "key-set").await?;
+    pub(crate) async fn warm_keys<I: Io>(&self, io: &I) -> Result<(), Fail> {
+        let found = self.discovered();
+        let url = required_key_source(self.key_source(found.as_deref()))?;
+        self.publish_keys(self.fetch_keys(io, url).await?, None);
+        Ok(())
+    }
+
+    /// Re-fetch discovery and keys for the host. A changed source takes effect with its validated key set.
+    ///
+    /// # Errors
+    /// The failed discovery request when no prior document or configured JWKS URL can supply a source,
+    /// or the failure to identify, fetch or parse the key set.
+    pub(crate) async fn refresh<I: Io>(&self, io: &I) -> Result<(), Fail> {
+        let mut staged = None;
+        if self.cfg.needs_discovery() {
+            match self.fetch_discovery(io).await {
+                Ok(found) => {
+                    let mut published = self
+                        .published
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    // Metadata can take effect independently when it still points at the same key source.
+                    if self.key_source(published.found.as_deref()) == self.key_source(Some(&found))
+                    {
+                        published.found = Some(found);
+                    } else {
+                        staged = Some(found);
+                    }
+                }
+                Err(e) => {
+                    if self.discovered().is_none() && self.cfg.jwks_url.is_none() {
+                        return Err(e);
+                    }
+                    io.log(
+                        level::WARN,
+                        0,
+                        &format!(
+                            "the discovery document could not be refreshed: {}",
+                            e.text()
+                        ),
+                    );
+                }
+            }
+        }
+        let found = staged.clone().or_else(|| self.discovered());
+        let url = required_key_source(self.key_source(found.as_deref()))?;
+        let keys = self.fetch_keys(io, url).await?;
+        self.publish_keys(keys, staged);
+        Ok(())
+    }
+
+    /// Select the keys for a browser login's retry. Any keys published since its first check win,
+    /// including an explicitly empty JWKS. Fetched keys belong to this login alone.
+    ///
+    /// # Errors
+    /// Source or key-fetch failures when no concurrent publication can serve the retry.
+    pub(crate) async fn login_keys<I: Io>(
+        &self,
+        io: &I,
+        checked: Option<&Arc<JwkSet>>,
+    ) -> Result<Option<Arc<JwkSet>>, Fail> {
+        let discovery = if self.cfg.jwks_url.is_none() {
+            self.endpoints(io).await.map(|_| ())
+        } else {
+            Ok(())
+        };
+        let (keys, found) = {
+            let published = self
+                .published
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            (published.keys.clone(), published.found.clone())
+        };
+        if !same_key_snapshot(checked, keys.as_ref()) {
+            return Ok(keys);
+        }
+        discovery?;
+        let url = required_key_source(self.key_source(found.as_deref()))?;
+        let fetched = self.fetch_keys(io, url).await;
+        let published = self
+            .published
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !same_key_snapshot(checked, published.keys.as_ref())
+            || self.key_source(published.found.as_deref()) != Some(url)
+        {
+            return Ok(published.keys.clone());
+        }
+        drop(published);
+        fetched.map(|set| Some(Arc::new(set)))
+    }
+
+    /// Fetch and parse a key set without publishing it.
+    async fn fetch_keys<I: Io>(&self, io: &I, url: &str) -> Result<JwkSet, Fail> {
+        let answer = self.get(io, url, "key-set").await?;
         let parsed = JwkSet::parse(&answer.body)
             .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
         if parsed.skipped > 0 {
@@ -221,8 +345,7 @@ impl Provider {
                 ),
             );
         }
-        self.hold_keys(parsed.set);
-        Ok(())
+        Ok(parsed.set)
     }
 
     /// One GET of a document the issuer serves: discovery or the key set, in the issuer class (`Config::issuer_egress`:
@@ -258,4 +381,17 @@ impl Provider {
     pub(crate) fn reports(&self) -> &Reports {
         &self.reports
     }
+}
+
+fn required_key_source(source: Option<&str>) -> Result<&str, Fail> {
+    source.ok_or_else(|| {
+        Fail::failed_because(
+            failed::F_PROTOCOL,
+            "the discovery document has no 'jwks_uri'; set jwks_url explicitly",
+        )
+    })
+}
+
+fn same_key_snapshot(first: Option<&Arc<JwkSet>>, second: Option<&Arc<JwkSet>>) -> bool {
+    first.map(Arc::as_ptr) == second.map(Arc::as_ptr)
 }

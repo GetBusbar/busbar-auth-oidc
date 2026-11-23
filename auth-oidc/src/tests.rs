@@ -6,12 +6,12 @@
 //! host-driven cases (describe, open, the real signature check) are `auth-oidc-plugin/tests/suite.rs`.
 //!
 //! The scripted [`Host`] answers each request from a queue, records what was sent (the method, URL, body, egress
-//! class and trust handle) and every log line, and accepts a signature iff it is [`GOOD_SIG`]. Its futures never
-//! pend, so [`block_on`] polls them to completion.
+//! class and trust handle) and every log line, and accepts a signature iff it is [`GOOD_SIG`]. Its requests can
+//! yield once to let a test interleave two operations.
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -56,6 +56,7 @@ const NOW: u64 = 1_800_000_000;
 const GOOD_SIG: &[u8] = b"sig-ok";
 const JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"k1","n":"AQAB","e":"AQAB"}]}"#;
 const DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
+const UPDATED_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/current-keys","authorization_endpoint":"https://idp.example.com/current-authorize"}"#;
 /// RFC 7636 Appendix B: the 32 octets the scripted DRBG answers, their base64url-no-pad verifier, and that
 /// verifier's S256 challenge.
 const RFC_OCTETS: [u8; 32] = [
@@ -85,6 +86,7 @@ struct Host {
     sent: Mutex<Vec<Sent>>,
     secret: Option<Vec<u8>>,
     logs: Mutex<Vec<(u32, u16, String)>>,
+    pause_calls: bool,
     /// What the DRBG answers (repeated to fill the buffer); `None` is a failed DRBG.
     rng: Option<[u8; 32]>,
     /// A failing digest service.
@@ -101,6 +103,7 @@ impl Host {
             sent: Mutex::new(Vec::new()),
             secret: None,
             logs: Mutex::new(Vec::new()),
+            pause_calls: false,
             rng: Some(RFC_OCTETS),
             digest_fails: false,
             digested: Mutex::new(Vec::new()),
@@ -222,6 +225,18 @@ impl Io for Host {
                 egress: call.egress,
                 trust: call.trust.0,
             });
+        if self.pause_calls {
+            let mut first_poll = true;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut first_poll, false) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
         self.answers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1360,13 +1375,14 @@ fn a_destination_the_guard_refuses_is_raised_once_as_the_declared_diagnostic() {
 }
 
 #[test]
-fn an_unknown_key_at_login_is_one_refetch_of_the_key_set_then_a_verdict() {
+fn an_unknown_key_at_login_is_retried_without_publishing_the_fetched_keys() {
     let p = Provider::new(settings(WIRED));
     p.hold_keys(
         JwkSet::parse(br#"{"keys":[{"kty":"RSA","kid":"old","n":"AQAB","e":"AQAB"}]}"#)
             .unwrap()
             .set,
     );
+    let held = p.keys().unwrap();
     let host = Host::new();
     host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
     // The settings name no key-set URL, so the refetch first asks discovery where the keys are.
@@ -1389,6 +1405,7 @@ fn an_unknown_key_at_login_is_one_refetch_of_the_key_set_then_a_verdict() {
             "https://idp.example.com/keys",
         ]
     );
+    assert!(Arc::ptr_eq(&p.keys().unwrap(), &held));
 }
 
 // ------------------------------------------------------------------------------------------ open and refresh
@@ -1545,6 +1562,64 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_old_set_on
         failed::F_PROTOCOL
     );
     assert_eq!(oidc.provider.keys().unwrap().keys.len(), 1);
+}
+
+#[test]
+fn refresh_commits_a_new_discovered_key_source_only_with_its_keys() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    let held_discovery = oidc.provider.discovered().unwrap();
+    let held_keys = oidc.provider.keys().unwrap();
+
+    host.answer(200, &[], UPDATED_DISCOVERY)
+        .unreachable(NeedErr::Unavailable);
+    assert_eq!(
+        block_on(oidc.refreshed(&host)).unwrap_fail().code(),
+        failed::F_UNAVAILABLE
+    );
+    assert_eq!(
+        host.sent().last().unwrap().url,
+        "https://idp.example.com/current-keys"
+    );
+    assert!(Arc::ptr_eq(
+        &oidc.provider.discovered().unwrap(),
+        &held_discovery
+    ));
+    assert!(Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held_keys));
+
+    host.answer(200, &[], UPDATED_DISCOVERY)
+        .answer(200, &[], JWKS);
+    block_on(oidc.refreshed(&host)).unwrap();
+    assert_eq!(
+        oidc.provider.discovered().unwrap().jwks_uri.as_deref(),
+        Some("https://idp.example.com/current-keys")
+    );
+    assert!(!Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held_keys));
+}
+
+#[test]
+fn overlapping_cold_discoveries_keep_and_return_the_installed_endpoints() {
+    let p = Provider::new(settings(""));
+    let first = Host {
+        pause_calls: true,
+        ..Host::new()
+    };
+    first.answer(200, &[], DISCOVERY);
+    let mut lookup = std::pin::pin!(p.authorization_endpoint(&first));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(lookup.as_mut().poll(&mut cx).is_pending());
+
+    let winner = Host::new();
+    winner.answer(200, &[], UPDATED_DISCOVERY);
+    let endpoint = block_on(p.authorization_endpoint(&winner)).unwrap();
+    assert_eq!(
+        endpoint.as_deref(),
+        Some("https://idp.example.com/current-authorize")
+    );
+    assert_eq!(block_on(lookup).unwrap(), endpoint);
+    assert_eq!(p.discovered().unwrap().authorization_endpoint, endpoint);
 }
 
 mod custody;

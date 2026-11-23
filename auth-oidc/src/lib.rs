@@ -19,7 +19,7 @@
 //!   not name is `KEYS_STALE`: core refreshes once and asks again. The answer states `F_EXPIRES_AT_S` (the token's
 //!   `exp`); this plugin names no cache time, so core's default applies, bounded by that expiry.
 //! * `login` (async, `FB_LOGIN_REDIRECT`): BEGIN answers the authorize URL, COMPLETE the token exchange and the
-//!   verified `id_token`'s identity (module `login`).
+//!   verified `id_token`'s identity (module `login`). Keys fetched for a login retry stay local to that request.
 //! * `refresh` (async): re-fetch discovery when a setting omits an endpoint, re-fetch the key set, and state
 //!   `F_NEXT_REFRESH_S`.
 //!
@@ -117,9 +117,9 @@ impl Oidc {
     async fn warm<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let cfg = self.provider.config();
         if cfg.jwks_url.is_none() {
-            self.provider.discover(io).await?;
+            self.provider.warm_discovery(io).await?;
         } else if cfg.needs_discovery() {
-            if let Err(e) = self.provider.discover(io).await {
+            if let Err(e) = self.provider.warm_discovery(io).await {
                 io.log(
                     level::WARN,
                     0,
@@ -127,7 +127,7 @@ impl Oidc {
                 );
             }
         }
-        if let Err(e) = self.provider.refresh_keys(io).await {
+        if let Err(e) = self.provider.warm_keys(io).await {
             io.log(
                 level::WARN,
                 0,
@@ -139,27 +139,12 @@ impl Oidc {
 
     /// The `refresh` body over any host.
     async fn refreshed<I: Io>(&self, io: &I) -> Result<Reply, Fail> {
-        let cfg = self.provider.config();
-        if cfg.needs_discovery() {
-            if let Err(e) = self.provider.discover(io).await {
-                // What was held keeps serving; with nothing held and no configured key-set URL there is nothing
-                // to fetch the keys from.
-                if self.provider.discovered().is_none() && cfg.jwks_url.is_none() {
-                    return Err(e);
-                }
-                io.log(
-                    level::WARN,
-                    0,
-                    &format!(
-                        "the discovery document could not be refreshed: {}",
-                        e.text()
-                    ),
-                );
-            }
-        }
-        self.provider.refresh_keys(io).await?;
+        self.provider.refresh(io).await?;
         let mut reply = Reply::new();
-        reply.put_fact(auth::F_NEXT_REFRESH_S, cfg.jwks_ttl_secs())?;
+        reply.put_fact(
+            auth::F_NEXT_REFRESH_S,
+            self.provider.config().jwks_ttl_secs(),
+        )?;
         Ok(reply)
     }
 }
