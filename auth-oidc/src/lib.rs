@@ -202,8 +202,7 @@ impl Open for Oidc {
             .secret_path("/client_secret")
             .trust_path("/ca_cert_pem")
             .errors(ERRORS)
-            // Both names until E01 phase 2: the cohort engine reads only D_CRED_HEADER.
-            .item_text(atag::D_CRED_HEADER, AUTHORIZATION_HEADER)
+            // The credential line (D_CARRIER): core strips it upstream whatever the verdict.
             .item_pod_nested(
                 atag::D_CARRIER,
                 &auth::CarrierRec {
@@ -296,7 +295,7 @@ fn presented<'r>(req: &'r AuthReq<'_>) -> Presented<'r> {
 }
 
 impl Auth for Oidc {
-    /// Judge the Bearer. The `authorization` line is declared (`D_CRED_HEADER`, `D_CARRIER`), so core strips it upstream whatever
+    /// Judge the Bearer. The `authorization` line is declared (`D_CARRIER`), so core strips it upstream whatever
     /// the verdict and keys its verdict cache on it.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
         let token = match presented(req) {
