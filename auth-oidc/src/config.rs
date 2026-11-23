@@ -150,6 +150,12 @@ impl Config {
                 "settings.issuer: must not have surrounding whitespace",
             ));
         }
+        // Browser login state stores the issuer's UTF-8 length in a u16.
+        if issuer.len() > usize::from(u16::MAX) {
+            return Err(config_refusal(
+                "settings.issuer: must be at most 65535 bytes in UTF-8",
+            ));
+        }
         let audience = required(value, "audience")?;
         let config = Config {
             issuer: issuer.to_owned(),
@@ -325,7 +331,7 @@ fn optional_ref(value: &Value, key: &str, tag: &str) -> Result<Option<u32>, Fail
     })
 }
 
-/// The `scopes` list: strings, none blank.
+/// The `scopes` list: one RFC 6749 §3.3 scope-token per string.
 fn scopes(value: &Value) -> Result<Vec<String>, Fail> {
     let Some(member) = value.get("scopes") else {
         return Ok(Vec::new());
@@ -335,19 +341,21 @@ fn scopes(value: &Value) -> Result<Vec<String>, Fail> {
     };
     let mut out = Vec::with_capacity(list.len());
     for (at, entry) in list.iter().enumerate() {
-        match entry.as_str() {
-            Some(scope) if !scope.trim().is_empty() => out.push(scope.to_owned()),
-            Some(_) => {
-                return Err(config_refusal(format!(
-                    "settings.scopes[{at}]: a scope must not be blank"
-                )))
-            }
-            None => {
-                return Err(config_refusal(format!(
-                    "settings.scopes[{at}]: must be a string"
-                )))
-            }
+        let Some(scope) = entry.as_str() else {
+            return Err(config_refusal(format!(
+                "settings.scopes[{at}]: must be a string"
+            )));
+        };
+        if scope.is_empty()
+            || !scope
+                .bytes()
+                .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+        {
+            return Err(config_refusal(format!(
+                "settings.scopes[{at}]: must be one OAuth scope token (RFC 6749 §3.3)"
+            )));
         }
+        out.push(scope.to_owned());
     }
     Ok(out)
 }

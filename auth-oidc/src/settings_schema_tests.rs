@@ -3,7 +3,7 @@
 
 //! The embedded schema (what core validates the bound settings against before `check` and `open`) and the plugin's
 //! own settings reader agree on representative settings: each document is accepted by both or refused by both.
-//! URL validity is the reader's alone (the schema states no URL format), so no case here turns on it.
+//! The reader also checks URL validity and the issuer UTF-8 byte limit.
 
 use serde_json::{json, Value};
 
@@ -67,7 +67,18 @@ fn the_schema_matches_the_settings_reader() {
         ("client_secret", json!({"$secret": 2, "extra": 1}), false),
         ("client_secret", json!("hunter2"), false),
         ("scopes", json!(["profile"]), true),
+        (
+            "scopes",
+            json!(["!", "#", "[", "]", "~", "api://read"]),
+            true,
+        ),
+        ("scopes", json!([""]), false),
         ("scopes", json!(["profile", " "]), false),
+        ("scopes", json!(["profile email"]), false),
+        ("scopes", json!(["profile\n"]), false),
+        ("scopes", json!(["profile\""]), false),
+        ("scopes", json!(["profile\\"]), false),
+        ("scopes", json!(["pröfile"]), false),
         ("scopes", json!("profile"), false),
         ("surprise", json!(1), false),
     ] {

@@ -628,9 +628,8 @@ pub(crate) fn scope_value(configured: &[String], extra: &[&str]) -> String {
     scopes.join(" ")
 }
 
-/// The OAuth authorization-code authorize URL at `endpoint`: `response_type=code`, `client_id`, `redirect_uri`,
-/// `scope`, `state`, PKCE `code_challenge` with `code_challenge_method=S256`, and `nonce`. Structurally cannot
-/// contain a `client_secret`.
+/// The OAuth authorization-code request URL at a validated, fragment-free `endpoint`. The generated parameters
+/// replace any values for the same names in the endpoint query. All other parameters retain their original encoding.
 pub(crate) fn authorize_url(
     endpoint: &str,
     client_id: &str,
@@ -640,18 +639,35 @@ pub(crate) fn authorize_url(
     code_challenge: &str,
     nonce: &str,
 ) -> String {
-    let query = Form::new()
-        .pair("response_type", "code")
-        .pair("client_id", client_id)
-        .pair("redirect_uri", redirect_uri)
-        .pair("scope", scope)
-        .pair("state", state)
-        .pair("code_challenge", code_challenge)
-        .pair("code_challenge_method", "S256")
-        .pair("nonce", nonce)
-        .into_query();
-    let sep = if endpoint.contains('?') { '&' } else { '?' };
-    format!("{endpoint}{sep}{query}")
+    let fields = [
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("scope", scope),
+        ("state", state),
+        ("code_challenge", code_challenge),
+        ("code_challenge_method", "S256"),
+        ("nonce", nonce),
+    ];
+    let (base, existing_query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+    let mut url = String::from(base);
+    url.push('?');
+    for pair in existing_query.split('&') {
+        let Some((name, _)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
+            continue;
+        };
+        if !fields.iter().any(|(field, _)| *field == name.as_ref()) {
+            url.push_str(pair);
+            url.push('&');
+        }
+    }
+
+    let mut query = Form::new();
+    for (name, value) in fields {
+        query = query.pair(name, value);
+    }
+    url.push_str(&query.into_query());
+    url
 }
 
 #[cfg(test)]

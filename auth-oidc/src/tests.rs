@@ -876,6 +876,26 @@ fn settings_in_no_known_shape_are_refused_naming_the_key() {
 }
 
 #[test]
+fn the_issuer_must_fit_the_login_state_length_prefix() {
+    let prefix = "https://issuer.example/";
+    let limit = usize::from(u16::MAX);
+    let path = "é".repeat((limit - prefix.len()) / 2);
+    let issuer = format!("{prefix}{path}");
+    assert_eq!(issuer.len(), limit);
+    let settings_json =
+        |issuer: &str| format!(r#"{{"issuer":"{issuer}","audience":"{AUDIENCE}"}}"#);
+    let config = migrate::settle(settings_json(&issuer).as_bytes())
+        .unwrap()
+        .config;
+    assert_eq!(config.issuer, issuer);
+
+    let oversized = format!("{issuer}a");
+    let fail = migrate::settle(settings_json(&oversized).as_bytes()).unwrap_err();
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().contains("settings.issuer"));
+}
+
+#[test]
 fn discovery_matters_only_while_an_endpoint_is_unnamed() {
     assert!(settings("").needs_discovery());
     let all = r#","jwks_url":"https://x/k","authorization_endpoint":"https://x/a","token_endpoint":"https://x/t""#;
@@ -1032,7 +1052,7 @@ fn the_challenge_begin_sends_is_the_s256_of_the_verifier_complete_exchanges() {
     // Core seals BEGIN's STATE and hands it back to COMPLETE, beside its own (retired) L_CODE_VERIFIER.
     let token = jwt(
         HEADER,
-        &claims_for_audience(BROWSER_CLIENT_ID, r#","nonce":"nonce-1""#),
+        &claims_for_audience(BROWSER_CLIENT_ID, r#","nonce":"nonce-1","iat":1800000000"#),
         GOOD_SIG,
     );
     host.answer(200, &[], &token_answer(&token));
@@ -1087,9 +1107,9 @@ fn begin_is_failed_when_the_host_cannot_draw_or_hash_the_verifier() {
 }
 
 #[test]
-fn begin_appends_to_an_authorize_endpoint_that_already_has_a_query() {
+fn begin_replaces_generated_parameters_and_retains_other_endpoint_parameters() {
     let url = authorize_url(
-        "https://x/a?tenant=t",
+        "https://x/a?tenant=t%2bx+y&state=old&%73tate=stale&client%5fid=old&nonce&flag&tenant=other",
         "c",
         "openid",
         "https://r",
@@ -1097,7 +1117,11 @@ fn begin_appends_to_an_authorize_endpoint_that_already_has_a_query() {
         "ch",
         "n",
     );
-    assert!(url.starts_with("https://x/a?tenant=t&response_type=code&client_id=c"));
+    assert_eq!(
+        url,
+        "https://x/a?tenant=t%2bx+y&flag&tenant=other&response_type=code&client_id=c\
+         &redirect_uri=https%3A%2F%2Fr&scope=openid&state=s&code_challenge=ch&code_challenge_method=S256&nonce=n"
+    );
     assert_eq!(scope_value(&[], &[" ", "a", "a"]), "openid a");
 }
 

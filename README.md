@@ -126,7 +126,7 @@ discovery document is held.
 | `ca_cert_pem` | no | — | The issuer's own root CA, bound by core as a trust anchor (`{"$trust": n}`) and lent to every request the plugin sends. It pins the issuer: core trusts that CA alone for those requests, never the public roots or the other policy roots beside it. |
 | `client_id` | no | `audience` | The OAuth `client_id` presented on the browser-login authorize URL and token exchange. The login's `id_token` must list this as its sole audience in `aud` and match it in `azp` when that claim is present. |
 | `client_secret` | no | — | A SECRET REFERENCE bound by core (`{"$secret": n}`, from the browser login's `client_secret`), never the secret itself: the plugin reads it through the SECRET Need at the one login step that sends it (the token exchange's form body) and wipes it after. Absent for a public client. |
-| `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. A blank entry is refused at load. Entra ID needs `profile` here: it puts `oid` in an id_token only then, and its `sub` is pairwise per application, so without it login identities would not match bearer identities (`oid`). |
+| `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. Each entry must be one scope token as defined by RFC 6749 §3.3. Entra ID needs `profile` here: it puts `oid` in an id_token only then, and its `sub` is pairwise per application, so without it login identities would not match bearer identities (`oid`). |
 | `authorization_endpoint` | no | discovered from `issuer` | The IdP authorize endpoint for browser login. When omitted, the plugin looks for it in the discovery document starting at `open`. Browser login requires an authorization endpoint and a host-provided nonce. |
 | `token_endpoint` | no | discovered from `issuer` | The IdP token endpoint for the browser-login code exchange. Discovered like `authorization_endpoint` when omitted. |
 
@@ -177,8 +177,8 @@ The plugin holds no data of its own, so it has no data marker and nothing to ref
   (see above): a configured plaintext `jwks_url` loads, and the host's guard decides at the fetch.
 - A successful `{"keys":[]}` JWKS response authoritatively withdraws all signing keys. The
   previous key set is retained only for a failed fetch or a malformed document.
-- A blank optional setting or `scopes` entry is refused at load; a blank scope a login requests
-  is left out of the authorize URL (RFC 6749 §3.3).
+- At load, a blank optional setting or an invalid configured OAuth scope token is refused.
+  A blank scope supplied at login is left out of the authorize URL (RFC 6749 §3.3).
 - A JWT whose JOSE header is not a JSON object, a JWKS that is not an object and a `keys` entry
   that is not an object are refused or skipped as RFC 7515 §4 and RFC 7517 §5 say.
 - A token endpoint's answer that is not a JSON object, or whose `id_token` is missing or not a
