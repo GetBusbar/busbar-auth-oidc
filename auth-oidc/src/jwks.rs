@@ -198,7 +198,11 @@ fn text(entry: &Value, name: &str) -> Result<Option<String>, ()> {
 /// The key material `kty` names, decoded from the entry's base64url members.
 fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
     let field = |name: &str, what: &'static str| -> Result<Vec<u8>, &'static str> {
-        let encoded = text(entry, name).ok().flatten().ok_or(what)?;
+        let encoded = text(entry, name)
+            .ok()
+            .flatten()
+            .filter(|encoded| !encoded.is_empty())
+            .ok_or(what)?;
         URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| "a key member is not base64url")
@@ -216,6 +220,9 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
             Material::Rsa { n, e }
         }
         "EC" => {
+            let Some(crv) = crv.filter(|curve| !curve.is_empty()) else {
+                return Material::Unusable("an EC key has no curve");
+            };
             let mut point = match field("x", "an EC key has no x coordinate") {
                 Ok(x) => x,
                 Err(why) => return Material::Unusable(why),
@@ -225,7 +232,7 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
                 Err(why) => return Material::Unusable(why),
             };
             // RFC 7518 sections 6.2.1.2 and 6.2.1.3: each P-256 coordinate is exactly 32 octets.
-            if crv == Some("P-256") && (point.len() != 32 || y.len() != 32) {
+            if crv == "P-256" && (point.len() != 32 || y.len() != 32) {
                 return Material::Unusable("a P-256 coordinate is not 32 bytes");
             }
             point.insert(0, 0x04);

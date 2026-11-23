@@ -755,6 +755,27 @@ fn a_key_set_rejects_an_array_of_malformed_supported_keys() {
 }
 
 #[test]
+fn rsa_keys_need_nonempty_modulus_and_exponent() {
+    for body in [
+        r#"{"keys":[{"kty":"RSA","n":"","e":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"AQAB","e":""}]}"#,
+    ] {
+        assert!(JwkSet::parse(body.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn ec_keys_need_a_curve_name() {
+    for body in [
+        r#"{"keys":[{"kty":"EC","x":"AQAB","y":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"EC","crv":null,"x":"AQAB","y":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"EC","crv":"","x":"AQAB","y":"AQAB"}]}"#,
+    ] {
+        assert!(JwkSet::parse(body.as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn a_key_set_accepts_withdrawal_of_all_signing_keys() {
     for body in [
         r#"{"keys":[]}"#,
@@ -1880,6 +1901,27 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_held_set_o
         );
         assert!(Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held));
     }
+}
+
+#[test]
+fn a_named_unsupported_curve_can_replace_the_held_signing_keys() {
+    let oidc = plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
+    ));
+    oidc.provider.hold_keys(keys());
+    let host = Host::new();
+    let coordinate = b64(&[1; 48]);
+    host.answer(
+        200,
+        &[],
+        &format!(
+            r#"{{"keys":[{{"kty":"EC","kid":"other","crv":"P-384","x":"{coordinate}","y":"{coordinate}"}}]}}"#
+        ),
+    );
+    block_on(oidc.refreshed(&host)).unwrap();
+    let held = oidc.provider.keys().unwrap();
+    assert_eq!(held.keys.len(), 1);
+    assert_eq!(held.keys[0].crv.as_deref(), Some("P-384"));
 }
 
 #[test]
