@@ -37,7 +37,7 @@ use busbar_plugin_abi::secure::SecureVec;
 
 use crate::claims::Verifier;
 use crate::form::{query_value, Form};
-use crate::http::{outage, FORM_HEADERS, MAX_BODY};
+use crate::http::{outage, Endpoint, FORM_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
 use crate::jwt;
 use crate::keys::Provider;
@@ -439,10 +439,11 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         cert: None,
         egress: egress::DEFAULT,
     };
-    let answer = io
-        .call(&call)
-        .await
-        .map_err(|e| provider.reports().unreached(io, e, "token", &token_url))?;
+    let answer = io.call(&call).await.map_err(|e| {
+        provider
+            .reports()
+            .unreached(io, e, Endpoint::Token, &token_url)
+    })?;
     drop(form);
     if !(200..300).contains(&answer.status) {
         return Err(refused_exchange(io, &answer));
@@ -547,7 +548,7 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
             answer.status
         ),
     );
-    outage("token", answer, None, io.now_s())
+    outage(Endpoint::Token, answer, None, io.now_s())
 }
 
 /// The RFC 6749 §5.2 error a token-endpoint `body` carries: the allow-listed code; `None` for any other string, or

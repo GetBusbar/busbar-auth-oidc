@@ -10,8 +10,8 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::jwt::{Why, ALG_ES256, ALG_RS256};
 
-/// The decoded, verify-ready key material of one [`Jwk`]. `Unusable` carries the reason a per-request decode
-/// would raise, so one odd key in a set never poisons the parse of the whole set.
+/// The decoded key material of one [`Jwk`]. `Unusable` preserves the reason for an unsupported key type or
+/// malformed material, including for a malformed entry retained alongside valid keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Material {
     /// RSA modulus and public exponent, big-endian (from `n` and `e`).
@@ -26,7 +26,7 @@ pub(crate) enum Material {
         /// `0x04 || X || Y`.
         point: Vec<u8>,
     },
-    /// The material was absent, not base64url, or a P-256 coordinate that is not 32 bytes.
+    /// The key type is unsupported or its material cannot be decoded.
     Unusable(&'static str),
 }
 
@@ -95,9 +95,9 @@ pub(crate) struct Parsed {
 }
 
 impl JwkSet {
-    /// Parse a JWKS document (the body of a `jwks_uri` GET). A document that parses but carries no keys is
-    /// authoritative (the provider may have withdrawn every signing key); a nonempty one whose entries are all
-    /// malformed is an error.
+    /// Parse a JWKS document (the body of a `jwks_uri` GET). An empty array or one containing only valid keys
+    /// unsuitable for verification can withdraw the provider's signing keys. A nonempty array containing only
+    /// malformed entries is an error.
     ///
     /// # Errors
     /// Text naming why the document is not a key set (never echoing it).
@@ -119,8 +119,13 @@ impl JwkSet {
             }
         }
         let skipped = seen - set.keys.len();
-        if set.keys.is_empty() && seen > 0 {
-            return Err("the key set holds no usable key");
+        if seen > 0
+            && set.keys.iter().all(|key| {
+                matches!(key.kty.as_str(), "RSA" | "EC")
+                    && matches!(key.material, Material::Unusable(_))
+            })
+        {
+            return Err("the key set holds only malformed entries");
         }
         Ok(Parsed { set, skipped })
     }

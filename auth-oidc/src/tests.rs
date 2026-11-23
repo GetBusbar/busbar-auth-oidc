@@ -56,8 +56,10 @@ const BROWSER_CLIENT_ID: &str = "browser-client";
 const NOW: u64 = 1_800_000_000;
 const GOOD_SIG: &[u8] = b"sig-ok";
 const JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"k1","n":"AQAB","e":"AQAB"}]}"#;
+const MALFORMED_JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"incomplete"},{"kty":"EC","kid":"short","crv":"P-256","x":"AQAB","y":"AQAB"}]}"#;
 const DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
 const UPDATED_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/current-keys","authorization_endpoint":"https://idp.example.com/current-authorize"}"#;
+const SPARSE_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com"}"#;
 /// RFC 7636 Appendix B: the 32 octets the scripted DRBG answers, their base64url-no-pad verifier, and that
 /// verifier's S256 challenge.
 const RFC_OCTETS: [u8; 32] = [
@@ -688,7 +690,8 @@ fn a_key_that_cannot_sign_never_verifies() {
         r#"{"kty":"RSA","kid":"k1"}"#,
         r#"{"kty":"EC","kid":"k1","crv":"P-256","x":"AQAB","y":"AQAB"}"#,
     ] {
-        let set = JwkSet::parse(format!(r#"{{"keys":[{key}]}}"#).as_bytes())
+        let sibling = r#"{"kty":"RSA","kid":"other","n":"AQAB","e":"AQAB"}"#;
+        let set = JwkSet::parse(format!(r#"{{"keys":[{key},{sibling}]}}"#).as_bytes())
             .unwrap()
             .set;
         let outcome = judge(&Host::new(), Some(&set), &bearer(), &good_token(""), NOW);
@@ -740,16 +743,27 @@ fn a_key_set_skips_entries_that_are_not_keys_and_refuses_one_that_is_nothing_but
     .unwrap();
     assert_eq!(parsed.set.keys.len(), 1);
     assert_eq!(parsed.skipped, 3);
-    // No keys at all is authoritative: the provider may have withdrawn them.
-    assert!(JwkSet::parse(br#"{"keys":[]}"#)
-        .unwrap()
-        .set
-        .keys
-        .is_empty());
     assert!(JwkSet::parse(br#"{"keys":["junk"]}"#).is_err());
     assert!(JwkSet::parse(br#"{"nokeys":[]}"#).is_err());
     assert!(JwkSet::parse(b"[]").is_err());
     assert!(JwkSet::parse(b"not json").is_err());
+}
+
+#[test]
+fn a_key_set_rejects_an_array_of_malformed_supported_keys() {
+    assert!(JwkSet::parse(MALFORMED_JWKS.as_bytes()).is_err());
+}
+
+#[test]
+fn a_key_set_accepts_withdrawal_of_all_signing_keys() {
+    for body in [
+        r#"{"keys":[]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"other","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"RSA","kid":"enc","use":"enc","n":"AQAB","e":"AQAB"}]}"#,
+    ] {
+        let set = JwkSet::parse(body.as_bytes()).unwrap().set;
+        assert!(set.select(None, ALG_RS256).next().is_none());
+    }
 }
 
 #[test]
@@ -765,9 +779,10 @@ fn an_ec_key_needs_two_32_byte_coordinates() {
     point.extend_from_slice(&x_bytes);
     point.extend_from_slice(&y_bytes);
     assert_eq!(ok.set.keys[0].material, crate::jwks::Material::Ec { point });
-    let short =
-        JwkSet::parse(br#"{"keys":[{"kty":"EC","kid":"e","crv":"P-256","x":"AQAB","y":"AQAB"}]}"#)
-            .unwrap();
+    let short = JwkSet::parse(
+        br#"{"keys":[{"kty":"EC","kid":"e","crv":"P-256","x":"AQAB","y":"AQAB"},{"kty":"RSA","kid":"other","n":"AQAB","e":"AQAB"}]}"#,
+    )
+    .unwrap();
     assert!(matches!(
         short.set.keys[0].material,
         crate::jwks::Material::Unusable(_)
@@ -796,7 +811,7 @@ fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
         assert!(parse_discovery(bad.as_bytes(), ISSUER).is_err(), "{bad}");
     }
     // A member that is absent is just absent.
-    let bare = parse_discovery(br#"{"issuer":"https://idp.example.com"}"#, ISSUER).unwrap();
+    let bare = parse_discovery(SPARSE_DISCOVERY.as_bytes(), ISSUER).unwrap();
     assert!(bare.jwks_uri.is_none() && bare.token_endpoint.is_none());
 }
 
@@ -1734,6 +1749,31 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
 }
 
 #[test]
+fn warming_requires_discovery_to_supply_an_unconfigured_key_url() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], SPARSE_DISCOVERY);
+    let fail = block_on(oidc.warm(&host)).unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_PROTOCOL)
+    );
+    assert!(oidc.provider.discovered().is_none());
+    assert!(oidc.provider.keys().is_none());
+}
+
+#[test]
+fn warming_accepts_sparse_discovery_with_a_configured_key_url() {
+    let oidc = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
+    let host = Host::new();
+    host.answer(200, &[], SPARSE_DISCOVERY)
+        .answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(oidc.provider.discovered().unwrap().jwks_uri.is_none());
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+}
+
+#[test]
 fn missing_provider_metadata_is_an_outage_with_status_and_retry_after() {
     let host = Host::new();
     host.answer(404, &[("retry-after", "30")], "Not Found");
@@ -1831,13 +1871,15 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_held_set_o
     let fail = block_on(oidc.refreshed(&host)).unwrap_fail();
     assert_eq!(fail.code(), failed::F_UPSTREAM);
     assert_k1_held();
-    // A document that is not a key set is a protocol failure, never an empty set.
-    host.answer(200, &[], r#"{"keys":["junk"]}"#);
-    assert_eq!(
-        block_on(oidc.refreshed(&host)).unwrap_fail().code(),
-        failed::F_PROTOCOL
-    );
-    assert_k1_held();
+    let held = oidc.provider.keys().unwrap();
+    for body in [r#"{"keys":["junk"]}"#, MALFORMED_JWKS] {
+        host.answer(200, &[], body);
+        assert_eq!(
+            block_on(oidc.refreshed(&host)).unwrap_fail().code(),
+            failed::F_PROTOCOL
+        );
+        assert!(Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held));
+    }
 }
 
 #[test]

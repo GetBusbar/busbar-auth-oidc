@@ -21,7 +21,7 @@ use sonic_rs::{JsonValueTrait, Value};
 
 use crate::claims::untrusted;
 use crate::config::Config;
-use crate::http::{outage, Reports, JSON_HEADERS, MAX_BODY};
+use crate::http::{outage, Endpoint, Reports, JSON_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
 use crate::jwks::JwkSet;
 
@@ -177,10 +177,11 @@ impl Provider {
     /// Fetch and validate discovery without publishing it.
     async fn fetch_discovery<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
         let url = self.cfg.discovery_url();
-        let answer = self.get(io, &url, "discovery").await?;
-        parse_discovery(&answer.body, &self.cfg.issuer)
-            .map(Arc::new)
-            .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))
+        let answer = self.get(io, &url, Endpoint::Discovery).await?;
+        let found = parse_discovery(&answer.body, &self.cfg.issuer)
+            .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
+        required_key_source(self.key_source(Some(&found)))?;
+        Ok(Arc::new(found))
     }
 
     /// Fill an empty discovery slot on demand. A concurrent publication wins even if this fetch failed.
@@ -332,7 +333,7 @@ impl Provider {
 
     /// Fetch and parse a key set without publishing it.
     async fn fetch_keys<I: Io>(&self, io: &I, url: &str) -> Result<JwkSet, Fail> {
-        let answer = self.get(io, url, "key-set").await?;
+        let answer = self.get(io, url, Endpoint::KeySet).await?;
         let parsed = JwkSet::parse(&answer.body)
             .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
         if parsed.skipped > 0 {
@@ -355,7 +356,7 @@ impl Provider {
         &self,
         io: &I,
         url: &str,
-        what: &'static str,
+        endpoint: Endpoint,
     ) -> Result<crate::io::Answer, Fail> {
         let call = Call {
             method: "GET",
@@ -370,9 +371,9 @@ impl Provider {
         let answer = io
             .call(&call)
             .await
-            .map_err(|e| self.reports.unreached(io, e, what, url))?;
+            .map_err(|e| self.reports.unreached(io, e, endpoint, url))?;
         if !(200..300).contains(&answer.status) {
-            return Err(outage(what, &answer, None, io.now_s()));
+            return Err(outage(endpoint, &answer, None, io.now_s()));
         }
         Ok(answer)
     }

@@ -42,37 +42,62 @@ pub(crate) const FORM_HEADERS: &[(&str, &[u8])] = &[
 /// The largest body any of these requests may answer.
 pub(crate) const MAX_BODY: u64 = 1 << 20;
 
-/// The destination refusals already raised as the declared diagnostic: each is raised once per instance, not once
-/// per request.
+/// The roles of the provider endpoints this plugin calls.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Endpoint {
+    /// OpenID provider metadata.
+    Discovery,
+    /// The provider's JSON Web Key Set.
+    KeySet,
+    /// The token exchange.
+    Token,
+}
+
+impl Endpoint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::KeySet => "key-set",
+            Self::Token => "token",
+        }
+    }
+}
+
+/// Which endpoint roles have already raised a destination refusal in this instance.
 #[derive(Default)]
 pub(crate) struct Reports {
-    raised: Mutex<HashSet<String>>,
+    raised: Mutex<HashSet<Endpoint>>,
 }
 
 impl Reports {
-    /// Whether the refusal `why` is met for the first time by this instance.
-    fn first(&self, why: &str) -> bool {
+    /// Whether this is the first refusal for the endpoint's role.
+    fn first(&self, endpoint: Endpoint) -> bool {
         self.raised
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(why.to_owned())
+            .insert(endpoint)
     }
 
-    /// The Fail for a request whose destination was not reached (or that the host refused to reach). A refusal by
-    /// the host's guard is also raised once as the declared diagnostic, naming the host and the endpoint's role.
-    pub(crate) fn unreached<I: Io>(&self, io: &I, e: NeedErr, what: &str, url: &str) -> Fail {
+    /// The Fail for a request whose destination was not reached (or that the host refused to reach). The first
+    /// guard refusal for each endpoint role also raises the declared diagnostic, naming that destination's host.
+    pub(crate) fn unreached<I: Io>(
+        &self,
+        io: &I,
+        e: NeedErr,
+        endpoint: Endpoint,
+        url: &str,
+    ) -> Fail {
         let fail = Fail::from(e);
         if e != NeedErr::Denied {
             return fail;
         }
-        let host = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .unwrap_or_else(|| String::from("?"));
-        let line = format!(
-            "the {what} endpoint at host {host} was refused by the host's destination guard"
-        );
-        if self.first(&line) {
+        if self.first(endpoint) {
+            let parsed = url::Url::parse(url).ok();
+            let host = parsed.as_ref().and_then(url::Url::host_str).unwrap_or("?");
+            let name = endpoint.name();
+            let line = format!(
+                "the {name} endpoint at host {host} was refused by the host's destination guard"
+            );
             io.log(level::WARN, errors::DESTINATION_REFUSED, &line);
         }
         fail.with_error(errors::DESTINATION_REFUSED)
@@ -81,11 +106,12 @@ impl Reports {
 
 /// The provider not serving: FAILED `F_UPSTREAM` with the provider's status as `FACT_BACKEND_STATUS` and its
 /// `Retry-After`, when it sent one, as `FACT_RETRY_AFTER_S` (core clamps and shows it, IF section 8.3 login outcomes).
-pub(crate) fn outage(what: &str, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
+pub(crate) fn outage(endpoint: Endpoint, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
+    let name = endpoint.name();
     let mut fail = Fail::failed_because(
         failed::F_UPSTREAM,
         format!(
-            "the {what} endpoint is not serving ({})",
+            "the {name} endpoint is not serving ({})",
             named(answer, code)
         ),
     )
