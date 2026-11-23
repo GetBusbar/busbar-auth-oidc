@@ -185,7 +185,7 @@ the version CI uses. busbar is a pinned git dependency (see
 [Dependencies](#dependencies) below).
 
 ```sh
-cargo build --release      # cdylib: target/release/libbusbar_auth_oidc_plugin.{so,dylib}
+cargo build --release --locked -p busbar-auth-oidc-plugin --lib --features dropped-in # cdylib: target/release/libbusbar_auth_oidc_plugin.{so,dylib}
 cargo test                 # unit tests + the suites (see Tests)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
