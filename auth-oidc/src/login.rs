@@ -214,6 +214,13 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         ));
     };
     let cfg = provider.config();
+    if cfg.token_endpoint.is_none()
+        && provider
+            .discovered()
+            .is_some_and(|metadata| metadata.token_endpoint.is_none())
+    {
+        return Err(missing_token_endpoint(io));
+    }
     let extra: Vec<&str> = input
         .scope
         .as_deref()
@@ -449,14 +456,24 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     }
     let id_token =
         id_token_of(&answer.body).map_err(|fail| with_retry_after(fail, &answer, io.now_s()))?;
-    drop(answer);
     let id_token_text = std::str::from_utf8(&id_token).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint's id_token is not UTF-8",
         )
     })?;
-    if !nonce_binds(id_token_text, nonce) {
+    let bound = nonce_binds(id_token_text, nonce).ok_or_else(|| {
+        with_retry_after(
+            Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the token endpoint returned an unreadable ID token payload",
+            ),
+            &answer,
+            io.now_s(),
+        )
+    })?;
+    drop(answer);
+    if !bound {
         io.log(
             level::WARN,
             0,
@@ -468,7 +485,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     let held = provider.keys();
     let mut verdict = judge(io, held.as_deref(), &verifier, id_token_text, io.now_s())?;
     if verdict == Verdict::KeysStale {
-        let keys = provider.login_keys(io, held.as_ref()).await?;
+        let keys = provider.login_keys(io, held).await?;
         verdict = judge(io, keys.as_deref(), &verifier, id_token_text, io.now_s())?;
     }
     match verdict {
@@ -516,18 +533,22 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
 }
 
 async fn token_endpoint_for_login<I: Io>(io: &I, provider: &Provider) -> Result<String, Fail> {
-    let Some(token_url) = provider.token_endpoint(io).await? else {
-        io.log(
-            level::WARN,
-            0,
-            "no token_endpoint is configured and the discovery document names none; login unavailable",
-        );
-        return Err(Fail::failed_because(
-            failed::F_UNAVAILABLE,
-            "no token_endpoint is configured or discovered",
-        ));
-    };
-    Ok(token_url)
+    provider
+        .token_endpoint(io)
+        .await?
+        .ok_or_else(|| missing_token_endpoint(io))
+}
+
+fn missing_token_endpoint<I: Io>(io: &I) -> Fail {
+    io.log(
+        level::WARN,
+        0,
+        "no token_endpoint is configured and the discovery document names none; login unavailable",
+    );
+    Fail::failed_because(
+        failed::F_UNAVAILABLE,
+        "no token_endpoint is configured or discovered",
+    )
 }
 
 /// What a non-2xx token answer is: a 400 or 401 carrying an RFC 6749 §5.2 error code is the provider declining the
@@ -612,23 +633,19 @@ fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
     }
 }
 
-/// The nonce binding: `true` when the id_token's (unverified) payload names `nonce` as its `nonce` claim, compared
+/// The nonce binding: `Some(true)` when the id_token's (unverified) payload names `nonce` as its `nonce` claim, compared
 /// in constant time. The binding is checked before the signature only because it is cheap; the signature check
-/// then covers the claim.
-pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> bool {
-    if nonce.is_empty() {
-        return false;
-    }
-    let Some(payload) = jwt::payload(id_token) else {
-        return false;
-    };
+/// then covers the claim. An unreadable compact payload or claims object yields `None`.
+pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> Option<bool> {
+    let payload = jwt::payload(id_token)?;
     let mut decoded = SecureVec::zeroed(payload.len());
-    let Ok(claims) = Fields::read_jwt(&payload, &mut decoded) else {
-        return false;
-    };
-    claims
-        .string("nonce")
-        .is_some_and(|claimed| ct_eq(claimed.as_bytes(), nonce.as_bytes()))
+    let claims = Fields::read_jwt(&payload, &mut decoded).ok()?;
+    claims.is_object().then(|| {
+        !nonce.is_empty()
+            && claims
+                .string("nonce")
+                .is_some_and(|claimed| ct_eq(claimed.as_bytes(), nonce.as_bytes()))
+    })
 }
 
 /// The space-delimited `scope` value: always `openid` first, then the configured scopes and the login's `extra`

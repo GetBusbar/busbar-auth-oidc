@@ -5,7 +5,7 @@ version = "1.6.0"
 publish.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "The OIDC auth plugin as a droppable busbar plugin: a cdylib exporting the MIN-3 auth kind. Drop it in the plugins folder, add `oidc` to auth.chain, and configure it under `identity-providers:`."
+description = "The OIDC provider plugin for the MIN-3 auth kind. Configure a named instance with module oidc under identity-providers and add its name to auth.chain."
 license.workspace = true
 
 [lints]

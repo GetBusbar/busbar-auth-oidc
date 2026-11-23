@@ -813,6 +813,7 @@ fn a_key_set_rejects_duplicate_members_and_incomplete_octet_pair_keys() {
     for body in [
         r#"{"keys":[],"keys":[]}"#,
         r#"{"keys":[{"kty":"RSA","kty":"RSA","n":"$modulus","e":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Aw","key_ops":["verify","verify"]}]}"#,
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
         r#"{"keys":[{"kty":"oct"}]}"#,
         r#"{"keys":[{"kty":"AKP"}]}"#,
@@ -1314,6 +1315,18 @@ fn begin_refuses_what_it_cannot_serve() {
 }
 
 #[test]
+fn begin_stops_before_redirect_when_discovery_has_no_token_endpoint() {
+    let p = provider("");
+    let host = Host::new();
+    host.answer(200, &[], UPDATED_DISCOVERY);
+    let error = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (error.status(), error.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+}
+
+#[test]
 fn begin_discovers_the_authorize_endpoint_once_and_holds_it() {
     let p = provider("");
     let host = Host::new();
@@ -1444,13 +1457,15 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
         code(run_login(&host, &p, auth::LOGIN_COMPLETE, &stale).unwrap_fail()),
         (Status::REFUSED, auth::SECURITY_CHECK)
     );
-    assert!(nonce_binds(&id_token("", GOOD_SIG), "nonce-1"));
-    assert!(
-        !nonce_binds(&id_token("", GOOD_SIG), "nonce-2")
-            && !nonce_binds(&id_token("", GOOD_SIG), "")
+    assert_eq!(nonce_binds(&id_token("", GOOD_SIG), "nonce-1"), Some(true));
+    for nonce in ["nonce-2", ""] {
+        assert_eq!(nonce_binds(&id_token("", GOOD_SIG), nonce), Some(false));
+    }
+    assert_eq!(nonce_binds("not-a-jwt", "nonce-1"), None);
+    assert_eq!(
+        nonce_binds(&jwt(HEADER, &claims(""), GOOD_SIG), "nonce-1"),
+        Some(false)
     );
-    assert!(!nonce_binds("not-a-jwt", "nonce-1"));
-    assert!(!nonce_binds(&jwt(HEADER, &claims(""), GOOD_SIG), "nonce-1"));
 }
 
 #[test]
@@ -1473,8 +1488,8 @@ fn a_token_endpoint_republished_while_the_secret_is_pending_receives_the_exchang
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending());
     let changed = DISCOVERY.replace("/token", "/new-token");
-    metadata.answer(200, &[], &changed);
-    block_on(p.warm_discovery(&metadata)).unwrap();
+    metadata.answer(200, &[], &changed).answer(200, &[], JWKS);
+    block_on(p.refresh(&metadata)).unwrap();
     block_on(login).unwrap();
     assert_eq!(host.sent()[0].url, "https://idp.example.com/new-token");
 }
@@ -1630,6 +1645,8 @@ fn complete_classifies_callback_errors_without_exchanging_a_code() {
 #[test]
 fn delay_seconds_do_not_need_a_readable_host_clock() {
     assert_eq!(retry_after_at(b"15", None), Some(15));
+    assert_eq!(retry_after_at(b" \t15\t", None), Some(15));
+    assert_eq!(retry_after_at("\u{a0}15".as_bytes(), None), None);
     assert_eq!(retry_after_at(b"Fri, 01 Jan 2027 00:00:00 GMT", None), None);
 }
 
@@ -1749,6 +1766,7 @@ fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
         r#"{"access_token":"at"}"#,
         r#"{"id_token":null}"#,
         r#"{"id_token":7}"#,
+        r#"{"id_token":"unreadable"}"#,
     ] {
         host.answer(200, &[("retry-after", "25")], body);
         let fail = go().unwrap_fail();
@@ -2129,6 +2147,26 @@ fn refresh_commits_a_new_discovered_key_source_only_with_its_keys() {
         Some("https://idp.example.com/current-keys")
     );
     assert!(!Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held_keys));
+}
+
+#[test]
+fn a_pending_login_key_retry_releases_its_replaced_snapshot() {
+    let p = provider(r#","jwks_url":"https://idp.example.com/keys""#);
+    let checked = p.keys().unwrap();
+    let retired = Arc::downgrade(&checked);
+    let host = Host {
+        pause_calls: true,
+        ..Host::new()
+    };
+    host.answer(200, &[], JWKS);
+    let mut lookup = std::pin::pin!(p.login_keys(&host, Some(checked)));
+    assert!(lookup
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    p.hold_keys(JwkSet::default());
+    assert!(retired.upgrade().is_none());
+    assert!(block_on(lookup).unwrap().unwrap().keys.is_empty());
 }
 
 #[test]

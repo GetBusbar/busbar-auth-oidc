@@ -13,7 +13,7 @@
 //! A failed refresh keeps serving the keys already held. A browser login can fetch keys for its own retry.
 //! Only `open` and core's `refresh` publish the keys used by subsequent requests.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::level;
@@ -337,8 +337,11 @@ impl Provider {
     pub(crate) async fn login_keys<I: Io>(
         &self,
         io: &I,
-        checked: Option<&Arc<JwkSet>>,
+        checked: Option<Arc<JwkSet>>,
     ) -> Result<Option<Arc<JwkSet>>, Fail> {
+        // Only the allocation identity matters after the first verification. A weak pointer
+        // prevents address reuse while allowing a retired set's key material to be dropped.
+        let checked = checked.map(|keys| Arc::downgrade(&keys));
         let discovery = if self.cfg.jwks_url.is_none() {
             self.endpoints(io).await.map(|_| ())
         } else {
@@ -351,9 +354,10 @@ impl Provider {
                 .unwrap_or_else(PoisonError::into_inner);
             (published.keys.clone(), published.found.clone())
         };
-        if !same_key_snapshot(checked, keys.as_ref()) {
+        if !same_key_snapshot(checked.as_ref(), keys.as_ref()) {
             return Ok(keys);
         }
+        drop(keys);
         discovery?;
         let url = required_key_source(self.key_source(found.as_deref()))?;
         let fetched = self.fetch_keys(io, url).await;
@@ -361,7 +365,7 @@ impl Provider {
             .published
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        if !same_key_snapshot(checked, published.keys.as_ref())
+        if !same_key_snapshot(checked.as_ref(), published.keys.as_ref())
             || self.key_source(published.found.as_deref()) != Some(url)
         {
             return Ok(published.keys.clone());
@@ -441,6 +445,6 @@ fn required_key_source(source: Option<&str>) -> Result<&str, Fail> {
     })
 }
 
-fn same_key_snapshot(first: Option<&Arc<JwkSet>>, second: Option<&Arc<JwkSet>>) -> bool {
-    first.map(Arc::as_ptr) == second.map(Arc::as_ptr)
+fn same_key_snapshot(first: Option<&Weak<JwkSet>>, second: Option<&Arc<JwkSet>>) -> bool {
+    first.map(Weak::as_ptr) == second.map(Arc::as_ptr)
 }

@@ -150,7 +150,7 @@ fn named(answer: &Answer, code: Option<&str>) -> String {
 /// A `Retry-After` header (RFC 9110 §10.2.3) as seconds from `now_s`: `delay-seconds` as stated, or the
 /// HTTP date's distance from now, floored at zero.
 pub(crate) fn retry_after_at(value: &[u8], now_s: Option<u64>) -> Option<u64> {
-    let text = std::str::from_utf8(value).ok()?.trim();
+    let text = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(text.parse().unwrap_or(u64::MAX));
     }

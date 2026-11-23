@@ -25,7 +25,7 @@ fn nonce_binding_selects_last_decoded_key_and_keeps_full_document_rules() {
         ("[]", false),
     ] {
         assert_eq!(
-            nonce_binds(&jwt(HEADER, payload, GOOD_SIG), "nonce-1"),
+            nonce_binds(&jwt(HEADER, payload, GOOD_SIG), "nonce-1").unwrap_or(false),
             expected
         );
     }
@@ -130,7 +130,7 @@ fn nonce_and_header_unknown_contents_keep_native_depth_acceptance() {
                     "depth {depth}"
                 );
                 assert_eq!(
-                    nonce_binds(&token, "nonce-1"),
+                    nonce_binds(&token, "nonce-1").unwrap_or(false),
                     payload_native,
                     "depth {depth}"
                 );

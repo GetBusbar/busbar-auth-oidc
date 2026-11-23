@@ -118,7 +118,10 @@ fn nonce_binding_drops_all_decoded_claim_payloads() {
                 .expect("sized output");
             assert_eq!(encoded, encoded_len);
             token[4 + encoded_len..].copy_from_slice(b".c2ln");
-            assert!(nonce_binds(std::str::from_utf8(&token).unwrap(), "nonce-1"));
+            assert_eq!(
+                nonce_binds(std::str::from_utf8(&token).unwrap(), "nonce-1"),
+                Some(true)
+            );
         }
         proof.assert_absent("OIDC actual nonce_binds and decoded private claim");
     }

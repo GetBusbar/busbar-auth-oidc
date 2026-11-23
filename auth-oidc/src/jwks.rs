@@ -85,6 +85,8 @@ pub(crate) struct JwkSet {
     /// The parsed entries of the document's `keys` array.
     pub keys: Vec<Jwk>,
     by_kid: HashMap<String, Vec<usize>>,
+    lone_rs256: Option<usize>,
+    lone_es256: Option<usize>,
 }
 
 /// The keys a JWKS document holds, and how many entries were malformed.
@@ -146,6 +148,8 @@ impl JwkSet {
         if seen > 0 && seen == malformed {
             return Err("the key set holds only malformed entries");
         }
+        set.lone_rs256 = lone_signing_key(&set.keys, ALG_RS256);
+        set.lone_es256 = lone_signing_key(&set.keys, ALG_ES256);
         Ok(Parsed { set, malformed })
     }
 
@@ -157,27 +161,31 @@ impl JwkSet {
         kid: Option<&'a str>,
         alg: &'a str,
     ) -> impl Iterator<Item = &'a Jwk> {
-        let fits = move |k: &&Jwk| {
-            k.unfit(alg).is_none()
-                && matches!(
-                    (alg, &k.material),
-                    (ALG_RS256, Material::Rsa { .. }) | (ALG_ES256, Material::Ec { .. })
-                )
-        };
         let named = kid
             .and_then(|id| self.by_kid.get(id))
             .into_iter()
             .flatten()
             .map(|&index| &self.keys[index]);
-        let lone = if kid.is_none() {
-            let mut usable = self.keys.iter().filter(fits);
-            let first = usable.next();
-            first.filter(|_| usable.next().is_none())
-        } else {
-            None
+        let lone = match (kid, alg) {
+            (None, ALG_RS256) => self.lone_rs256,
+            (None, ALG_ES256) => self.lone_es256,
+            _ => None,
         };
-        named.chain(lone)
+        named.chain(lone.map(|index| &self.keys[index]))
     }
+}
+
+/// A kidless token needs exactly one compatible signing key, fixed for each published snapshot.
+fn lone_signing_key(keys: &[Jwk], alg: &str) -> Option<usize> {
+    let mut usable = keys.iter().enumerate().filter(|(_, key)| {
+        key.unfit(alg).is_none()
+            && matches!(
+                (alg, &key.material),
+                (ALG_RS256, Material::Rsa { .. }) | (ALG_ES256, Material::Ec { .. })
+            )
+    });
+    let (index, _) = usable.next()?;
+    usable.next().is_none().then_some(index)
 }
 
 fn contains_private_key(entry: &Value) -> bool {
@@ -210,8 +218,13 @@ fn jwk(entry: &Value) -> Option<Jwk> {
         Some(v) if v.is_null() => None,
         Some(v) => {
             let mut ops = Vec::new();
+            let mut seen = HashSet::new();
             for op in v.as_array()?.iter() {
-                ops.push(op.as_str()?.to_owned());
+                let op = op.as_str()?;
+                if !seen.insert(op) {
+                    return None;
+                }
+                ops.push(op.to_owned());
             }
             Some(ops)
         }
