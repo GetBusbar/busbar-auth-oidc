@@ -388,6 +388,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(invalid("the callback lacks what the token exchange needs"));
     };
+    drop(input.callback_query);
     let code_text =
         std::str::from_utf8(&code).map_err(|_| invalid("the callback code is not UTF-8"))?;
     let Some(token_url) = provider.token_endpoint(io).await? else {
@@ -428,6 +429,10 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         Some(secret) => form.pair("client_secret", secret),
         None => form,
     };
+    // The encoded form owns the bytes needed for the POST. Release the spent inputs
+    // before the network wait and any later JWKS retry.
+    drop(code);
+    drop(input.state);
     drop(secret);
     let call = Call {
         method: "POST",
@@ -473,6 +478,9 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     }
     match verdict {
         Verdict::Identity(identity) => {
+            if identity.unreadable_groups {
+                io.log(level::WARN, 0, crate::claims::UNREADABLE_GROUPS);
+            }
             let mut reply = Reply::new();
             reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
             for group in &identity.groups {
@@ -616,17 +624,19 @@ pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> bool {
 /// The space-delimited `scope` value: always `openid` first, then the configured scopes and the login's `extra`
 /// ones, deduped (each entry as given). A blank entry is left out: a scope-token is never empty (RFC 6749 §3.3).
 pub(crate) fn scope_value(configured: &[String], extra: &[&str]) -> String {
-    let mut scopes: Vec<&str> = vec!["openid"];
+    let mut scopes = String::from("openid");
+    let mut seen = std::collections::HashSet::new();
     for s in configured
         .iter()
         .map(String::as_str)
         .chain(extra.iter().copied())
     {
-        if !s.trim().is_empty() && !scopes.contains(&s) {
-            scopes.push(s);
+        if s != "openid" && !s.trim().is_empty() && seen.insert(s) {
+            scopes.push(' ');
+            scopes.push_str(s);
         }
     }
-    scopes.join(" ")
+    scopes
 }
 
 /// The OAuth authorization-code request URL at a validated, fragment-free `endpoint`. The generated parameters

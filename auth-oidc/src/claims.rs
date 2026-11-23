@@ -108,6 +108,9 @@ pub(crate) struct Verifier {
     id_token: bool,
 }
 
+pub(crate) const UNREADABLE_GROUPS: &str =
+    "the role claim holds values that are not strings; only string roles are used";
+
 impl Verifier {
     /// The BEARER verifier: `issuer` exactly, an `aud` containing `audience` (RFC 7519 §4.1.3, RFC 9068 §4), groups
     /// from `role_claim`.

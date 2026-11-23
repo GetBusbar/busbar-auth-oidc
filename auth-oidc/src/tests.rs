@@ -55,7 +55,20 @@ const AUDIENCE: &str = "api://busbar";
 const BROWSER_CLIENT_ID: &str = "browser-client";
 const NOW: u64 = 1_800_000_000;
 const GOOD_SIG: &[u8] = b"sig-ok";
-const JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"k1","n":"AQAB","e":"AQAB"}]}"#;
+// Public half of the RS256 key used by the plugin suite.
+macro_rules! test_modulus {
+    () => { "v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw" };
+}
+pub(crate) const JWKS: &str = concat!(
+    r#"{"keys":[{"kty":"RSA","kid":"k1","n":""#,
+    test_modulus!(),
+    r#"","e":"AQAB"}]}"#,
+);
+
+fn parse_fixture_keys(template: &str) -> Result<crate::jwks::Parsed, &'static str> {
+    JwkSet::parse(template.replace("$modulus", test_modulus!()).as_bytes())
+}
+
 const MALFORMED_JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"incomplete"},{"kty":"EC","kid":"short","crv":"P-256","x":"AQAB","y":"AQAB"}]}"#;
 const DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
 const UPDATED_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/current-keys","authorization_endpoint":"https://idp.example.com/current-authorize"}"#;
@@ -672,9 +685,7 @@ fn an_unsupported_jose_header_is_rejected_before_key_selection() {
 fn a_token_naming_no_kid_is_tried_only_against_the_one_key_that_can_sign_it() {
     let kidless = jwt(r#"{"alg":"RS256"}"#, &claims(""), GOOD_SIG);
     assert!(matches!(judged(&kidless), Ok(Verdict::Identity(_))));
-    let two = JwkSet::parse(
-        br#"{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"},{"kty":"RSA","kid":"b","n":"AQAB","e":"AQAB"}]}"#,
-    )
+    let two = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"a","n":"$modulus","e":"AQAB"},{"kty":"RSA","kid":"b","n":"$modulus","e":"AQAB"}]}"#)
     .unwrap()
     .set;
     let outcome = judge(&Host::new(), Some(&two), &bearer(), &kidless, NOW);
@@ -684,14 +695,14 @@ fn a_token_naming_no_kid_is_tried_only_against_the_one_key_that_can_sign_it() {
 #[test]
 fn a_key_that_cannot_sign_never_verifies() {
     for key in [
-        r#"{"kty":"RSA","kid":"k1","use":"enc","n":"AQAB","e":"AQAB"}"#,
-        r#"{"kty":"RSA","kid":"k1","alg":"RS512","n":"AQAB","e":"AQAB"}"#,
-        r#"{"kty":"RSA","kid":"k1","key_ops":["sign"],"n":"AQAB","e":"AQAB"}"#,
+        r#"{"kty":"RSA","kid":"k1","use":"enc","n":"$modulus","e":"AQAB"}"#,
+        r#"{"kty":"RSA","kid":"k1","alg":"RS512","n":"$modulus","e":"AQAB"}"#,
+        r#"{"kty":"RSA","kid":"k1","key_ops":["sign"],"n":"$modulus","e":"AQAB"}"#,
         r#"{"kty":"RSA","kid":"k1"}"#,
         r#"{"kty":"EC","kid":"k1","crv":"P-256","x":"AQAB","y":"AQAB"}"#,
     ] {
-        let sibling = r#"{"kty":"RSA","kid":"other","n":"AQAB","e":"AQAB"}"#;
-        let set = JwkSet::parse(format!(r#"{{"keys":[{key},{sibling}]}}"#).as_bytes())
+        let sibling = r#"{"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"}"#;
+        let set = parse_fixture_keys(&format!(r#"{{"keys":[{key},{sibling}]}}"#))
             .unwrap()
             .set;
         let outcome = judge(&Host::new(), Some(&set), &bearer(), &good_token(""), NOW);
@@ -703,14 +714,10 @@ fn a_key_that_cannot_sign_never_verifies() {
 
 #[test]
 fn key_selection_distinguishes_an_absent_id_from_an_explicit_empty_id() {
-    let one_usable = JwkSet::parse(
-        br#"{"keys":[{"kty":"RSA","kid":"usable","n":"AQAB","e":"AQAB"},{"kty":"RSA","kid":"malformed"}]}"#,
-    )
+    let one_usable = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"usable","n":"$modulus","e":"AQAB"},{"kty":"RSA","kid":"malformed"}]}"#)
     .unwrap()
     .set;
-    let two_usable = JwkSet::parse(
-        br#"{"keys":[{"kty":"RSA","kid":"","n":"AQAB","e":"AQAB"},{"kty":"RSA","kid":"other","n":"AQAB","e":"AQAB"}]}"#,
-    )
+    let two_usable = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"","n":"$modulus","e":"AQAB"},{"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"}]}"#)
     .unwrap()
     .set;
     let selected_ids = [
@@ -737,12 +744,16 @@ fn key_selection_distinguishes_an_absent_id_from_an_explicit_empty_id() {
 
 #[test]
 fn a_key_set_skips_entries_that_are_not_keys_and_refuses_one_that_is_nothing_but() {
-    let parsed = JwkSet::parse(
-        br#"{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"},"junk",{"kid":"nokty"},{"kty":"RSA","kid":5}]}"#,
-    )
+    let parsed = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"a","n":"$modulus","e":"AQAB"},"junk",{"kid":"nokty"},{"kty":"RSA","kid":5}]}"#)
     .unwrap();
     assert_eq!(parsed.set.keys.len(), 1);
-    assert_eq!(parsed.skipped, 3);
+    assert_eq!(parsed.malformed, 3);
+    let mixed = parse_fixture_keys(
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Aw"},{"kty":"RSA","kid":"broken"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(mixed.malformed, 1);
+    assert_eq!(mixed.set.keys.len(), 2);
     assert!(JwkSet::parse(br#"{"keys":["junk"]}"#).is_err());
     assert!(JwkSet::parse(br#"{"nokeys":[]}"#).is_err());
     assert!(JwkSet::parse(b"[]").is_err());
@@ -755,12 +766,32 @@ fn a_key_set_rejects_an_array_of_malformed_supported_keys() {
 }
 
 #[test]
-fn rsa_keys_need_nonempty_modulus_and_exponent() {
+fn rsa_keys_need_valid_public_integers() {
     for body in [
         r#"{"keys":[{"kty":"RSA","n":"","e":"AQAB"}]}"#,
-        r#"{"keys":[{"kty":"RSA","n":"AQAB","e":""}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"AQAF","e":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":""}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"AA"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"AQ"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Ag"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"$modulus"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"AQAE","e":"Aw"}]}"#,
     ] {
-        assert!(JwkSet::parse(body.as_bytes()).is_err());
+        assert!(parse_fixture_keys(body).is_err());
+    }
+}
+
+#[test]
+fn a_key_set_rejects_duplicate_members_and_incomplete_octet_pair_keys() {
+    for body in [
+        r#"{"keys":[],"keys":[]}"#,
+        r#"{"keys":[{"kty":"RSA","kty":"RSA","n":"$modulus","e":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
+        r#"{"keys":[{"kty":"oct"}]}"#,
+        r#"{"keys":[{"kty":"AKP"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"Aw"}]}"#,
+    ] {
+        assert!(parse_fixture_keys(body).is_err());
     }
 }
 
@@ -780,7 +811,7 @@ fn a_key_set_accepts_withdrawal_of_all_signing_keys() {
     for body in [
         r#"{"keys":[]}"#,
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"other","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
-        r#"{"keys":[{"kty":"RSA","kid":"enc","use":"enc","n":"AQAB","e":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"RSA","kid":"enc","use":"enc","n":"AQAF","e":"AQAB"}]}"#,
     ] {
         let set = JwkSet::parse(body.as_bytes()).unwrap().set;
         assert!(set.select(None, ALG_RS256).next().is_none());
@@ -800,9 +831,7 @@ fn an_ec_key_needs_two_32_byte_coordinates() {
     point.extend_from_slice(&x_bytes);
     point.extend_from_slice(&y_bytes);
     assert_eq!(ok.set.keys[0].material, crate::jwks::Material::Ec { point });
-    let short = JwkSet::parse(
-        br#"{"keys":[{"kty":"EC","kid":"e","crv":"P-256","x":"AQAB","y":"AQAB"},{"kty":"RSA","kid":"other","n":"AQAB","e":"AQAB"}]}"#,
-    )
+    let short = parse_fixture_keys(r#"{"keys":[{"kty":"EC","kid":"e","crv":"P-256","x":"AQAB","y":"AQAB"},{"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"}]}"#)
     .unwrap();
     assert!(matches!(
         short.set.keys[0].material,
@@ -812,7 +841,8 @@ fn an_ec_key_needs_two_32_byte_coordinates() {
 
 #[test]
 fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
-    let found = parse_discovery(DISCOVERY.as_bytes(), ISSUER).unwrap();
+    let cfg = settings("");
+    let found = parse_discovery(DISCOVERY.as_bytes(), &cfg).unwrap();
     assert_eq!(
         found.jwks_uri.as_deref(),
         Some("https://idp.example.com/keys")
@@ -821,19 +851,34 @@ fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
         found.token_endpoint.as_deref(),
         Some("https://idp.example.com/token")
     );
-    assert!(parse_discovery(DISCOVERY.as_bytes(), "https://other.example.com").is_err());
-    assert!(parse_discovery(br#"{"jwks_uri":"https://x/keys"}"#, ISSUER).is_err());
+    let mut other = settings("");
+    other.issuer = "https://other.example.com".to_owned();
+    assert!(parse_discovery(DISCOVERY.as_bytes(), &other).is_err());
+    assert!(parse_discovery(br#"{"jwks_uri":"https://x/keys"}"#, &cfg).is_err());
     for bad in [
         r#"{"issuer":"https://idp.example.com","jwks_uri":7}"#,
         r#"{"issuer":"https://idp.example.com","jwks_uri":"not a url"}"#,
         r#"{"issuer":"https://idp.example.com","token_endpoint":"ftp://x/t"}"#,
         r#"{"issuer":"https://idp.example.com","authorization_endpoint":"https://x/a#frag"}"#,
+        r#"{"issuer":"https://idp.example.com","authorization_endpoint":"https://x/a "}"#,
     ] {
-        assert!(parse_discovery(bad.as_bytes(), ISSUER).is_err(), "{bad}");
+        assert!(parse_discovery(bad.as_bytes(), &cfg).is_err(), "{bad}");
     }
     // A member that is absent is just absent.
-    let bare = parse_discovery(SPARSE_DISCOVERY.as_bytes(), ISSUER).unwrap();
+    let bare = parse_discovery(SPARSE_DISCOVERY.as_bytes(), &cfg).unwrap();
     assert!(bare.jwks_uri.is_none() && bare.token_endpoint.is_none());
+}
+
+#[test]
+fn overridden_discovery_fields_do_not_block_the_configured_endpoints() {
+    let cfg = settings(WIRED);
+    let body = br#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":5,"token_endpoint":false}"#;
+    let found = parse_discovery(body, &cfg).unwrap();
+    assert_eq!(
+        found.jwks_uri.as_deref(),
+        Some("https://idp.example.com/keys")
+    );
+    assert!(found.authorization_endpoint.is_none() && found.token_endpoint.is_none());
 }
 
 // ------------------------------------------------------------------------------------------------- the settings
@@ -882,6 +927,10 @@ fn settings_in_no_known_shape_are_refused_naming_the_key() {
         (r#","jwks_url":" ""#, "jwks_url"),
         (r#","jwks_url":"ftp://x/keys""#, "jwks_url"),
         (r#","token_endpoint":"nope""#, "token_endpoint"),
+        (
+            r#","authorization_endpoint":"https://x/a ""#,
+            "authorization_endpoint",
+        ),
         (
             r#","authorization_endpoint":"https://x/a#f""#,
             "authorization_endpoint",
@@ -1249,7 +1298,7 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
     host.answer(
         200,
         &[],
-        &token_answer(&id_token(r#","groups":["g1"],"name":"Ada""#, GOOD_SIG)),
+        &token_answer(&id_token(r#","groups":["g1",7],"name":"Ada""#, GOOD_SIG)),
     );
     let bytes = complete_input(b"code=abc%20123&state=state-key", b"nonce-1", ISSUER);
     let reply = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap();
@@ -1258,6 +1307,10 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
         ["oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1"]
     );
     assert_eq!(texts(&reply, tag::ID_GROUP), ["g1"]);
+    assert!(host
+        .logs()
+        .iter()
+        .any(|msg| msg == crate::claims::UNREADABLE_GROUPS));
     let sent = host.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(
@@ -1443,7 +1496,7 @@ fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_
     // One for another audience, too.
     let wrong = jwt(
         HEADER,
-        &claims(r#","nonce":"nonce-1""#).replace(AUDIENCE, "api://elsewhere"),
+        &claims_for_audience("api://elsewhere", r#","iat":1800000000,"nonce":"nonce-1""#),
         GOOD_SIG,
     );
     host.answer(200, &[], &token_answer(&wrong));
@@ -1646,7 +1699,7 @@ fn a_destination_the_guard_refuses_is_raised_once_as_the_declared_diagnostic() {
 fn an_unknown_key_at_login_is_retried_without_publishing_the_fetched_keys() {
     let p = Provider::new(settings(WIRED));
     p.hold_keys(
-        JwkSet::parse(br#"{"keys":[{"kty":"RSA","kid":"old","n":"AQAB","e":"AQAB"}]}"#)
+        parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"old","n":"$modulus","e":"AQAB"}]}"#)
             .unwrap()
             .set,
     );
@@ -1866,7 +1919,7 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_held_set_o
         r#","jwks_url":"https://idp.example.com/keys","jwks_ttl_secs":900{WIRED}"#
     ));
     oidc.provider.hold_keys(
-        JwkSet::parse(br#"{"keys":[{"kty":"RSA","kid":"old","n":"AQAB","e":"AQAB"}]}"#)
+        parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"old","n":"$modulus","e":"AQAB"}]}"#)
             .unwrap()
             .set,
     );

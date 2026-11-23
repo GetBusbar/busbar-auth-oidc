@@ -164,7 +164,7 @@ canonical settings to core. Settings that are already canonical are one parse an
 - `jwks_min_refetch_secs` (1.5.5's bound on the plugin's own kid-rotation refetch) is dropped
   with one report line: core rate-limits the refetch of an unknown key now
   (`auth.unknown_key_refresh_s`).
-- An optional setting that is `null` is the same as absent and is dropped.
+- A nullable setting supplied as `null` is dropped. Omit `scopes` or supply an array of scope tokens.
 
 The plugin holds no data of its own, so it has no data marker and nothing to refuse as newer.
 

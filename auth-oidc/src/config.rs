@@ -132,6 +132,7 @@ impl Config {
         let mut notes = Vec::new();
         for (key, member) in members.iter() {
             if let Some((_, note)) = RETIRED.iter().find(|(name, _)| *name == key) {
+                optional_u64(value, key)?;
                 notes.push((*note).to_owned());
             } else if !KNOWN.contains(&key) {
                 return Err(config_refusal(format!(
@@ -322,8 +323,9 @@ fn optional_ref(value: &Value, key: &str, tag: &str) -> Result<Option<u32>, Fail
         .filter(|o| o.len() == 1)
         .and_then(|_| member.get(tag))
         .and_then(|n| n.as_u64())
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| *n >= 1);
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .map(u32::from);
     bound.map(Some).ok_or_else(|| {
         config_refusal(format!(
             "settings.{key}: must be a reference core binds ({{\"{tag}\": n}}), not a literal"
@@ -362,6 +364,11 @@ fn scopes(value: &Value) -> Result<Vec<String>, Fail> {
 
 /// `value` as a URL of the settings key `key`: parsable, http or https, no control characters.
 fn url_of(key: &str, value: &str) -> Result<url::Url, Fail> {
+    if value.trim() != value {
+        return Err(config_refusal(format!(
+            "settings.{key}: must not have surrounding whitespace"
+        )));
+    }
     let parsed = url::Url::parse(value)
         .map_err(|_| config_refusal(format!("settings.{key}: must be a valid URL")))?;
     if value.chars().any(char::is_control) {

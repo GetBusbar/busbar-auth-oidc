@@ -29,7 +29,7 @@
         "string",
         "null"
       ],
-      "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+      "pattern": "^[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000](?:[\\s\\S]*[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])?$",
       "description": "Optional JWKS URL; otherwise discovered from the issuer."
     },
     "role_claim": {
@@ -41,7 +41,7 @@
       "default": "groups"
     },
     "jwks_min_refetch_secs": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "minimum": 0,
       "maximum": 18446744073709551615,
       "x-busbar-integer-token": "unsigned",
@@ -70,7 +70,7 @@
         },
         { "type": "null" }
       ],
-      "description": "Optional additional CA, bound by core as a trust anchor and lent to every request this plugin sends."
+      "description": "Optional CA bound by core as the sole trust anchor for every request this plugin sends."
     },
     "client_id": {
       "type": [
@@ -94,7 +94,7 @@
         "string",
         "null"
       ],
-      "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+      "pattern": "^[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000](?:[\\s\\S]*[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])?$",
       "description": "Optional authorize URL, discovered when absent. No fragment or control characters. Browser login replaces existing query parameters whose names it generates and retains the other parameters."
     },
     "token_endpoint": {
@@ -102,7 +102,7 @@
         "string",
         "null"
       ],
-      "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+      "pattern": "^[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000](?:[\\s\\S]*[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])?$",
       "description": "Optional token URL, discovered when absent."
     },
     "client_secret": {

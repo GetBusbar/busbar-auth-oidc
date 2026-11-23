@@ -41,14 +41,14 @@ pub(crate) struct Discovered {
 /// # Errors
 /// Text naming why the document is not usable (never echoing it): not a JSON object, an `issuer` that is not the
 /// issuer asked, an endpoint member that is not a URL string.
-pub(crate) fn parse_discovery(body: &[u8], issuer: &str) -> Result<Discovered, String> {
+pub(crate) fn parse_discovery(body: &[u8], cfg: &Config) -> Result<Discovered, String> {
     let value: Value = sonic_rs::from_slice(body)
         .map_err(|_| String::from("the discovery document is not a JSON document"))?;
     if !value.is_object() {
         return Err(String::from("the discovery document is not a JSON object"));
     }
     match value.get("issuer").and_then(|v| v.as_str()) {
-        Some(named) if named == issuer => {}
+        Some(named) if named == cfg.issuer => {}
         Some(named) => {
             return Err(format!(
                 "the discovery document names issuer '{}', not the configured one",
@@ -57,7 +57,10 @@ pub(crate) fn parse_discovery(body: &[u8], issuer: &str) -> Result<Discovered, S
         }
         None => return Err(String::from("the discovery document names no issuer")),
     }
-    let member = |name: &str| -> Result<Option<String>, String> {
+    let member = |name: &str, configured: Option<&str>| -> Result<Option<String>, String> {
+        if configured.is_some() {
+            return Ok(None);
+        }
         match value.get(name) {
             None => Ok(None),
             Some(v) => match v.as_str() {
@@ -69,15 +72,23 @@ pub(crate) fn parse_discovery(body: &[u8], issuer: &str) -> Result<Discovered, S
         }
     };
     Ok(Discovered {
-        jwks_uri: member("jwks_uri")?,
-        authorization_endpoint: member("authorization_endpoint")?,
-        token_endpoint: member("token_endpoint")?,
+        jwks_uri: member("jwks_uri", cfg.jwks_url.as_deref())?,
+        authorization_endpoint: member(
+            "authorization_endpoint",
+            cfg.authorization_endpoint.as_deref(),
+        )?,
+        token_endpoint: member("token_endpoint", cfg.token_endpoint.as_deref())?,
     })
 }
 
 /// A discovered endpoint's shape: an http(s) URL with no control characters (and, for the authorize endpoint, no
 /// fragment). WHETHER it may be dialed in plaintext is the host's destination guard's, never this plugin's.
 fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
+    if url.trim() != url {
+        return Err(format!(
+            "the discovery document's {name} carries surrounding whitespace"
+        ));
+    }
     let parsed = url::Url::parse(url)
         .map_err(|_| format!("the discovery document's {name} is not a URL"))?;
     if url.chars().any(char::is_control)
@@ -146,10 +157,11 @@ impl Provider {
             .published
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = discovery {
-            published.found = Some(found);
-        }
-        published.keys = Some(keys);
+        let old_discovery = discovery.and_then(|found| published.found.replace(found));
+        let old_keys = published.keys.replace(keys);
+        drop(published);
+        // The previous set can own many key allocations. Destroy it after releasing the write lock.
+        drop((old_keys, old_discovery));
     }
 
     /// The discovered endpoints held, `None` until the document has been fetched.
@@ -178,7 +190,7 @@ impl Provider {
     async fn fetch_discovery<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
         let url = self.cfg.discovery_url();
         let answer = self.get(io, &url, Endpoint::Discovery).await?;
-        let found = parse_discovery(&answer.body, &self.cfg.issuer)
+        let found = parse_discovery(&answer.body, &self.cfg)
             .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
         required_key_source(self.key_source(Some(&found)))?;
         Ok(Arc::new(found))
@@ -189,6 +201,8 @@ impl Provider {
         if let Some(found) = self.discovered() {
             return Ok(found);
         }
+        // Each suspended plugin call must own a pending host Need. Concurrent cold
+        // lookups issue their own GET and use whichever metadata was published first.
         let fetched = self.fetch_discovery(io).await;
         let mut published = self
             .published
@@ -336,13 +350,13 @@ impl Provider {
         let answer = self.get(io, url, Endpoint::KeySet).await?;
         let parsed = JwkSet::parse(&answer.body)
             .map_err(|why| Fail::failed_because(failed::F_PROTOCOL, why))?;
-        if parsed.skipped > 0 {
+        if parsed.malformed > 0 {
             io.log(
                 level::WARN,
                 0,
                 &format!(
-                    "the key set carries {} entries that are not usable keys; they are skipped",
-                    parsed.skipped
+                    "the key set carries {} malformed entries that cannot verify signatures",
+                    parsed.malformed
                 ),
             );
         }

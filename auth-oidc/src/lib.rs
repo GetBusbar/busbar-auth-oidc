@@ -306,10 +306,7 @@ impl Auth for Oidc {
         )? {
             Verdict::Identity(identity) => {
                 if identity.unreadable_groups {
-                    h.log(
-                        level::WARN,
-                        "the role claim holds values that are not strings; only string roles are used",
-                    );
+                    h.log(level::WARN, claims::UNREADABLE_GROUPS);
                 }
                 verdict_answer(out, &identity)?;
                 Ok(())

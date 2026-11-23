@@ -100,25 +100,27 @@ fn oauth_error_selection_drops_unselected_credentials() {
 fn nonce_binding_drops_all_decoded_claim_payloads() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     require_decay_off();
-    let proof = WipeProof::new_text();
-    {
-        let payload = document(
-            &proof,
-            br#"{"nonce":"nonce-1","private_claim":""#,
-            br#""}"#,
-            true,
-        );
-        let encoded_len = base64::encoded_len(payload.len(), false).expect("bounded fixture");
-        let mut token = SecureVec::zeroed(4 + encoded_len + 5);
-        token[..4].copy_from_slice(b"e30.");
-        let encoded = URL_SAFE_NO_PAD
-            .encode_slice(&payload, &mut token[4..4 + encoded_len])
-            .expect("sized output");
-        assert_eq!(encoded, encoded_len);
-        token[4 + encoded_len..].copy_from_slice(b".c2ln");
-        assert!(nonce_binds(std::str::from_utf8(&token).unwrap(), "nonce-1"));
+    for escaped in [false, true] {
+        let proof = WipeProof::new_text();
+        {
+            let payload = document(
+                &proof,
+                br#"{"nonce":"nonce-1","private_claim":""#,
+                br#""}"#,
+                escaped,
+            );
+            let encoded_len = base64::encoded_len(payload.len(), false).expect("bounded fixture");
+            let mut token = SecureVec::zeroed(4 + encoded_len + 5);
+            token[..4].copy_from_slice(b"e30.");
+            let encoded = URL_SAFE_NO_PAD
+                .encode_slice(&payload, &mut token[4..4 + encoded_len])
+                .expect("sized output");
+            assert_eq!(encoded, encoded_len);
+            token[4 + encoded_len..].copy_from_slice(b".c2ln");
+            assert!(nonce_binds(std::str::from_utf8(&token).unwrap(), "nonce-1"));
+        }
+        proof.assert_absent("OIDC actual nonce_binds and decoded private claim");
     }
-    proof.assert_absent("OIDC actual nonce_binds and decoded private claim");
 }
 
 fn compact(header: &[u8], payload: &[u8]) -> SecureVec {
@@ -146,19 +148,21 @@ fn compact(header: &[u8], payload: &[u8]) -> SecureVec {
 #[test]
 fn signed_parts_drop_selected_and_unselected_header_strings() {
     require_decay_off();
-    for (prefix, suffix) in [
-        (br#"{"alg":"RS256","kid":""#.as_slice(), br#""}"#.as_slice()),
-        (br#"{"alg":"RS256","crit":[""#, br#""]}"#),
-        (br#"{"alg":"RS256","private":""#, br#""}"#),
-    ] {
-        let proof = WipeProof::new_text();
-        {
-            let header = document(&proof, prefix, suffix, true);
-            let token = compact(&header, b"{}");
-            let parts = jwt::split_signed(std::str::from_utf8(&token).unwrap()).unwrap();
-            std::hint::black_box(&parts);
+    for escaped in [false, true] {
+        for (prefix, suffix) in [
+            (br#"{"alg":"RS256","kid":""#.as_slice(), br#""}"#.as_slice()),
+            (br#"{"alg":"RS256","crit":[""#, br#""]}"#),
+            (br#"{"alg":"RS256","private":""#, br#""}"#),
+        ] {
+            let proof = WipeProof::new_text();
+            {
+                let header = document(&proof, prefix, suffix, escaped);
+                let token = compact(&header, b"{}");
+                let parts = jwt::split_signed(std::str::from_utf8(&token).unwrap()).unwrap();
+                std::hint::black_box(&parts);
+            }
+            proof.assert_absent("OIDC actual split_signed header owners dropped");
         }
-        proof.assert_absent("OIDC actual split_signed header owners dropped");
     }
 }
 
@@ -178,38 +182,38 @@ impl crate::io::Crypto for Signature {
 #[test]
 fn actual_verification_drops_private_claims_on_success_and_refusal() {
     require_decay_off();
-    for signature_ok in [true, false] {
-        let proof = WipeProof::new_text();
-        let verdict = {
-            let payload = document(
+    for escaped in [false, true] {
+        for signature_ok in [true, false] {
+            let proof = WipeProof::new_text();
+            let verdict = {
+                let payload = document(
                 &proof,
                 br#"{"iss":"https://idp.example","aud":"api","sub":"user","exp":1900000000,"private":""#,
                 br#""}"#,
-                true,
+                escaped,
             );
-            let token = compact(br#"{"alg":"RS256","kid":"k1"}"#, &payload);
-            let keys = crate::jwks::JwkSet::parse(
-                br#"{"keys":[{"kty":"RSA","kid":"k1","n":"AQAB","e":"AQAB"}]}"#,
-            )
-            .unwrap()
-            .set;
-            let verifier = crate::claims::Verifier::new("https://idp.example", "api", "groups");
-            crate::verify::judge(
-                &Signature(signature_ok),
-                Some(&keys),
-                &verifier,
-                std::str::from_utf8(&token).unwrap(),
-                1_800_000_000,
-            )
-            .unwrap()
-        };
-        if signature_ok {
-            assert!(matches!(verdict, crate::verify::Verdict::Identity(_)));
-        } else {
-            assert!(matches!(verdict, crate::verify::Verdict::Rejected { .. }));
+                let token = compact(br#"{"alg":"RS256","kid":"k1"}"#, &payload);
+                let keys = crate::jwks::JwkSet::parse(crate::tests::JWKS.as_bytes())
+                    .unwrap()
+                    .set;
+                let verifier = crate::claims::Verifier::new("https://idp.example", "api", "groups");
+                crate::verify::judge(
+                    &Signature(signature_ok),
+                    Some(&keys),
+                    &verifier,
+                    std::str::from_utf8(&token).unwrap(),
+                    1_800_000_000,
+                )
+                .unwrap()
+            };
+            if signature_ok {
+                assert!(matches!(verdict, crate::verify::Verdict::Identity(_)));
+            } else {
+                assert!(matches!(verdict, crate::verify::Verdict::Rejected { .. }));
+            }
+            proof.assert_absent("OIDC actual judge with final verdict retained");
+            std::hint::black_box(&verdict);
         }
-        proof.assert_absent("OIDC actual judge with final verdict retained");
-        std::hint::black_box(&verdict);
     }
 }
 
