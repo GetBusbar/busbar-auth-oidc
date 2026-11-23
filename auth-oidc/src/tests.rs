@@ -567,6 +567,30 @@ fn an_unknown_key_id_and_no_key_set_at_all_are_both_keys_stale() {
 }
 
 #[test]
+fn an_unsupported_jose_header_is_rejected_before_key_selection() {
+    let empty = JwkSet::default();
+    for header in [
+        r#"{"alg":"PS256","kid":"k1"}"#,
+        r#"{"alg":"RS256","kid":"k1","crit":["example"],"example":true}"#,
+    ] {
+        let token = jwt(header, &claims(""), b"test-signature");
+        for keys in [None, Some(&empty)] {
+            let outcome = judge(&Host::new(), keys, &bearer(), &token, NOW).unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    Verdict::Rejected {
+                        code: auth::BAD_CREDENTIAL,
+                        ..
+                    }
+                ),
+                "{header} returned {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_token_naming_no_kid_is_tried_only_against_the_one_key_that_can_sign_it() {
     let kidless = jwt(r#"{"alg":"RS256"}"#, &claims(""), GOOD_SIG);
     assert!(matches!(judged(&kidless), Ok(Verdict::Identity(_))));

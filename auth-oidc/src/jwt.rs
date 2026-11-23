@@ -132,8 +132,6 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
 /// only for the one refusal that is logged.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// The header names critical extensions (RFC 7515 §4.1.11).
-    Crit,
     /// The key is encryption-only.
     EncryptionOnly,
     /// The key is for another alg than the token's.
@@ -154,7 +152,6 @@ impl Why {
     /// The words a log line gives it (nothing of the token or the key).
     pub(crate) fn words(&self) -> &'static str {
         match self {
-            Why::Crit => "the header names critical extensions this verifier does not implement",
             Why::EncryptionOnly => "the key is for encryption, not signatures",
             Why::KeyAlg => "the key is for another algorithm than the token's",
             Why::KeyOps => "the key's key_ops does not name verify",
@@ -176,8 +173,8 @@ pub(crate) enum Checked {
 }
 
 /// Verify the JWS signature of `parts` against the JWKS key `key`, enforcing that the token's `alg` matches the key
-/// type (RS256 with RSA, ES256 with EC; [`Jwk::unfit`] refuses any other algorithm): the alg-confusion guard. A
-/// host crypto failure is the caller's to `?`.
+/// type (RS256 with RSA, ES256 with EC; [`Jwk::unfit`] refuses any other algorithm). The caller checks for critical
+/// extensions before selecting a key.
 ///
 /// # Errors
 /// The host's crypto failure as a `Fail` (a self-test failure is FAILED, an unsupported algorithm REFUSED).
@@ -186,9 +183,6 @@ pub(crate) fn verify_signature<C: Crypto + ?Sized>(
     parts: &Parts<'_>,
     key: &Jwk,
 ) -> Result<Checked, Fail> {
-    if parts.header.crit {
-        return Ok(Checked::Invalid(Why::Crit));
-    }
     let alg = text(&parts.header.alg);
     if let Some(why) = key.unfit(alg) {
         return Ok(Checked::Invalid(why));
