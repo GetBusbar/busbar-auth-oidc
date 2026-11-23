@@ -488,10 +488,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
                 0,
                 &format!("the provider's id_token is not accepted: {why}"),
             );
-            Err(Fail::refused_because(
-                refused::R_DENIED,
-                "the id_token names another issuer",
-            ))
+            Err(security("the id_token names another issuer"))
         }
         Verdict::Rejected { why, .. } => {
             io.log(level::INFO, 0, &format!("the id_token is rejected: {why}"));

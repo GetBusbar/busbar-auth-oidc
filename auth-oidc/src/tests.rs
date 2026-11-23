@@ -1159,6 +1159,23 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
 }
 
 #[test]
+fn complete_refuses_an_id_token_for_another_issuer_as_security_check() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let payload = claims(r#","nonce":"nonce-1""#).replace(ISSUER, "https://other.example.com");
+    let token = jwt(HEADER, &payload, GOOD_SIG);
+    host.answer(200, &[], &token_answer(&token));
+
+    let bytes = complete_input(b"code=c", b"nonce-1", ISSUER);
+    let fail = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail();
+    assert_eq!(fail.text(), "the id_token names another issuer");
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::REFUSED, auth::SECURITY_CHECK)
+    );
+}
+
+#[test]
 fn complete_refuses_a_state_without_a_verifier_as_security_check_even_beside_core_s_verifier() {
     let p = provider(WIRED);
     let host = Host::new();
