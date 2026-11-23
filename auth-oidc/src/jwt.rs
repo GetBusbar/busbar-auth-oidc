@@ -91,7 +91,8 @@ pub(crate) fn split_signed(token: &str) -> Result<Parts<'_>, &'static str> {
 /// The header object out of its decoded bytes.
 fn header(bytes: &[u8]) -> Result<Header, &'static str> {
     let mut decoded = SecureVec::zeroed(bytes.len());
-    let value = Fields::read(bytes, &mut decoded).map_err(|_| "malformed JWT header: not JSON")?;
+    let value =
+        Fields::read_jwt(bytes, &mut decoded).map_err(|_| "malformed JWT header: not JSON")?;
     if !value.is_object() {
         return Err("malformed JWT header: it is not a JSON object (RFC 7515 §4)");
     }

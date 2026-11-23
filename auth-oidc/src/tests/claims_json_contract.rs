@@ -28,7 +28,7 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
         (
             r#""aud":"api://busbar","sub":"s","groups":[],"groups":["later"]"#,
             "s",
-            vec![],
+            vec!["later"],
             false,
         ),
         (
@@ -54,9 +54,9 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
         assert_eq!(identity.unreadable_groups, unreadable);
     }
     for tail in [
-        r#""aud":null,"aud":"api://busbar","sub":"s""#,
+        r#""aud":"api://busbar","aud":null,"sub":"s""#,
         r#""aud":["api://busbar",7],"sub":"s""#,
-        r#""aud":"api://busbar","sub":" ","sub":"later""#,
+        r#""aud":"api://busbar","sub":"earlier","sub":" ""#,
         r#""aud":"api://busbar","sub":"s","_claim_names":{"groups":null}"#,
     ] {
         assert_eq!(

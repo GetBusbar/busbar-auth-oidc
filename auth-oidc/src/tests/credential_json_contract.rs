@@ -4,13 +4,22 @@
 use super::*;
 
 #[test]
-fn nonce_binding_keeps_first_decoded_key_and_full_document_rules() {
+fn jwt_claims_select_last_display_name() {
+    let token = good_token(r#","name":"Spring Catalog","n\u0061me":"Summer Catalog""#);
+    let Verdict::Identity(identity) = judged(&token).expect("a verdict") else {
+        panic!("expected test identity");
+    };
+    assert_eq!(identity.name.as_deref(), Some("Summer Catalog"));
+}
+
+#[test]
+fn nonce_binding_selects_last_decoded_key_and_keeps_full_document_rules() {
     for (payload, expected) in [
-        (r#"{"nonce":"nonce-1","nonce":"other"}"#, true),
+        (r#"{"nonce":"nonce-1","nonce":"other"}"#, false),
         (r#"{"n\u006fnce":"nonce-\u0031"}"#, true),
-        (r#"{"nonce":null,"nonce":"nonce-1"}"#, false),
-        (r#"{"nonce":7,"nonce":"nonce-1"}"#, false),
-        (r#"{"nonce":"other","nonce":"nonce-1"}"#, false),
+        (r#"{"nonce":"nonce-1","nonce":null}"#, false),
+        (r#"{"nonce":"nonce-1","nonce":7}"#, false),
+        (r#"{"nonce":"other","nonce":"nonce-1"}"#, true),
         (r#"{"nonce":"nonce-1","unused":"bad\q"}"#, false),
         (r#"{"nonce":"nonce-1"} trailing"#, false),
         ("[]", false),
@@ -23,11 +32,11 @@ fn nonce_binding_keeps_first_decoded_key_and_full_document_rules() {
 }
 
 #[test]
-fn header_selection_keeps_first_key_and_critical_extension_shapes() {
+fn header_selection_uses_last_key_and_keeps_critical_extension_shapes() {
     for (header, alg, kid) in [
         (
-            r#"{"alg":"RS256","alg":"none","kid":null,"kid":"later"}"#,
-            "RS256",
+            r#"{"alg":"RS256","a\u006cg":"ES256","kid":"earlier","kid":null}"#,
+            "ES256",
             None,
         ),
         (
@@ -50,8 +59,8 @@ fn header_selection_keeps_first_key_and_critical_extension_shapes() {
         assert!(!parts.header.crit);
     }
     for header in [
-        r#"{"alg":null,"alg":"RS256"}"#,
-        r#"{"alg":"RS256","kid":7,"kid":"k1"}"#,
+        r#"{"alg":"RS256","alg":null}"#,
+        r#"{"alg":"RS256","kid":"k1","kid":7}"#,
         r#"{"alg":"RS256","crit":["exp",7]}"#,
         r#"{"alg":"RS256","crit":false}"#,
         r#"{"alg":"RS256","unknown":"bad\q"}"#,
@@ -62,23 +71,23 @@ fn header_selection_keeps_first_key_and_critical_extension_shapes() {
 }
 
 #[test]
-fn claims_keep_first_issuer_and_numeric_date_rounding() {
-    let wrong_first = format!(r#"{{"iss":"https://other.example","iss":"{ISSUER}"}}"#);
+fn claims_route_by_last_issuer_and_keep_numeric_date_rounding() {
+    let configured_last = format!(r#"{{"iss":"https://other.example","iss":"{ISSUER}"}}"#);
+    assert_eq!(
+        rejected_code(judged(&jwt(HEADER, &configured_last, GOOD_SIG))),
+        auth::BAD_CREDENTIAL
+    );
+    let null_last = format!(r#"{{"iss":"{ISSUER}","iss":null}}"#);
     assert!(matches!(
-        judged(&jwt(HEADER, &wrong_first, GOOD_SIG)),
+        judged(&jwt(HEADER, &null_last, GOOD_SIG)),
         Ok(Verdict::NotMine(_))
     ));
-    let absent_first = format!(r#"{{"iss":null,"iss":"{ISSUER}"}}"#);
-    assert!(matches!(
-        judged(&jwt(HEADER, &absent_first, GOOD_SIG)),
-        Ok(Verdict::NotMine(_))
-    ));
-    let first_wins = claims(
+    let other_last = claims(
         r#","i\u0073s":"https://other.example","exp":0,"unused":123456789012345678901234567890"#,
     );
     assert!(matches!(
-        judged(&jwt(HEADER, &first_wins, GOOD_SIG)),
-        Ok(Verdict::Identity(_))
+        judged(&jwt(HEADER, &other_last, GOOD_SIG)),
+        Ok(Verdict::NotMine(why)) if why.contains("https://other.example")
     ));
     for (exp, nbf, expected) in [
         ("1900000000.75", "null", None),

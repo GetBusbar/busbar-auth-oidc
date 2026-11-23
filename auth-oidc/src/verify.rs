@@ -67,7 +67,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         )));
     };
     let mut decoded = SecureVec::zeroed(payload.len());
-    let Ok(claims) = Fields::read(&payload, &mut decoded) else {
+    let Ok(claims) = Fields::read_jwt(&payload, &mut decoded) else {
         return Ok(Verdict::NotMine(Cow::Borrowed(
             "the bearer's payload is not JSON: not this provider's credential",
         )));

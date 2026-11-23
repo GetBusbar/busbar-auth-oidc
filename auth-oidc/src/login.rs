@@ -604,7 +604,7 @@ pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> bool {
         return false;
     };
     let mut decoded = SecureVec::zeroed(payload.len());
-    let Ok(claims) = Fields::read(&payload, &mut decoded) else {
+    let Ok(claims) = Fields::read_jwt(&payload, &mut decoded) else {
         return false;
     };
     claims

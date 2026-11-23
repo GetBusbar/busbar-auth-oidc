@@ -44,6 +44,7 @@ impl<'de> Deserialize<'de> for Fields<'de> {
 }
 
 impl<'de> Fields<'de> {
+    /// Read fields in document order, so the first match has the native JSON selection behavior.
     pub(crate) fn read(input: &'de [u8], decoded: &'de mut [u8]) -> Result<Self, BorrowedError> {
         // Complete native validation precedes any selection, even for unknown fields and scalars. A valid
         // document whose first byte after JSON whitespace is `{` is an object; any other valid one has no members.
@@ -57,12 +58,23 @@ impl<'de> Fields<'de> {
         }
     }
 
+    /// Select the last occurrence of each top-level name in JWT claims and JOSE headers
+    /// (RFC 7519 §4 and RFC 7515 §4).
+    pub(crate) fn read_jwt(
+        input: &'de [u8],
+        decoded: &'de mut [u8],
+    ) -> Result<Self, BorrowedError> {
+        let mut fields = Self::read(input, decoded)?;
+        fields.members.reverse();
+        Ok(fields)
+    }
+
     pub(crate) fn is_object(&self) -> bool {
         self.object
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<BorrowedRaw<'de>> {
-        // Native Value chooses the first decoded key, including a null or wrong-typed value.
+        // The reader orders the members. Select before interpreting the value's type.
         self.members
             .iter()
             .find(|(name, _)| *name == key)
