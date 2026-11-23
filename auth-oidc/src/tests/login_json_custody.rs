@@ -215,14 +215,18 @@ fn actual_verification_drops_private_claims_on_success_and_refusal() {
 
 #[test]
 fn selected_token_is_wiped_when_its_consumer_unwinds() {
+    struct ConsumerUnwind;
+
     require_decay_off();
     let proof = WipeProof::new_text();
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let input = document(&proof, br#"{"id_token":""#, br#""}"#, true);
-        let token = id_token_of(&input).unwrap();
-        std::hint::black_box(&token);
-        panic!("synthetic consumer unwind");
-    }));
-    assert!(panic.is_err());
+        let token = id_token_of(&input).expect("valid token response");
+        assert_eq!(token.len(), PAYLOAD_LEN);
+        std::hint::black_box(token.as_slice());
+        std::panic::panic_any(ConsumerUnwind);
+    }))
+    .expect_err("the consumer unwinds");
+    assert!(panic.is::<ConsumerUnwind>());
     proof.assert_absent("OIDC actual id_token_of output dropped during unwind");
 }

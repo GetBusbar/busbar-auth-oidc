@@ -109,7 +109,7 @@ fn bearer_tokens_are_judged_against_the_providers_keys() {
 }
 
 #[test]
-fn the_role_claim_setting_reads_roles_and_an_aud_array_containing_the_audience_passes() {
+fn a_bearer_with_roles_and_an_aud_array_containing_the_audience_is_accepted() {
     let value = format!("Bearer {ROLES}");
     let roles = [line("authorization", &value)];
     suites::auth(
