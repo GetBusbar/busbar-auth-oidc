@@ -1444,6 +1444,29 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
 }
 
 #[test]
+fn missing_provider_metadata_is_an_outage_with_status_and_retry_after() {
+    let host = Host::new();
+    host.answer(404, &[("retry-after", "30")], "Not Found");
+    let discovery = block_on(plugin("").warm(&host)).unwrap_fail();
+
+    let oidc = plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
+    ));
+    host.answer(404, &[("retry-after", "60")], "Not Found");
+    let jwks = block_on(oidc.refreshed(&host)).unwrap_fail();
+
+    for (fail, retry_after) in [(discovery, 30), (jwks, 60)] {
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        let facts = fail.facts().collect::<Vec<_>>();
+        assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, 404)));
+        assert!(facts.contains(&(fact::FACT_RETRY_AFTER_S, retry_after)));
+    }
+}
+
+#[test]
 fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
     // Rule 37: an issuer with ca_cert_pem is a pinned destination. Core's open-web class trusts the public roots only
     // and denies a Need adding an anchor, so an operator CA must never ride OPEN_WEB: discovery and the key set go

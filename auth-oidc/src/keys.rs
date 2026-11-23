@@ -20,7 +20,7 @@ use sonic_rs::{JsonValueTrait, Value};
 
 use crate::claims::untrusted;
 use crate::config::Config;
-use crate::http::{status_fail, Reports, JSON_HEADERS, MAX_BODY};
+use crate::http::{outage, Reports, JSON_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
 use crate::jwks::JwkSet;
 
@@ -227,7 +227,7 @@ impl Provider {
 
     /// One GET of a document the issuer serves: discovery or the key set, in the issuer class (`Config::issuer_egress`:
     /// OPEN_WEB with the public roots only, or DEFAULT carrying the operator CA, its only root, when the settings
-    /// name one).
+    /// name one). Any non-2xx response means the provider failed to serve the document.
     async fn get<I: Io>(
         &self,
         io: &I,
@@ -249,7 +249,7 @@ impl Provider {
             .await
             .map_err(|e| self.reports.unreached(io, e, what, url))?;
         if !(200..300).contains(&answer.status) {
-            return Err(status_fail(what, &answer, None, io.now_s()));
+            return Err(outage(what, &answer, None, io.now_s()));
         }
         Ok(answer)
     }

@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
+use busbar_plugin_abi::fail::{fact, failed, Fail};
 use busbar_plugin_abi::host::level;
 use busbar_plugin_abi::need::need::NeedErr;
 
@@ -73,21 +73,6 @@ impl Reports {
         }
         fail.with_error(errors::DESTINATION_REFUSED)
     }
-}
-
-/// The Fail for a provider that answered, but not a 2xx. 408, 429 and 5xx are the provider not serving ([`outage`]); a
-/// 4xx is the provider declining the request (REFUSED).
-pub(crate) fn status_fail(what: &str, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
-    if answer.status == 408 || answer.status == 429 || answer.status >= 500 {
-        return outage(what, answer, code, now_s);
-    }
-    Fail::refused_because(
-        refused::R_DENIED,
-        format!(
-            "the {what} endpoint refused the request ({})",
-            named(answer, code)
-        ),
-    )
 }
 
 /// The provider not serving: FAILED `F_UPSTREAM` with the provider's status as `FACT_BACKEND_STATUS` and its
