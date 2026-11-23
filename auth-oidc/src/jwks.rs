@@ -35,7 +35,7 @@ pub(crate) enum Material {
 pub(crate) struct Jwk {
     /// Key type: `RSA` or `EC`.
     pub kty: String,
-    /// Key id, matched against a JWT header's `kid` (a key naming none matches only a token naming none).
+    /// Key id, matched exactly when the JWT header includes a `kid`.
     pub kid: Option<String>,
     /// EC curve name (`P-256` for ES256).
     pub crv: Option<String>,
@@ -80,7 +80,7 @@ impl Jwk {
 /// A parsed JWKS: the provider's current set of signing keys.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JwkSet {
-    /// The usable entries of the document's `keys` array.
+    /// The parsed entries of the document's `keys` array.
     pub keys: Vec<Jwk>,
 }
 
@@ -130,17 +130,20 @@ impl JwkSet {
     /// `alg` if there is exactly one, else none.
     pub(crate) fn select<'a>(
         &'a self,
-        kid: &'a str,
+        kid: Option<&'a str>,
         alg: &'a str,
     ) -> impl Iterator<Item = &'a Jwk> {
-        let fits = move |k: &&Jwk| k.unfit(alg).is_none();
-        let lone = kid.is_empty() && self.keys.iter().filter(fits).count() == 1;
-        self.keys.iter().filter(move |k| {
-            if kid.is_empty() {
-                lone && fits(k)
-            } else {
-                k.kid.as_deref() == Some(kid)
-            }
+        let fits = move |k: &&Jwk| {
+            k.unfit(alg).is_none()
+                && matches!(
+                    (alg, &k.material),
+                    (ALG_RS256, Material::Rsa { .. }) | (ALG_ES256, Material::Ec { .. })
+                )
+        };
+        let lone = kid.is_none() && self.keys.iter().filter(fits).take(2).count() == 1;
+        self.keys.iter().filter(move |k| match kid {
+            Some(kid) => k.kid.as_deref() == Some(kid),
+            None => lone && fits(k),
         })
     }
 }

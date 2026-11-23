@@ -108,8 +108,8 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             untrusted(alg)
         )));
     }
-    let kid = parts.header.kid.as_deref().map(text).unwrap_or_default();
-    // What the last key tried made of the token: none tried is a key id the held set does not name.
+    let kid = parts.header.kid.as_deref().map(text);
+    // What the last key tried made of the token. An empty selection asks the host to refresh the set.
     let mut checked = None;
     for key in keys.select(kid, alg) {
         checked = Some(jwt::verify_signature(crypto, &parts, key)?);

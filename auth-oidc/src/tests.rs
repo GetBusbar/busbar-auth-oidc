@@ -30,6 +30,7 @@ use crate::config::Config;
 use crate::http::errors;
 use crate::io::{Answer, Call, Crypto, Io};
 use crate::jwks::JwkSet;
+use crate::jwt::ALG_RS256;
 use crate::keys::{parse_discovery, Provider};
 use crate::login::{self, authorize_url, nonce_binds, scope_value, split_state};
 use crate::verify::{judge, Verdict};
@@ -581,6 +582,40 @@ fn a_key_that_cannot_sign_never_verifies() {
 }
 
 // ----------------------------------------------------------------------------------------- the JWKS and discovery
+
+#[test]
+fn key_selection_distinguishes_an_absent_id_from_an_explicit_empty_id() {
+    let one_usable = JwkSet::parse(
+        br#"{"keys":[{"kty":"RSA","kid":"usable","n":"AQAB","e":"AQAB"},{"kty":"RSA","kid":"malformed"}]}"#,
+    )
+    .unwrap()
+    .set;
+    let two_usable = JwkSet::parse(
+        br#"{"keys":[{"kty":"RSA","kid":"","n":"AQAB","e":"AQAB"},{"kty":"RSA","kid":"other","n":"AQAB","e":"AQAB"}]}"#,
+    )
+    .unwrap()
+    .set;
+    let selected_ids = [
+        (&one_usable, None),
+        (&two_usable, Some("")),
+        (&two_usable, None),
+        (&one_usable, Some("malformed")),
+    ]
+    .map(|(keys, kid)| {
+        keys.select(kid, ALG_RS256)
+            .map(|key| key.kid.as_deref())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        selected_ids,
+        [
+            vec![Some("usable")],
+            vec![Some("")],
+            vec![],
+            vec![Some("malformed")],
+        ]
+    );
+}
 
 #[test]
 fn a_key_set_skips_entries_that_are_not_keys_and_refuses_one_that_is_nothing_but() {
