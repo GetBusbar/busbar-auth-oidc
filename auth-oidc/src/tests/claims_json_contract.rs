@@ -37,6 +37,12 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
             vec![],
             false,
         ),
+        (
+            r#""aud":"api://busbar","sub":"s","_claim_names":{},"_claim_sources":null"#,
+            "s",
+            vec![],
+            false,
+        ),
     ] {
         let payload = format!("{{{base},{tail}}}");
         let result = judged(&jwt(HEADER, &payload, GOOD_SIG)).unwrap();
@@ -52,7 +58,6 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
         r#""aud":["api://busbar",7],"sub":"s""#,
         r#""aud":"api://busbar","sub":" ","sub":"later""#,
         r#""aud":"api://busbar","sub":"s","_claim_names":{"groups":null}"#,
-        r#""aud":"api://busbar","sub":"s","_claim_names":{},"_claim_sources":null"#,
     ] {
         assert_eq!(
             rejected_code(judged(&jwt(

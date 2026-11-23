@@ -179,7 +179,7 @@ impl Verifier {
         }
         if self.role_claim == DEFAULT_ROLE_CLAIM && is_groups_overage(claims) {
             return Err(Rejection::Claims(
-                "token carries an Entra groups OVERAGE marker (_claim_names/_claim_sources): the user is \
+                "token carries an Entra groups OVERAGE marker (_claim_names.groups or hasgroups): the user is \
                  in too many groups to fit the token, so the 'groups' claim was omitted. busbar does not \
                  call the Graph API to expand it. Switch this app to APP-ROLES and set role_claim: roles \
                  (app-role assignments are bounded and ride in the token), or reduce the user's group \
@@ -258,8 +258,7 @@ impl Verifier {
 
 /// Detect the Entra groups-overage markers. Present means the token deliberately omitted the groups claim.
 fn is_groups_overage(claims: &impl Claims) -> bool {
-    claims.object_has("_claim_names", "groups")
-        || claims.has("_claim_sources") && !claims.has("groups") && claims.has("_claim_names")
+    claims.object_has("_claim_names", "groups") || claims.is_true("hasgroups")
 }
 
 /// The identity anchor must not be empty or whitespace-only.
@@ -282,4 +281,45 @@ fn string_list(claims: &impl Claims, key: &str) -> (Vec<String>, bool) {
         None => unreadable = true,
     });
     (out, unreadable || !list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_groups_overage;
+    use crate::credential_json::Fields;
+
+    fn assert_groups_overage(metadata: &str, expected: bool) {
+        let value: sonic_rs::Value = sonic_rs::from_str(metadata).expect("test JSON");
+        let mut decoded = vec![0; metadata.len()];
+        let fields = Fields::read(metadata.as_bytes(), &mut decoded).expect("test JSON");
+        assert_eq!(is_groups_overage(&fields), expected, "borrowed: {metadata}");
+        assert_eq!(is_groups_overage(&value), expected, "Value: {metadata}");
+    }
+
+    #[test]
+    fn only_distributed_groups_are_group_overage() {
+        assert_groups_overage(
+            r#"{"_claim_names":{"address":"source"},"_claim_sources":{"source":{}}}"#,
+            false,
+        );
+        assert_groups_overage(r#"{"_claim_names":{},"_claim_sources":null}"#, false);
+        assert_groups_overage(r#"{"_claim_names":{"groups":"source"}}"#, true);
+        assert_groups_overage(r#"{"_claim_names":{"groups":null}}"#, true);
+    }
+
+    #[test]
+    fn only_boolean_true_hasgroups_is_group_overage() {
+        assert_groups_overage(r#"{"hasgroups": true }"#, true);
+        for metadata in [
+            r#"{"hasgroups":false}"#,
+            r#"{"hasgroups":null}"#,
+            r#"{"hasgroups":"true"}"#,
+            r#"{"hasgroups":1}"#,
+            r#"{"hasgroups":[true]}"#,
+            r#"{"hasgroups":{}}"#,
+            r#"{"hasgroups":false,"hasgroups":true}"#,
+        ] {
+            assert_groups_overage(metadata, false);
+        }
+    }
 }
