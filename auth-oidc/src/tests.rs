@@ -1,1404 +1,4137 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Verification-logic tests. An in-test ES256 keypair (via `ring`) mints real tokens against a local
-//! JWKS fixture — the FULL signature path runs in-process, no network. Claim-policy cases
-//! (iss/aud/exp/nbf, overage, unmapped) drive [`OidcVerifier::validate_claims`] directly.
+//! Unit tests over a scripted host covering claims, JWKS, discovery, settings, verify, login, and refresh.
 
-use super::*;
-use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    Engine,
-};
-use ring::rand::SystemRandom;
-use ring::signature::{
-    EcdsaKeyPair, KeyPair, RsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_SHA256,
-};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 
-const ISSUER: &str = "https://login.microsoftonline.com/tenant-guid/v2.0";
-const AUDIENCE: &str = "api://busbar-client-id";
-const KID: &str = "test-key-1";
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use busbar_plugin_sdk::auth;
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::host::{CryptoErr, Hash, Key, Sig};
+use busbar_plugin_sdk::need::need::NeedErr;
+use busbar_plugin_sdk::need::{egress, SecretHandle};
+use busbar_plugin_sdk::records::{tag, Full, Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::{Deny, Header, LoginRecord, Step as TypedStep};
+use busbar_plugin_sdk::types::Status;
+use sonic_rs::Value;
 
-/// A ring ES256 signer + the JWKS fixture that verifies it.
-struct TestKey {
-    kp: EcdsaKeyPair,
-    rng: SystemRandom,
-    kid: String,
+use crate::claims::{clock_or_fail_closed, Identity, Rejection, Verifier, CLOCK_SANITY_FLOOR_UNIX};
+use crate::config::Config;
+use crate::http::{errors, retry_after_at};
+use crate::io::{Answer, Call, Crypto, Io};
+use crate::jwks::JwkSet;
+use crate::jwt::{Why, ALG_RS256};
+use crate::keys::{parse_discovery, Provider};
+use crate::login::{self, authorize_url, nonce_binds, scope_value, split_state};
+use crate::verify::{judge, Verdict};
+use crate::{migrate, Oidc};
+
+// `Reply` deliberately omits `Debug` because it can carry secrets.
+trait UnwrapFail {
+    fn unwrap_fail(self) -> Fail;
+}
+impl<T> UnwrapFail for Result<T, Fail> {
+    fn unwrap_fail(self) -> Fail {
+        match self {
+            Ok(_) => panic!("expected a failure, got a success"),
+            Err(f) => f,
+        }
+    }
 }
 
-impl TestKey {
-    fn generate(kid: &str) -> Self {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
-        Self {
-            kp,
-            rng,
-            kid: kid.to_string(),
+const ISSUER: &str = "https://idp.example.com";
+const AUDIENCE: &str = "api://busbar";
+const BROWSER_CLIENT_ID: &str = "browser-client";
+const NOW: u64 = 1_800_000_000;
+const GOOD_SIG: &[u8] = b"sig-ok";
+// Public half of the RS256 key used by the plugin suite.
+macro_rules! test_modulus {
+    () => { "v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw" };
+}
+pub(crate) const JWKS: &str = concat!(
+    r#"{"keys":[{"kty":"RSA","kid":"k1","n":""#,
+    test_modulus!(),
+    r#"","e":"AQAB"}]}"#,
+);
+
+fn parse_fixture_keys(template: &str) -> Result<crate::jwks::Parsed, &'static str> {
+    JwkSet::parse(template.replace("$modulus", test_modulus!()).as_bytes())
+}
+
+const MALFORMED_JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"incomplete"},{"kty":"EC","kid":"short","crv":"P-256","x":"AQAB","y":"AQAB"}]}"#;
+const DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
+const UPDATED_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/current-keys","authorization_endpoint":"https://idp.example.com/current-authorize"}"#;
+const SPARSE_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com"}"#;
+const OFF_ORIGIN_DISCOVERY: &str =
+    r#"{"issuer":"https://idp.example.com","jwks_uri":"https://keys.idp-cdn.example/certs"}"#;
+const OFF_ORIGIN_JWKS: &str = "https://keys.idp-cdn.example/certs";
+// RFC 7636 Appendix B PKCE test vector.
+const RFC_OCTETS: [u8; 32] = [
+    116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77,
+    105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
+];
+const RFC_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const RFC_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+#[derive(Clone, Debug)]
+struct Sent {
+    method: String,
+    accept: Vec<u8>,
+    url: String,
+    body: Vec<u8>,
+    egress: u32,
+    trust: u32,
+}
+
+struct Host {
+    now: u64,
+    answers: Mutex<VecDeque<Result<Answer, NeedErr>>>,
+    sent: Mutex<Vec<Sent>>,
+    secret: Option<Vec<u8>>,
+    logs: Mutex<Vec<(u32, u16, String)>>,
+    pause_calls: bool,
+    pause_secret: bool,
+    rng: Option<[u8; 32]>,
+    digest_fails: bool,
+    digested: Mutex<Vec<Vec<u8>>>,
+    only_rsa_n: Option<Vec<u8>>,
+    checks: Mutex<Vec<(Sig, SeenKey)>>,
+    messages: Mutex<Vec<Vec<u8>>>,
+    guard: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SeenKey {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    EcPoint(Vec<u8>),
+    Other,
+}
+
+impl Host {
+    fn new() -> Self {
+        Host {
+            now: NOW,
+            answers: Mutex::new(VecDeque::new()),
+            sent: Mutex::new(Vec::new()),
+            secret: None,
+            logs: Mutex::new(Vec::new()),
+            pause_calls: false,
+            pause_secret: false,
+            rng: Some(RFC_OCTETS),
+            digest_fails: false,
+            digested: Mutex::new(Vec::new()),
+            only_rsa_n: None,
+            checks: Mutex::new(Vec::new()),
+            messages: Mutex::new(Vec::new()),
+            guard: None,
         }
     }
 
-    /// The public key as a single-key JWKS document.
-    fn jwks(&self) -> String {
-        // Uncompressed SEC1 point: 0x04 || X(32) || Y(32).
-        let pt = self.kp.public_key().as_ref();
-        assert_eq!(pt[0], 0x04, "uncompressed point");
-        let x = URL_SAFE_NO_PAD.encode(&pt[1..33]);
-        let y = URL_SAFE_NO_PAD.encode(&pt[33..65]);
-        serde_json::json!({
-            "keys": [{
-                "kty": "EC", "crv": "P-256", "kid": self.kid, "x": x, "y": y, "use": "sig", "alg": "ES256"
-            }]
-        })
-        .to_string()
-    }
-
-    /// Sign a claims object into a compact ES256 JWT with this key's kid.
-    fn mint(&self, claims: &Value) -> String {
-        let header = serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": self.kid });
-        let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-        let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
-        let signing_input = format!("{h}.{p}");
-        let sig = self.kp.sign(&self.rng, signing_input.as_bytes()).unwrap();
-        let s = URL_SAFE_NO_PAD.encode(sig.as_ref());
-        format!("{signing_input}.{s}")
-    }
-}
-
-/// A fetcher serving a fixed body, counting fetches (to prove caching + bounded refetch). The body can
-/// be swapped to simulate a key rotation (`set_body`), and `calls` counts every fetch attempt so a
-/// test can assert exactly how many refetches a scenario triggered.
-struct FixtureFetcher {
-    body: Mutex<String>,
-    calls: AtomicUsize,
-}
-impl FixtureFetcher {
-    fn new(body: String) -> Self {
-        Self {
-            body: Mutex::new(body),
-            calls: AtomicUsize::new(0),
+    // Mirrors host destination policy: OPERATOR_INFRASTRUCTURE requires declared origin; other classes refuse private IPs.
+    fn guard_refuses(&self, call: &Call<'_>) -> bool {
+        let Some(declared) = &self.guard else {
+            return false;
+        };
+        if call.egress == egress::OPERATOR_INFRASTRUCTURE {
+            !declared.iter().any(|url| origin(url) == origin(call.url))
+        } else {
+            private_address(call.url)
         }
     }
 
-    /// Swap the served body in place — simulates the provider rotating its JWKS underneath an
-    /// already-running module, without rebuilding the module (and therefore without resetting the
-    /// cache or the refetch rate-limit clock).
-    fn set_body(&self, body: String) {
-        *self.body.lock().unwrap() = body;
+    fn checks(&self) -> Vec<(Sig, SeenKey)> {
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
+    fn messages(&self) -> Vec<Vec<u8>> {
+        self.messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
-}
-impl JwksFetcher for FixtureFetcher {
-    fn fetch(&self, _url: &str) -> Result<String, String> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.body.lock().unwrap().clone())
+
+    fn digested(&self) -> Vec<Vec<u8>> {
+        self.digested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
-}
-// `OidcModule::new` takes ownership of a `Box<dyn JwksFetcher>`, but the test needs a live handle to
-// swap the body after construction — so hand the module an `Arc<FixtureFetcher>` through this
-// blanket impl rather than changing `OidcModule::new`'s signature.
-impl JwksFetcher for Arc<FixtureFetcher> {
-    fn fetch(&self, url: &str) -> Result<String, String> {
-        (**self).fetch(url)
+
+    fn answer(&self, status: u16, headers: &[(&str, &str)], body: &str) -> &Self {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), SecureVec::from(value.as_bytes())))
+            .collect();
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(Ok(Answer {
+                status,
+                headers,
+                body: SecureVec::from(body.as_bytes()),
+            }));
+        self
+    }
+
+    fn unreachable(&self, e: NeedErr) -> &Self {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(Err(e));
+        self
+    }
+
+    fn sent(&self) -> Vec<Sent> {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(_, _, line)| line.clone())
+            .collect()
     }
 }
 
-fn base_claims(now: i64) -> Value {
-    serde_json::json!({
-        "iss": ISSUER,
-        "aud": AUDIENCE,
-        "exp": now + 3600,
-        "nbf": now - 10,
-        "sub": "subject-guid",
-        "oid": "object-guid",
-        "preferred_username": "alice@contoso.com",
-        "name": "Alice Contoso",
-        "groups": ["11111111-aaaa", "22222222-bbbb"],
+impl Crypto for Host {
+    fn check_signature(
+        &self,
+        alg: Sig,
+        key: Key<'_>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, CryptoErr> {
+        let seen = match key {
+            Key::Rsa { n, e } => SeenKey::Rsa {
+                n: n.to_vec(),
+                e: e.to_vec(),
+            },
+            Key::EcPoint(point) => SeenKey::EcPoint(point.to_vec()),
+            _ => SeenKey::Other,
+        };
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((alg, seen));
+        self.messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message.to_vec());
+        if let (Some(wanted), Key::Rsa { n, .. }) = (self.only_rsa_n.as_deref(), key) {
+            if n != wanted {
+                return Ok(false);
+            }
+        }
+        Ok(signature == GOOD_SIG)
+    }
+}
+
+impl Io for Host {
+    fn now_s(&self) -> u64 {
+        self.now
+    }
+
+    fn random_into(&self, buf: &mut [u8]) -> Result<(), CryptoErr> {
+        let octets = self.rng.ok_or(CryptoErr::Rng)?;
+        for (i, byte) in buf.iter_mut().enumerate() {
+            *byte = octets[i % octets.len()];
+        }
+        Ok(())
+    }
+
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec, CryptoErr> {
+        if self.digest_fails {
+            return Err(CryptoErr::Rng);
+        }
+        self.digested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(data.to_vec());
+        assert_eq!(hash, Hash::Sha256, "the PKCE challenge is S256");
+        assert_eq!(
+            data,
+            RFC_VERIFIER.as_bytes(),
+            "the scripted digest knows only the RFC 7636 verifier"
+        );
+        Ok(SecureVec::from(
+            URL_SAFE_NO_PAD
+                .decode(RFC_CHALLENGE)
+                .expect("RFC challenge"),
+        ))
+    }
+
+    async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
+        let _ = handle;
+        if self.pause_secret {
+            yield_once().await;
+        }
+        self.secret
+            .as_deref()
+            .map(SecureVec::from)
+            .ok_or(NeedErr::Absent)
+    }
+
+    async fn call(&self, call: &Call<'_>) -> Result<Answer, NeedErr> {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Sent {
+                method: call.method.to_owned(),
+                accept: call
+                    .headers
+                    .iter()
+                    .find(|(name, _)| *name == "accept")
+                    .map(|(_, val)| val.to_vec())
+                    .unwrap_or_default(),
+                url: call.url.to_owned(),
+                body: call.body.to_vec(),
+                egress: call.egress,
+                trust: call.trust.0,
+            });
+        if self.guard_refuses(call) {
+            return Err(NeedErr::Denied);
+        }
+        if self.pause_calls {
+            yield_once().await;
+        }
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(Err(NeedErr::Unavailable))
+    }
+
+    fn log(&self, level: u32, error: u16, msg: &str) {
+        self.logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((level, error, msg.to_owned()));
+    }
+}
+
+fn origin(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    Some((
+        parsed.scheme().to_owned(),
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.port_or_known_default()?,
+    ))
+}
+
+fn private_address(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => {
+            let head = ip.segments()[0];
+            ip.is_loopback() || head & 0xfe00 == 0xfc00 || head & 0xffc0 == 0xfe80
+        }
+        _ => false,
+    }
+}
+
+async fn yield_once() {
+    let mut first = true;
+    std::future::poll_fn(|cx| {
+        if std::mem::take(&mut first) {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
     })
+    .await;
 }
 
-fn cfg(role_claim: &str) -> OidcConfig {
-    OidcConfig {
-        issuer: ISSUER.to_string(),
-        audience: AUDIENCE.to_string(),
-        jwks_url: Some("https://jwks.test/keys".to_string()),
-        role_claim: role_claim.to_string(),
-        jwks_min_refetch_secs: 60,
-        jwks_ttl_secs: 3600,
-        ca_cert_pem: None,
-        client_id: None,
-        scopes: Vec::new(),
-        authorization_endpoint: None,
-        token_endpoint: None,
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
     }
 }
 
-fn module_with(key: &TestKey, role_claim: &str) -> OidcModule {
-    let fetcher = Box::new(FixtureFetcher::new(key.jwks()));
-    OidcModule::new(
-        &cfg(role_claim),
-        "https://jwks.test/keys".to_string(),
-        fetcher,
+fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn jwt(header: &str, payload: &str, signature: &[u8]) -> String {
+    format!(
+        "{}.{}.{}",
+        b64(header.as_bytes()),
+        b64(payload.as_bytes()),
+        b64(signature)
     )
 }
 
-// ── signature + full-path tests ─────────────────────────────────────────────────────────────────
+const HEADER: &str = r#"{"alg":"RS256","kid":"k1"}"#;
 
-#[test]
-fn valid_token_identifies_with_groups() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "groups");
-    let now = 1_700_000_000;
-    let token = key.mint(&base_claims(now));
-    match m.verify(&token, now, Instant::now()) {
-        AuthOutcome::Identify(p) => {
-            assert_eq!(p.id, "oidc:object-guid");
-            assert_eq!(p.name.as_deref(), Some("Alice Contoso"));
-            assert_eq!(p.roles, vec!["11111111-aaaa", "22222222-bbbb"]);
-        }
-        other => panic!("expected Identify, got {other:?}"),
+fn claims(extra: &str) -> String {
+    claims_for_audience(AUDIENCE, extra)
+}
+
+fn claims_for_audience(audience: &str, extra: &str) -> String {
+    format!(r#"{{"iss":"{ISSUER}","aud":"{audience}","sub":"user-1","exp":1900000000{extra}}}"#)
+}
+
+fn good_token(extra: &str) -> String {
+    jwt(HEADER, &claims(extra), GOOD_SIG)
+}
+
+fn value(json: &str) -> Value {
+    sonic_rs::from_str(json).expect("test JSON")
+}
+
+fn keys() -> JwkSet {
+    JwkSet::parse(JWKS.as_bytes()).expect("test JWKS").set
+}
+
+fn settings(extra: &str) -> Config {
+    let text = format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"{extra}}}"#);
+    migrate::settle(text.as_bytes())
+        .expect("test settings")
+        .config
+}
+
+fn provider(extra: &str) -> Provider {
+    let p = Provider::new(settings(extra));
+    p.hold_keys(keys());
+    p
+}
+
+fn bearer() -> Verifier {
+    Verifier::new(ISSUER, AUDIENCE, "groups")
+}
+
+fn judged(token: &str) -> Result<Verdict, Fail> {
+    judge(&Host::new(), Some(&keys()), &bearer(), token, NOW)
+}
+
+fn rejected_code(verdict: Result<Verdict, Fail>) -> Deny {
+    match verdict.expect("a verdict") {
+        Verdict::Rejected { code, .. } => code,
+        other => panic!("expected a rejection, got {other:?}"),
     }
 }
 
 #[test]
-fn app_roles_claim_maps_to_groups() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "roles");
-    let now = 1_700_000_000;
-    let mut claims = base_claims(now);
-    claims["roles"] = serde_json::json!(["Billing.Reader", "Billing.Admin"]);
-    let token = key.mint(&claims);
-    match m.verify(&token, now, Instant::now()) {
-        AuthOutcome::Identify(p) => assert_eq!(p.roles, vec!["Billing.Reader", "Billing.Admin"]),
-        other => panic!("expected Identify, got {other:?}"),
-    }
+fn a_token_for_this_issuer_and_audience_is_an_identity_with_its_expiry() {
+    let Verdict::Identity(id) =
+        judged(&good_token(r#","name":"Ada","groups":["g1","g2"]"#)).unwrap()
+    else {
+        panic!("not an identity");
+    };
+    assert_eq!(id.subject, "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1");
+    assert_eq!(id.name.as_deref(), Some("Ada"));
+    assert_eq!(id.groups, ["g1", "g2"]);
+    assert_eq!(id.expires_at, 1_900_000_000);
 }
 
 #[test]
-fn bad_signature_is_rejected() {
-    let key = TestKey::generate(KID);
-    let other = TestKey::generate(KID); // same kid, different key material
-    let m = module_with(&key, "groups");
-    let now = 1_700_000_000;
-    // Token minted by the WRONG key but presenting the fixture's kid ⇒ signature must fail.
-    let token = other.mint(&base_claims(now));
-    assert!(matches!(
-        m.verify(&token, now, Instant::now()),
-        AuthOutcome::Reject
-    ));
+fn a_bearer_audience_must_contain_the_configured_audience() {
+    let aud = |v: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","aud":{v},"sub":"s","exp":1900000000}}"#
+        ))
+    };
+    assert!(bearer().validate(&aud(r#""api://busbar""#), 1).is_ok());
+    assert!(bearer()
+        .validate(&aud(r#"["other","api://busbar"]"#), 1)
+        .is_ok());
+    assert!(bearer().validate(&aud(r#""other""#), 1).is_err());
+    assert!(bearer().validate(&aud(r#"["other"]"#), 1).is_err());
+    assert!(bearer().validate(&aud(r#"["api://busbar",1]"#), 1).is_err());
+    assert!(bearer()
+        .validate(
+            &value(&format!(
+                r#"{{"iss":"{ISSUER}","sub":"s","exp":1900000000}}"#
+            )),
+            1
+        )
+        .is_err());
 }
 
 #[test]
-fn tampered_payload_is_rejected() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "groups");
-    let now = 1_700_000_000;
-    let token = key.mint(&base_claims(now));
-    // Replace the payload with a DIFFERENT but validly-encoded claims object (escalated groups),
-    // keeping the original header + signature. The signature no longer covers this payload ⇒ Reject.
-    let segs: Vec<&str> = token.split('.').collect();
-    let mut forged = base_claims(now);
-    forged["groups"] = serde_json::json!(["busbar-admins"]);
-    let forged_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap());
-    let tampered = format!("{}.{}.{}", segs[0], forged_payload, segs[2]);
-    assert!(matches!(
-        m.verify(&tampered, now, Instant::now()),
-        AuthOutcome::Reject
-    ));
-}
-
-// ── RS256 real-signature coverage (Finding 2) ────────────────────────────────────────────────────
-//
-// RS256 is the DOCUMENTED DEFAULT for the IdPs busbar targets (Entra/Google/Okta), yet the rest of
-// this suite signs ES256 only. `ring` cannot GENERATE RSA keys, so these tests carry two fixed
-// 2048-bit RSA keypairs (PKCS#8, minted offline with OpenSSL) and their public `n` — real key
-// material driving the genuine `RSA_PKCS1_2048_8192_SHA256` verify path in-process, no network.
-
-/// A fixed 2048-bit RSA test keypair (PKCS#8 DER, base64) and its public modulus `n` (base64url).
-const RSA_PKCS8_B64: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDfiEloqx6vE5RaE/nwH9GrY9jdPiyJX5jElECQhH/8UoTGbDtjZ7WGPlp3mIieJ/iyjBtBtW/Z7csJxEMfrAP7Dew9sXv76RTVE2zZXqwxFt9xPtva7WlKqhZbt+NEQNR5Yo1dsaOaCJiLTd8iuRoJACqfuQpWrcSkpvf25oA+cdY/p+MyzVKMSCkYMX4YdIp1ie914N2i98SuymZBnv2oJHD93AGU4xLW7gUuDyn6HNywbcSXqRM8G8i8ouClkeaMpFEzewAJyTuBSCOalq0fZFYWUsCIR87wUkE+u6arHqxn+MhiOHn8JvU31ETUsAF6tth7bmaHXvdEaIf4/INfAgMBAAECggEAXclHy5OobxqO7vBcuIQRK5DcB4+zjfu/FBODt17weASDUuFMVZvIzMdSm8Uy5PCuZvNj6EDg6hXcT3+6DgrVLLuduBDEjWAw7mmVDOqs4nfPTitqgUOFHt+YO+k+gH+W5ksUNxB2LQWYQzJsAZyaMNaSC6vOi6mizNaFSWFSw1+lH1QQDriBwwUC9Q+gjD9DSbYlXrRNso3VfAr/FfenfDN1IB6F2IKaGwzPIVyDA4tHn54yzm4FA6HHY3/hRZFtzwnPXGdYcEduc38FXBG9NYzkX9H2NSYgJrsXJRpa27SjCWOi/jt9MgUUcBzqafjJdfVDUmlN8GvoEyJ2c9QhCQKBgQDxXYfiZjlEgjtFCbnyExc6nppl0Vrg8OL1BczNdgV6rRSoIDbUGoKvP8arwDtgZ4rTYEz/0F9wh8Sc7EmTbt3XJBOFt7xt1ldrWGA2HKYj5TzJqs3V87Fb4XNCFk234rjHxIzPe5wNQhk7VYH5X2y/UURyW9WOTr910JbijzY6UwKBgQDtFfPhAdOvV10UOfCSmrgP0tNuAJp3MKWx10trOQFQq5TxrQpZ1ME+4kl84VwX2fUmdF+4O14fe1PM+oCjke+V43susJwkz4n+danUpHbB25wCZBrwarUt52mgFzN5liy43w5Ypa2IX4A+1wQFEL1Y3yLcLblVaE0zIEidUeqpRQKBgEfxBuWWbo9a+euUAJaE1jGkwISEqD/PzPYXann7KZrtJ/EM2QrTdAxkSAU9YPVVJ23lkE3Xf/r8nL/hNfT54KmVmTQMFd/vOVNHnjXCyEp+s2WwwXV6E209f6s9FqEutMDmdsoJH/RbtUWYMQtxQ+qqgGpNsROfqTWmnLKe2Rz9AoGBAIXILm7Ybg/yN1azfxnq7lQXfjEDbCY3sDgTKb6eUyynNYvOPhoEoOsQG7G5JRNcbSY+4sh9z5XqLJZtAGvMbKpiy97Dz8hByDdrQ+L2zwCDIJyEymLBg+0cOREaJnTElgXX8Ct7idl7Mk3DXMRS9tWQTAZ8UqlsCqv/2pnTYJwVAoGATZFcTxzL2lSurJ1oi5VrpuxSdY9PrQsYAiZOJ+AqdiPk6jDgRWG2adEo+Ze9wlsn29NsFeoNVYoXv9lQHQWEP8v9z0AXfecM1yP+JPWYzvjlHQzZ1aNgI5ewWi2pB0G9LGm2iHDchQG72TjiRF+VFdIXFzBJmsXxW6vOncVIHdI=";
-const RSA_N_B64URL: &str = "34hJaKserxOUWhP58B_Rq2PY3T4siV-YxJRAkIR__FKExmw7Y2e1hj5ad5iInif4sowbQbVv2e3LCcRDH6wD-w3sPbF7--kU1RNs2V6sMRbfcT7b2u1pSqoWW7fjREDUeWKNXbGjmgiYi03fIrkaCQAqn7kKVq3EpKb39uaAPnHWP6fjMs1SjEgpGDF-GHSKdYnvdeDdovfErspmQZ79qCRw_dwBlOMS1u4FLg8p-hzcsG3El6kTPBvIvKLgpZHmjKRRM3sACck7gUgjmpatH2RWFlLAiEfO8FJBPrumqx6sZ_jIYjh5_Cb1N9RE1LABerbYe25mh173RGiH-PyDXw";
-
-/// A SECOND, unrelated RSA keypair — used to prove a signature made by the wrong key is rejected.
-const RSA2_PKCS8_B64: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDHtV4BMlSKdJMOkqYcSTPbr7oZGiiFf1SzIk8or7EZ0B1jBARQt2SezW6lMrja/ARH5ERcCa5Yh9Nfzq0BSzK6rMfoEIQyIpkaDp6Khd1nsys7CRuQ/5TympIIwrQ63JYd6UhmXqNdVkaFwzOmcAGR4/UILPxpNOWLC35zuaMVAo2EKWvRxt0A6eyZeVfnWv9JcmJy2kXKySxo84e4O+2/mLOLighMuuQzj40JdJw8iQ+7sCvroNaXEPNiNPyTNmGt459zfxjDQBNdH3UU33ud46xW2HTu92S0tV2KXqtoUx+bP5RhBHKVOfuTn0QVKUxyUkBwai02oU6Yg9uBjt/lAgMBAAECggEANwSxVDUQc2BwTxh5qNtF7ST5aQb62OReakdudXAJo2nhXrDxm2ca0mEYNWzG3pWFfGTXrF+CZ6NryT5ADVYxMJp/LGC4erNraHFUnicI+xOyOj5lGMpAt6F7z+wMCRdSSAVHy+QQr5sgLKO9bAH5fL7Hd6wlEbrf7jGJccpXsmaYC7Azeo2tJnnpxXX0JoP6ytQrbIe9aEVtdoFiJuD+u23YLL0GhTDqzJDIgekftjUZOXPGjxrv+AE6O+q7u484yecviMAKpYfty2mf2tb1cz4OZDsQvxUm0UoZ8Le5tPS9dUxTAlqzF908sRrHx6urmxf6zA3yPohOdU6L1U/0NQKBgQDlFSV+0gzAlw5G1ip40xNxoLGISRgZHrceeSmRhTL4Ya35KvNkqHIEBlLbSjZzOPEF2kdzrQblvVno5jPLz+vnRklRBuMLRacKswLSel//tmqtg9+MMRKVWxMScRgmDXYe3dSaAvnw73ilipBc0Cb6ghQnMR+EBYy/nunl4eg/cwKBgQDfLKPySohchz/88ZPmWKmYmAXUNlU15wdaZ4gpjTXwf1tUCjjQVJ8VYh26AOV2XpGCmyNxAu3zIlKF+wUJtcPQ8293N8VWBZC0yp49nWSjpRDQZfj+moE0YfjosyKrr1z5yq2g7nFsucHIK7DJFymMlfFrsnEuRKAM9cJEoWXdRwKBgQCtgEqZtrT52G5zsBkS0arUUISlV9bsj5rZdaLKGDv2auS85o7ZGcrgyXlPpPGAawwBBsU/Ezk6HyNNhayNHLjqvQ0iVTj4fJR7QgFNMGos3hgFuu9A2pncjNHxEb7ccy2XSyOOUdrDZFvX5Q5ZfT1IVeS1mjroXtuu9cjo1yRziQKBgD9fe8anp4Uu2trG9sqoTrCIKs+SBixiSFJBqAa0lKaQY6y/olZ2UR5PWEWjT4WHYSaHS08iF9O84VYua8XQGaTSG8rsyVqeBfNwvfKdKSDXFKk467XQxfPMBlR92dCK4YoFJbzXONo4/XAMCA1ySFgllAKTD1SmJBTKDLpUYoqtAoGAFp9+Eg5Be4SJpAOmnRgHe2FckHmU8G/QQ4zPQL0KziI0YiVw7f7k7GFajapGFNbsVcFtTuQMyRbzmnxD7xJ/0mwEcmnEBLbJp21angie6I//9wNrmN/fkbhkinD7azUGIKulsyAzlXg5pmpnjZK/EJtzdZ6LrM2RwULrbEK+Ht8=";
-const RSA2_N_B64URL: &str = "x7VeATJUinSTDpKmHEkz26-6GRoohX9UsyJPKK-xGdAdYwQEULdkns1upTK42vwER-REXAmuWIfTX86tAUsyuqzH6BCEMiKZGg6eioXdZ7MrOwkbkP-U8pqSCMK0OtyWHelIZl6jXVZGhcMzpnABkeP1CCz8aTTliwt-c7mjFQKNhClr0cbdAOnsmXlX51r_SXJictpFysksaPOHuDvtv5izi4oITLrkM4-NCXScPIkPu7Ar66DWlxDzYjT8kzZhreOfc38Yw0ATXR91FN97neOsVth07vdktLVdil6raFMfmz-UYQRylTn7k59EFSlMclJAcGotNqFOmIPbgY7f5Q";
-
-/// A ring RS256 signer wrapping one of the fixed keypairs, plus the JWKS fixture (`n`/`e`) that
-/// verifies it — the RSA analogue of [`TestKey`].
-struct RsaTestKey {
-    kp: RsaKeyPair,
-    rng: SystemRandom,
-    kid: String,
-    n_b64url: String,
-}
-
-impl RsaTestKey {
-    fn from_pkcs8(pkcs8_b64: &str, n_b64url: &str, kid: &str) -> Self {
-        let der = STANDARD.decode(pkcs8_b64).unwrap();
-        let kp = RsaKeyPair::from_pkcs8(&der).unwrap();
-        Self {
-            kp,
-            rng: SystemRandom::new(),
-            kid: kid.to_string(),
-            n_b64url: n_b64url.to_string(),
-        }
-    }
-
-    /// The default fixture keypair.
-    fn generate(kid: &str) -> Self {
-        Self::from_pkcs8(RSA_PKCS8_B64, RSA_N_B64URL, kid)
-    }
-
-    /// The public key as a single-key RSA JWKS document (`e` = 65537 = `AQAB`).
-    fn jwks(&self) -> String {
-        serde_json::json!({
-            "keys": [{
-                "kty": "RSA", "kid": self.kid, "n": self.n_b64url, "e": "AQAB",
-                "use": "sig", "alg": "RS256"
-            }]
-        })
-        .to_string()
-    }
-
-    /// Sign a claims object into a compact RS256 JWT with this key's kid.
-    fn mint(&self, claims: &Value) -> String {
-        let header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": self.kid });
-        let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-        let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
-        let signing_input = format!("{h}.{p}");
-        let mut sig = vec![0u8; self.kp.public().modulus_len()];
-        self.kp
-            .sign(
-                &RSA_PKCS1_SHA256,
-                &self.rng,
-                signing_input.as_bytes(),
-                &mut sig,
-            )
-            .unwrap();
-        let s = URL_SAFE_NO_PAD.encode(&sig);
-        format!("{signing_input}.{s}")
-    }
-}
-
-fn rsa_module(key: &RsaTestKey, role_claim: &str) -> OidcModule {
-    OidcModule::new(
-        &cfg(role_claim),
-        "https://jwks.test/keys".to_string(),
-        Box::new(FixtureFetcher::new(key.jwks())),
-    )
-}
-
-#[test]
-fn valid_rs256_token_identifies() {
-    let key = RsaTestKey::generate(KID);
-    let m = rsa_module(&key, "groups");
-    let now = 1_700_000_000;
-    let token = key.mint(&base_claims(now));
-    match m.verify(&token, now, Instant::now()) {
-        AuthOutcome::Identify(p) => {
-            assert_eq!(p.id, "oidc:object-guid");
-            assert_eq!(p.roles, vec!["11111111-aaaa", "22222222-bbbb"]);
-        }
-        other => panic!("expected Identify for a valid RS256 token, got {other:?}"),
-    }
-}
-
-#[test]
-fn bad_rs256_signature_is_rejected() {
-    // Token signed by RSA key #2 but presented against key #1's JWKS (same kid) ⇒ signature fails.
-    let served = RsaTestKey::generate(KID); // JWKS carries key #1's modulus
-    let wrong = RsaTestKey::from_pkcs8(RSA2_PKCS8_B64, RSA2_N_B64URL, KID); // signs with key #2
-    let m = rsa_module(&served, "groups");
-    let now = 1_700_000_000;
-    let token = wrong.mint(&base_claims(now));
-    assert!(
-        matches!(m.verify(&token, now, Instant::now()), AuthOutcome::Reject),
-        "an RS256 token signed by the wrong RSA key must be rejected"
-    );
-}
-
-#[test]
-fn tampered_rs256_payload_is_rejected() {
-    let key = RsaTestKey::generate(KID);
-    let m = rsa_module(&key, "groups");
-    let now = 1_700_000_000;
-    let token = key.mint(&base_claims(now));
-    // Swap the payload for an escalated-groups claims object, keeping the valid RS256 header +
-    // signature. The signature no longer covers this payload ⇒ Reject.
-    let segs: Vec<&str> = token.split('.').collect();
-    let mut forged = base_claims(now);
-    forged["groups"] = serde_json::json!(["busbar-admins"]);
-    let forged_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap());
-    let tampered = format!("{}.{}.{}", segs[0], forged_payload, segs[2]);
-    assert!(
-        matches!(
-            m.verify(&tampered, now, Instant::now()),
-            AuthOutcome::Reject
-        ),
-        "a tampered payload under a valid RS256 header must be rejected"
-    );
-}
-
-/// The RSA-keyed variant of the alg-confusion guard: against a real RSA JWKS key, both `alg: none`
-/// and the RS256→HS256 key-confusion (re-signing with HMAC, hoping the public modulus is used as an
-/// HMAC secret) must be refused on the `alg` check alone, before any signature math.
-#[test]
-fn alg_confusion_against_an_rsa_key_is_rejected() {
-    let key = RsaTestKey::generate(KID);
-    let jwk = jwks::JwkSet::parse(&key.jwks()).unwrap().keys[0].clone();
-    let now = 1_700_000_000;
-    for alg in ["none", "HS256", "HS384", "HS512"] {
-        let token = token_with_alg(KID, alg, &base_claims(now), b"garbage-signature-bytes");
-        let parts = jwt::split(&token).unwrap();
-        let err = jwt::verify_signature(&parts, &jwk).unwrap_err();
+fn an_id_token_trusts_only_the_client_as_audience_and_authorized_party() {
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+    let with = |audience_claims: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","sub":"s","iat":1,"exp":1900000000,{audience_claims}}}"#
+        ))
+    };
+    for audience_claims in [
+        r#""aud":"api://busbar""#,
+        r#""aud":["api://busbar"]"#,
+        r#""aud":["api://busbar","api://busbar"]"#,
+        r#""aud":"api://busbar","azp":"api://busbar""#,
+    ] {
         assert!(
-            err.contains("unsupported/forbidden") && err.contains(alg),
-            "expected the alg-rejection branch for {alg} against an RSA key, got: {err}"
+            login.validate(&with(audience_claims), 1).is_ok(),
+            "{audience_claims}"
+        );
+    }
+    for audience_claims in [
+        r#""aud":"other""#,
+        r#""aud":["api://busbar","other"]"#,
+        r#""aud":["api://busbar","other"],"azp":"api://busbar""#,
+        r#""aud":["api://busbar",1]"#,
+        r#""aud":"api://busbar","azp":"other""#,
+        r#""aud":"api://busbar","azp":null"#,
+    ] {
+        assert!(
+            login.validate(&with(audience_claims), 1).is_err(),
+            "{audience_claims}"
         );
     }
 }
 
-// ── alg-confusion guard (Finding 7) ────────────────────────────────────────────────────────────
-
-/// Build a compact JWT with an arbitrary (attacker-controlled) `alg` header value and an arbitrary
-/// signature segment, independent of [`TestKey::mint`] (which always writes `"ES256"`). Used to
-/// exercise the classic `alg: none` and `RS256→HS256` key-confusion attacks against
-/// [`jwt::verify_signature`] directly — the signature bytes never matter for these cases, because a
-/// correctly-guarded implementation must reject on `alg` alone, before it ever touches the key.
-fn token_with_alg(kid: &str, alg: &str, claims: &Value, sig: &[u8]) -> String {
-    let header = serde_json::json!({ "alg": alg, "typ": "JWT", "kid": kid });
-    let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
-    let s = URL_SAFE_NO_PAD.encode(sig);
-    format!("{h}.{p}.{s}")
-}
-
-/// RFC 7515 §4.1.11: a token whose header marks a critical extension the verifier does not implement
-/// MUST be rejected. This verifier implements none, so any non-empty `crit` is a rejection — and the
-/// check fires on the header alone, before signature math (the signature bytes here are arbitrary).
-///
-/// RED (no `crit` inspection): the header is ignored and the token falls through to normal signature
-/// processing. GREEN: rejected with a message naming the critical extension.
 #[test]
-fn a_token_naming_an_unimplemented_critical_extension_is_rejected() {
-    let key = TestKey::generate(KID);
-    let jwk = jwks::JwkSet::parse(&key.jwks()).unwrap().keys[0].clone();
-    let now = 1_700_000_000;
-    let header =
-        serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": KID, "crit": ["b64", "my-ext"] });
-    let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&base_claims(now)).unwrap());
-    let s = URL_SAFE_NO_PAD.encode(b"arbitrary-sig");
-    let token = format!("{h}.{p}.{s}");
-    let parts = jwt::split(&token).unwrap();
-    let err = jwt::verify_signature(&parts, &jwk).unwrap_err();
-    assert!(
-        err.contains("critical"),
-        "expected a crit-rejection naming the unimplemented extension, got: {err}"
-    );
+fn an_id_token_requires_numeric_issued_at_without_an_age_limit() {
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+    let now = 1_800_000_000;
+    for tail in [r#","iat":1799999999"#, r#","iat":1.5"#] {
+        assert!(login.validate(&value(&claims(tail)), now).is_ok(), "{tail}");
+    }
+    for tail in [
+        "",
+        r#","iat":"1799999999""#,
+        r#","iat":null"#,
+        r#","iat":true"#,
+    ] {
+        let claims = value(&claims(tail));
+        assert!(login.validate(&claims, now).is_err(), "{tail}");
+        assert!(bearer().validate(&claims, now).is_ok(), "{tail}");
+    }
 }
 
 #[test]
-fn alg_none_is_rejected() {
-    // The classic "alg: none" attack: an attacker strips the signature and claims the token is
-    // unsigned. `verify_signature` must refuse this on the alg check alone — never treat an empty/
-    // absent signature as vacuously valid.
-    let key = TestKey::generate(KID);
-    let jwk = jwks::JwkSet::parse(&key.jwks()).unwrap().keys[0].clone();
-    let now = 1_700_000_000;
-    let token = token_with_alg(KID, "none", &base_claims(now), b"");
-    let parts = jwt::split(&token).unwrap();
-    let err = jwt::verify_signature(&parts, &jwk).unwrap_err();
-    assert!(
-        err.contains("unsupported/forbidden") && err.contains("none"),
-        "expected the alg-rejection branch, got: {err}"
-    );
-}
+fn bearer_verification_rejects_id_token_claims_and_types_while_allowing_nulls_and_nonce() {
+    let now = 1_800_000_000;
+    let b = bearer();
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
 
-#[test]
-fn hmac_alg_confusion_is_rejected() {
-    // The classic RS256/ES256 → HS256 key-confusion attack: an attacker re-signs the token with
-    // HMAC, hoping the verifier will use the provider's PUBLIC asymmetric key material as an HMAC
-    // secret. `verify_signature` must refuse on the alg check alone — it must never reach into `key`
-    // for an HS* alg, so an arbitrary/garbage signature is sufficient to prove the guard fires before
-    // any signature math happens (a malformed-signature failure would look identical to the attacker,
-    // but we assert the actual error text below to make sure it's the alg branch, not that one).
-    let key = TestKey::generate(KID);
-    let jwk = jwks::JwkSet::parse(&key.jwks()).unwrap().keys[0].clone();
-    let now = 1_700_000_000;
-    for alg in ["HS256", "HS384", "HS512"] {
-        let token = token_with_alg(KID, alg, &base_claims(now), b"garbage-signature-bytes");
-        let parts = jwt::split(&token).unwrap();
-        let err = jwt::verify_signature(&parts, &jwk).unwrap_err();
+    for claim in ["at_hash", "c_hash", "s_hash"] {
+        let raw = claims(&format!(r#","{claim}":"v","iat":1799999999"#));
+        let doc = value(&raw);
+        assert_eq!(
+            b.validate(&doc, now),
+            Err(Rejection::Claims(
+                "ID token is not accepted as a bearer access token"
+            )),
+            "bearer must reject non-null {claim}"
+        );
+        let tok = jwt(HEADER, &raw, GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&tok)),
+            Deny::BadCredential,
+            "judge must reject non-null {claim}"
+        );
+
+        let null_doc = value(&claims(&format!(r#","{claim}":null,"iat":1799999999"#)));
         assert!(
-            err.contains("unsupported/forbidden") && err.contains(alg),
-            "expected the alg-rejection branch for {alg}, got: {err}"
+            b.validate(&null_doc, now).is_ok(),
+            "bearer must accept {claim}: null"
+        );
+    }
+
+    // `at_hash` must still be rejected even when `typ` is RFC 9068 `at+jwt`.
+    let at_hdr = r#"{"alg":"RS256","kid":"k1","typ":"at+jwt"}"#;
+    let at_hash_tok = jwt(
+        at_hdr,
+        &claims(r#","at_hash":"h-1","iat":1799999999"#),
+        GOOD_SIG,
+    );
+    assert_eq!(
+        rejected_code(judged(&at_hash_tok)),
+        Deny::BadCredential,
+        "bearer judge must reject at_hash even with typ=at+jwt"
+    );
+
+    // Login ID token verifier still accepts nonce and hash claims.
+    let id_doc = value(&claims(
+        r#","nonce":"n-1","at_hash":"h-1","iat":1799999999"#,
+    ));
+    assert!(login.validate(&id_doc, now).is_ok());
+
+    // IdPs may copy `nonce` into `typ: JWT` (or untyped / `at+jwt`) access tokens; accept those.
+    let nonce_payload = claims(r#","nonce":"n-1","iat":1799999999"#);
+    for hdr in [
+        HEADER.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":"at+jwt"}"#.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":"application/at+jwt"}"#.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":null}"#.to_owned(),
+    ] {
+        let tok = jwt(&hdr, &nonce_payload, GOOD_SIG);
+        assert!(
+            matches!(judged(&tok), Ok(Verdict::Identity(_))),
+            "header {hdr} with nonce must verify"
+        );
+    }
+    // RFC 7515 §4.1.9: `typ` is a string, so any other shape is a malformed header.
+    for typ in ["123", r#"["id+jwt"]"#, "{}", "true"] {
+        let hdr = format!(r#"{{"alg":"RS256","kid":"k1","typ":{typ}}}"#);
+        let tok = jwt(&hdr, &nonce_payload, GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&tok)),
+            Deny::BadCredential,
+            "bearer judge must reject typ={typ}"
+        );
+    }
+    let clean_payload = claims("");
+    for id_typ in [
+        "id_token",
+        "id+jwt",
+        "application/id+jwt",
+        "secevent+jwt",
+        "logout+jwt",
+    ] {
+        let hdr = format!(r#"{{"alg":"RS256","kid":"k1","typ":"{id_typ}"}}"#);
+        let tok = jwt(&hdr, &clean_payload, GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&tok)),
+            Deny::BadCredential,
+            "bearer judge must reject typ={id_typ}"
         );
     }
 }
 
 #[test]
-fn non_jwt_bearer_passes() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "groups");
-    // An opaque non-JWT bearer is not our credential shape ⇒ Pass (defer to the next chain module).
-    assert!(matches!(
-        m.verify("sk-opaque-token", 1_700_000_000, Instant::now()),
-        AuthOutcome::Pass
-    ));
-}
-
-#[test]
-fn no_credential_passes() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "groups");
-    assert!(matches!(m.authenticate(None), AuthOutcome::Pass));
-}
-
-// ── kid rotation ────────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn kid_rotation_triggers_bounded_refetch() {
-    // ONE module, ONE cache, for the whole scenario — the provider rotates its JWKS underneath the
-    // already-running module, which is what the miss-then-bounded-refetch branch
-    // (`cache.rs::with_key`'s post-first-lookup `refresh`) actually exists to handle. A prior version
-    // of this test rebuilt a second module with a pre-rotated two-key fixture, which meant the FIRST
-    // lookup already found the new key and the refetch branch was never reached.
-    let old = TestKey::generate("old-kid");
-    let new = TestKey::generate("new-kid");
-    let fetcher = Arc::new(FixtureFetcher::new(old.jwks()));
-    let m = OidcModule::new(
-        &cfg("groups"),
-        "https://jwks.test/keys".to_string(),
-        Box::new(fetcher.clone()),
-    );
-    let t0 = Instant::now();
-    let now = 1_700_000_000;
-
-    // First, a token from the OLD key verifies (initial fetch, calls == 1).
-    let tok_old = old.mint(&base_claims(now));
-    assert!(matches!(
-        m.verify(&tok_old, now, t0),
-        AuthOutcome::Identify(_)
-    ));
-    assert_eq!(fetcher.calls(), 1);
-
-    // Rotate: the provider now serves BOTH keys. The cache still has only "old" cached — nothing
-    // has told it to refetch yet.
-    let both = serde_json::json!({
-        "keys": [
-            serde_json::from_str::<Value>(&old.jwks()).unwrap()["keys"][0].clone(),
-            serde_json::from_str::<Value>(&new.jwks()).unwrap()["keys"][0].clone(),
-        ]
-    })
-    .to_string();
-    fetcher.set_body(both);
-
-    // Present a NEW-kid token past `jwks_min_refetch_secs` (60s, `cfg()` above) so the rate limit
-    // permits the refetch, but well inside `jwks_ttl_secs` (3600s) so the set is NOT TTL-stale — the
-    // ONLY thing that can trigger a fetch here is the miss-then-refetch branch, exactly what this
-    // test claims to exercise.
-    let tok_new = new.mint(&base_claims(now));
-    match m.verify(&tok_new, now, t0 + Duration::from_secs(61)) {
-        AuthOutcome::Identify(p) => assert_eq!(p.id, "oidc:object-guid"),
-        other => panic!("expected Identify after rotation, got {other:?}"),
-    }
-    assert_eq!(fetcher.calls(), 2, "exactly one refetch for the rotation");
-
-    // And the bound itself: a THIRD, genuinely-unknown kid arriving inside the rate-limit window
-    // must NOT trigger another fetch — it should be rejected off the set already in hand.
-    let ghost = TestKey::generate("ghost-kid");
-    let tok_ghost = ghost.mint(&base_claims(now));
-    assert!(matches!(
-        m.verify(&tok_ghost, now, t0 + Duration::from_secs(62)),
-        AuthOutcome::Reject
-    ));
-    assert_eq!(fetcher.calls(), 2, "rate limit held off a second refetch");
-}
-
-#[test]
-fn unknown_kid_after_refetch_is_rejected() {
-    let key = TestKey::generate("real-kid");
-    let m = module_with(&key, "groups");
-    let now = 1_700_000_000;
-    // Mint a token claiming a kid absent from the JWKS.
-    let bogus = TestKey::generate("ghost-kid");
-    let token = bogus.mint(&base_claims(now));
-    assert!(matches!(
-        m.verify(&token, now, Instant::now()),
-        AuthOutcome::Reject
-    ));
-}
-
-// ── claim-policy tests (drive the verifier directly) ──────────────────────────────────────────────
-
-fn verifier(role: &str) -> OidcVerifier {
-    OidcVerifier::new(ISSUER, AUDIENCE, role)
-}
-
-#[test]
-fn wrong_issuer_denied() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["iss"] = serde_json::json!("https://evil.example/v2.0");
-    assert!(verifier("groups").validate_claims(&c, now).is_err());
-}
-
-#[test]
-fn wrong_audience_denied() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["aud"] = serde_json::json!("api://some-other-app");
-    assert!(verifier("groups").validate_claims(&c, now).is_err());
-}
-
-#[test]
-fn audience_array_form_accepted() {
-    // A single-valued `aud` array containing exactly the trusted audience is accepted with no `azp`
-    // required (there is no untrusted extra audience to authorize).
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["aud"] = serde_json::json!([AUDIENCE]);
-    assert!(verifier("groups").validate_claims(&c, now).is_ok());
-}
-
-// ── multi-valued aud + azp (OIDC Core 1.0 §3.1.3.7, Finding 4) ─────────────────────────────────────
-
-/// A multi-valued `aud` that lists an audience the client does NOT trust is accepted ONLY when an
-/// `azp` claim names the trusted client. This is the spec's authorized-party gate.
-#[test]
-fn multivalued_aud_with_untrusted_extra_is_accepted_when_azp_names_the_trusted_client() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["aud"] = serde_json::json!([AUDIENCE, "api://some-other-app"]);
-    c["azp"] = serde_json::json!(AUDIENCE);
-    assert!(
-        verifier("groups").validate_claims(&c, now).is_ok(),
-        "a multi-aud token whose azp is the trusted client must be accepted"
-    );
-}
-
-/// RED (pre-fix, `.any(trusted)`): a token minted for the trusted client AND an attacker-controlled
-/// app sails through on the mere presence of the trusted audience. GREEN: with an untrusted extra
-/// audience and NO `azp`, the token is rejected.
-#[test]
-fn multivalued_aud_with_untrusted_extra_and_no_azp_is_rejected() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["aud"] = serde_json::json!([AUDIENCE, "api://attacker-app"]);
-    // no azp
-    let err = verifier("groups")
-        .validate_claims(&c, now)
-        .expect_err("a multi-aud token with an untrusted extra and no azp must be rejected");
-    assert!(err.contains("audience"), "got: {err}");
-}
-
-/// The `azp` must equal the TRUSTED client, not merely be present: an `azp` naming the attacker app
-/// must not authorize the extra audience.
-#[test]
-fn multivalued_aud_with_wrong_azp_is_rejected() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["aud"] = serde_json::json!([AUDIENCE, "api://attacker-app"]);
-    c["azp"] = serde_json::json!("api://attacker-app");
-    assert!(
-        verifier("groups").validate_claims(&c, now).is_err(),
-        "an azp that is not the trusted client must not authorize the untrusted extra audience"
-    );
-}
-
-#[test]
-fn expired_denied() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["exp"] = serde_json::json!(now - 3600); // well past skew
-    assert!(verifier("groups").validate_claims(&c, now).is_err());
-}
-
-#[test]
-fn not_yet_valid_denied() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["nbf"] = serde_json::json!(now + 3600);
-    assert!(verifier("groups").validate_claims(&c, now).is_err());
-}
-
-/// RFC 7519 §2: a NumericDate MAY be fractional. RED (pre-fix, `as_i64` only): a fractional `exp` is
-/// read as ABSENT and the token is denied for "no exp claim". GREEN: the fractional seconds are
-/// accepted (floored), so a future fractional `exp` verifies.
-#[test]
-fn fractional_exp_is_accepted_not_treated_as_absent() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["exp"] = serde_json::json!((now + 3600) as f64 + 0.5); // spec-legal fractional NumericDate
-    assert!(
-        verifier("groups").validate_claims(&c, now).is_ok(),
-        "a fractional but future exp must be accepted, not treated as a missing exp"
-    );
-}
-
-/// A fractional `exp` in the PAST is still expired (floor keeps it conservative).
-///
-/// Asserts the SPECIFIC failure, not just `is_err()`: the exp must have been PARSED and found in the
-/// past ("expired"), not silently treated as absent. RED against an `as_i64`-only revert: there a
-/// fractional exp reads as ABSENT and the error is "no 'exp' claim" — a different reason that a bare
-/// `is_err()` could not tell apart, so it would pass with OR without the fractional-parse fix.
-#[test]
-fn fractional_exp_in_the_past_is_expired() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["exp"] = serde_json::json!((now - 3600) as f64 + 0.5);
-    let err = verifier("groups")
-        .validate_claims(&c, now)
-        .expect_err("a fractional past exp must be rejected");
-    assert!(
-        err.contains("expired"),
-        "the fractional exp must be parsed and rejected as EXPIRED, not treated as a missing exp; \
-         got: {err}"
-    );
-}
-
-/// A fractional `nbf` that sits BETWEEN its floor and its ceil, with `now` below both, must be treated
-/// as NOT-YET-valid. `nbf` is ceiled (conservative — a not-before never rounds earlier); flooring it
-/// would admit the token up to ~1s early. Constructed so ONLY the ceil-vs-floor choice decides the
-/// verdict, with the 60s CLOCK_SKEW factored out: with `nbf = (now + 60) + 0.5`,
-///   ceil ⇒ nbf=now+61, and `(now+61) - 60 = now+1 > now` ⇒ REJECT (correct, this crate);
-///   floor ⇒ nbf=now+60, and `(now+60) - 60 = now  > now` is false ⇒ ADMIT (the old lenient bug).
-/// RED against a floored `nbf`: the token would verify.
-#[test]
-fn fractional_nbf_between_floor_and_ceil_is_not_yet_valid() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["nbf"] = serde_json::json!((now + 60) as f64 + 0.5);
-    assert!(
-        verifier("groups").validate_claims(&c, now).is_err(),
-        "a fractional nbf between its floor and ceil must be ceiled (not-yet-valid), not floored in"
-    );
-}
-
-/// A fractional `nbf` is likewise honored rather than ignored (floored).
-#[test]
-fn fractional_nbf_in_the_future_is_not_yet_valid() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["nbf"] = serde_json::json!((now + 3600) as f64 + 0.5);
-    assert!(
-        verifier("groups").validate_claims(&c, now).is_err(),
-        "a fractional future nbf must still reject, not be ignored as absent"
-    );
-}
-
-#[test]
-fn missing_exp_denied() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c.as_object_mut().unwrap().remove("exp");
-    assert!(verifier("groups").validate_claims(&c, now).is_err());
-}
-
-#[test]
-fn an_exp_at_i64_max_does_not_panic() {
-    // `exp + CLOCK_SKEW_SECS` on a wire-supplied i64 must not panic in a debug/test build
-    // (overflow-checks on). `i64::MAX` is the top of the reachable range for a JSON-carried integer.
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["exp"] = serde_json::json!(i64::MAX);
-    // Not asserting Ok/Err here — the tie-break verdict is to SATURATE (accept), see lib.rs's
-    // comment at the `checked_add`/saturating_add call site — this test's job is only to prove the
-    // arithmetic no longer panics on an in-range-for-i64-but-overflowing-the-skew-add value.
-    let _ = verifier("groups").validate_claims(&c, now);
-}
-
-#[test]
-fn an_nbf_at_i64_min_does_not_panic() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["nbf"] = serde_json::json!(i64::MIN);
-    let _ = verifier("groups").validate_claims(&c, now);
-}
-
-#[test]
-fn unmapped_no_groups_still_identifies_with_empty_groups() {
-    // A token with no groups claim is NOT a verifier error — it identifies with empty groups; the
-    // engine's group_map denies an unmapped principal downstream (default:deny). Proving the module
-    // asserts identity only, never policy.
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c.as_object_mut().unwrap().remove("groups");
-    let p = verifier("groups").validate_claims(&c, now).unwrap();
-    assert!(p.roles.is_empty());
-    assert_eq!(p.id, "oidc:object-guid");
-}
-
-#[test]
-fn entra_groups_overage_marker_is_rejected_with_pointer_to_app_roles() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c.as_object_mut().unwrap().remove("groups");
-    c["_claim_names"] = serde_json::json!({ "groups": "src1" });
-    c["_claim_sources"] =
-        serde_json::json!({ "src1": { "endpoint": "https://graph.microsoft.com/..." } });
-    let err = verifier("groups").validate_claims(&c, now).unwrap_err();
-    assert!(err.contains("OVERAGE"), "got: {err}");
-    assert!(
-        err.to_lowercase().contains("app-roles"),
-        "must point at app-roles: {err}"
-    );
-}
-
-#[test]
-fn overage_marker_ignored_when_using_app_roles() {
-    // With role_claim: roles, a groups-overage marker is irrelevant (app-roles ride in the token).
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["roles"] = serde_json::json!(["Billing.Reader"]);
-    c["_claim_names"] = serde_json::json!({ "groups": "src1" });
-    c["_claim_sources"] = serde_json::json!({ "src1": {} });
-    let p = verifier("roles").validate_claims(&c, now).unwrap();
-    assert_eq!(p.roles, vec!["Billing.Reader"]);
-}
-
-#[test]
-fn config_defaults_role_claim_to_groups() {
-    let parsed: OidcConfig =
-        serde_json::from_str(r#"{"issuer":"https://i/v2.0","audience":"a"}"#).unwrap();
-    assert_eq!(parsed.role_claim, "groups");
-    assert_eq!(parsed.jwks_min_refetch_secs, 60);
-    assert!(parsed.jwks_url.is_none());
-}
-
-// ── discovery issuer check (RFC 8414 §3.3 / OIDC Discovery 1.0 §4.3) ───────────────────────────────
-
-fn discovery_cfg() -> OidcConfig {
-    OidcConfig {
-        issuer: ISSUER.to_string(),
-        audience: AUDIENCE.to_string(),
-        jwks_url: None, // forces discovery
-        role_claim: "groups".to_string(),
-        jwks_min_refetch_secs: 60,
-        jwks_ttl_secs: 3600,
-        ca_cert_pem: None,
-        client_id: None,
-        scopes: Vec::new(),
-        authorization_endpoint: None,
-        token_endpoint: None,
+fn bearer_verification_rejects_a_non_null_events_claim_whatever_the_typ() {
+    let events =
+        r#","iat":1799999999,"events":{"http://schemas.openid.net/event/backchannel-logout":{}}"#;
+    for hdr in [
+        HEADER,
+        r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#,
+        r#"{"alg":"RS256","kid":"k1","typ":"at+jwt"}"#,
+    ] {
+        let logout = jwt(hdr, &claims(events), GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&logout)),
+            Deny::BadCredential,
+            "header {hdr} with an events claim must be refused"
+        );
+        let null_events = jwt(hdr, &claims(r#","events":null"#), GOOD_SIG);
+        assert!(
+            matches!(judged(&null_events), Ok(Verdict::Identity(_))),
+            "header {hdr} with events: null must verify"
+        );
     }
 }
 
 #[test]
-fn discovery_with_matching_issuer_resolves_jwks_uri() {
-    let doc = serde_json::json!({ "issuer": ISSUER, "jwks_uri": "https://issuer.test/keys" });
-    let fetcher = FixtureFetcher::new(doc.to_string());
-    let url = resolve_jwks_url(&discovery_cfg(), &fetcher).expect("matching issuer must resolve");
-    assert_eq!(url, "https://issuer.test/keys");
-}
-
-/// RED (pre-fix): a discovery document with NO issuer check at all resolves `jwks_uri` regardless of
-/// which host served it — a poisoned response silently repoints key fetching for the process
-/// lifetime. GREEN (this fix): the mismatch is rejected before `jwks_uri` is ever read.
-#[test]
-fn discovery_with_mismatched_issuer_is_rejected() {
-    let doc = serde_json::json!({
-        "issuer": "https://attacker.example/v2.0",
-        "jwks_uri": "https://attacker.example/keys"
-    });
-    let fetcher = FixtureFetcher::new(doc.to_string());
-    let err = resolve_jwks_url(&discovery_cfg(), &fetcher)
-        .expect_err("mismatched issuer must be rejected");
-    assert!(
-        err.contains("does not match the configured issuer"),
-        "expected an issuer-mismatch error, got: {err}"
-    );
-}
-
-#[test]
-fn discovery_with_no_issuer_field_is_rejected() {
-    let doc = serde_json::json!({ "jwks_uri": "https://issuer.test/keys" });
-    let fetcher = FixtureFetcher::new(doc.to_string());
-    let err = resolve_jwks_url(&discovery_cfg(), &fetcher)
-        .expect_err("a discovery document with no 'issuer' must be rejected, not trusted");
-    assert!(err.contains("no 'issuer'"), "got: {err}");
-}
-
-// ── subject-claim precedence: immutable-only for identity, mutable-ok for display name ─────────────
-
-#[test]
-fn subject_prefers_immutable_oid_over_mutable_preferred_username() {
-    let now = 1_700_000_000;
-    let c = base_claims(now); // carries both oid and preferred_username
-    let p = verifier("groups").validate_claims(&c, now).unwrap();
-    assert_eq!(
-        p.id, "oidc:object-guid",
-        "oid must win over preferred_username"
-    );
-}
-
-#[test]
-fn subject_falls_back_to_sub_when_oid_absent() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c.as_object_mut().unwrap().remove("oid");
-    let p = verifier("groups").validate_claims(&c, now).unwrap();
-    assert_eq!(p.id, "oidc:subject-guid", "sub must win when oid is absent");
-}
-
-/// RED (pre-fix): with neither immutable claim present, the module silently fell through to the
-/// MUTABLE preferred_username and identified the caller anyway. GREEN (this fix): a non-compliant IdP
-/// that omits both oid and sub (sub is REQUIRED by OIDC Core 1.0) is refused, not silently downgraded
-/// to a spoofable/reassignable identity.
-#[test]
-fn missing_both_oid_and_sub_is_rejected_not_downgraded_to_a_mutable_claim() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    let obj = c.as_object_mut().unwrap();
-    obj.remove("oid");
-    obj.remove("sub");
-    let err = verifier("groups")
-        .validate_claims(&c, now)
-        .expect_err("missing both oid and sub must be a hard rejection");
-    assert!(
-        err.contains("oid") && err.contains("sub"),
-        "error should name both missing immutable claims: {err}"
-    );
-}
-
-/// RED (pre-fix, `.and_then(Value::as_str)`): an empty-string `sub` (with `oid` absent) is accepted
-/// and yields the degenerate shared principal `oidc:`. GREEN: an empty/whitespace subject is treated
-/// like an absent one and rejected — the identity anchor must be non-empty.
-#[test]
-fn empty_string_subject_is_rejected_not_accepted_as_a_blank_identity() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    let obj = c.as_object_mut().unwrap();
-    obj.remove("oid");
-    obj.insert("sub".to_string(), serde_json::json!("")); // empty subject
-    let err = verifier("groups")
-        .validate_claims(&c, now)
-        .expect_err("an empty-string sub must be rejected, not accepted as the 'oidc:' principal");
-    assert!(err.contains("sub"), "got: {err}");
-}
-
-/// The same guard for a whitespace-only `oid` (Entra's immutable id): still no usable anchor.
-#[test]
-fn whitespace_only_oid_is_not_a_usable_identity_anchor() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["oid"] = serde_json::json!("   ");
-    c.as_object_mut().unwrap().remove("sub");
-    assert!(
-        verifier("groups").validate_claims(&c, now).is_err(),
-        "a whitespace-only oid with no sub must be rejected"
-    );
-}
-
-/// A whitespace-only `oid` must FALL THROUGH to a valid `sub`, not abort identity derivation — the
-/// blank immutable claim is skipped exactly like an absent one.
-#[test]
-fn blank_oid_falls_through_to_a_valid_sub() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["oid"] = serde_json::json!(""); // blank oid; sub stays "subject-guid"
-    let p = verifier("groups")
-        .validate_claims(&c, now)
-        .expect("a blank oid must fall through to the valid sub");
-    assert_eq!(p.id, "oidc:subject-guid");
-}
-
-#[test]
-fn display_name_falls_back_to_preferred_username_when_name_claim_absent() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c.as_object_mut().unwrap().remove("name"); // Entra access tokens often omit this
-    let p = verifier("groups").validate_claims(&c, now).unwrap();
-    assert_eq!(
-        p.id, "oidc:object-guid",
-        "identity must still be the immutable oid"
-    );
-    assert_eq!(
-        p.name.as_deref(),
-        Some("alice@contoso.com"),
-        "display name should still fall back to a mutable claim when name is absent"
-    );
-}
-
-// ── credential-cache TTL ceiling ─────────────────────────────────────────────────────────────────
-
-/// RED (pre-fix): an un-ceilinged `ttl_secs` derived straight from a standard ~3600s-lived access
-/// token WIDENED the engine's credential-cache window from its 300s default to up to 3600s — trading
-/// the reported over-cache bug for a larger one. GREEN: the suggestion can only ever shorten the
-/// engine's default, never lengthen it.
-#[test]
-fn ttl_secs_is_ceilinged_even_for_a_long_lived_token() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["exp"] = serde_json::json!(now + 3600); // a standard-length access token
-    let p = verifier("groups").validate_claims(&c, now).unwrap();
-    assert_eq!(
-        p.ttl_secs,
-        Some(300),
-        "ttl_secs must be ceilinged to MAX_CACHE_TTL_SECS, not the token's full 3600s lifetime"
-    );
-}
-
-#[test]
-fn ttl_secs_still_shortens_for_a_token_expiring_sooner_than_the_ceiling() {
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["exp"] = serde_json::json!(now + 30); // shorter than the 300s ceiling
-    let p = verifier("groups").validate_claims(&c, now).unwrap();
-    assert_eq!(p.ttl_secs, Some(30));
-}
-
-// ── clock-failure fail-closed (realistic broken-clock states, not just sub-epoch) ──────────────────
-
-#[test]
-fn now_unix_fails_closed_below_the_sanity_floor() {
-    // Below CLOCK_SANITY_FLOOR_UNIX simulates a dead RTC / NTP fault landing the clock in the past —
-    // the realistic broken-clock case, which `SystemTime::now()` reports as `Ok(small_value)` and
-    // never touches the `unwrap_or` branch at all. A token whose exp is comfortably in the "future"
-    // relative to that bogus small `now` must NOT be treated as valid.
-    let now = CLOCK_SANITY_FLOOR_UNIX - 1;
-    let mut c = base_claims(0);
-    c["exp"] = serde_json::json!(now + 3600); // "unexpired" relative to the broken clock
-    c["nbf"] = serde_json::json!(now - 10);
-    // Directly exercises validate_claims with the bogus `now` a broken now_unix() would have
-    // produced BEFORE this fix (i.e. proves the check rejects once now_unix correctly reports
-    // i64::MAX instead) by asserting the module-level now_unix() itself is what's under test:
-    assert!(
-        now_unix() >= CLOCK_SANITY_FLOOR_UNIX,
-        "the REAL now_unix() (real host clock) must read above the sanity floor for this test to \
-         mean anything"
-    );
-    // Simulate what now_unix() returns for a host clock below the floor: i64::MAX, fed straight into
-    // validate_claims, exactly as authenticate() would.
-    let err = verifier("groups")
-        .validate_claims(&c, i64::MAX)
-        .expect_err("a below-sanity-floor clock must fail the exp check, not pass it");
-    assert!(err.contains("expired"), "got: {err}");
-}
-
-/// Boundary-tests the pure comparison [`is_clock_sane`] was extracted from `now_unix` for (see its
-/// doc comment): `now_unix` itself reads the real host clock and cannot be driven with an injected
-/// value, so the floor comparison is only directly testable once pulled out.
-#[test]
-fn is_clock_sane_boundary() {
-    assert!(
-        !is_clock_sane(CLOCK_SANITY_FLOOR_UNIX - 1),
-        "one second below the floor must be considered insane"
-    );
-    assert!(
-        is_clock_sane(CLOCK_SANITY_FLOOR_UNIX),
-        "exactly at the floor must be considered sane (the floor itself is a trustworthy reading)"
-    );
-    assert!(
-        is_clock_sane(CLOCK_SANITY_FLOOR_UNIX + 1),
-        "above the floor must be considered sane"
-    );
-}
-
-// ── config defaults (deserialization) ──────────────────────────────────────────────────────────
-
-#[test]
-fn config_defaults_jwks_ttl_secs_to_3600() {
-    let parsed: OidcConfig =
-        serde_json::from_str(r#"{"issuer":"https://i/v2.0","audience":"a"}"#).unwrap();
-    assert_eq!(
-        parsed.jwks_ttl_secs, 3600,
-        "jwks_ttl_secs must default to DEFAULT_TTL_SECS when the operator does not set it"
-    );
-}
-
-// ── audience array rejection ───────────────────────────────────────────────────────────────────
-
-#[test]
-fn audience_array_form_without_configured_audience_is_denied() {
-    // `audience_array_form_accepted` above proves the array form is accepted when the configured
-    // audience IS one of the entries; this proves the mirror case — an array present but NOT
-    // containing it must still be denied, not vacuously accepted just because `aud` was an array.
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["aud"] = serde_json::json!(["api://other-1", "api://other-2"]);
-    let err = verifier("groups")
-        .validate_claims(&c, now)
-        .expect_err("an aud array that never contains the configured audience must be denied");
-    assert!(err.contains("audience"), "got: {err}");
-}
-
-// ── nbf skew boundary ───────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn nbf_exactly_at_the_skew_boundary_is_accepted() {
-    // `nbf.saturating_sub(CLOCK_SKEW_SECS) > now_unix` rejects; at exact equality the token must
-    // still be accepted (the skew tolerance is inclusive of its own boundary).
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["nbf"] = serde_json::json!(now + CLOCK_SKEW_SECS);
-    assert!(
-        verifier("groups").validate_claims(&c, now).is_ok(),
-        "nbf exactly CLOCK_SKEW_SECS in the future must still be accepted (skew is inclusive)"
-    );
-}
-
-// ── Entra groups-overage marker: full boolean truth table ─────────────────────────────────────────
-
-#[test]
-fn overage_names_marker_alone_is_overage_even_without_claim_sources() {
-    // A = true (_claim_names carries "groups"), B = false (no _claim_sources at all, and the
-    // "groups" claim is itself present) — isolates the `||`: real code must still reject via A
-    // alone. `A && B` (the `||`→`&&` mutant) would wrongly accept here since B is false.
-    let now = 1_700_000_000;
-    let mut c = base_claims(now); // still carries "groups"
-    c["_claim_names"] = serde_json::json!({ "groups": "src1" });
-    let err = verifier("groups")
-        .validate_claims(&c, now)
-        .expect_err("the _claim_names marker alone must trigger the overage rejection");
-    assert!(err.contains("OVERAGE"), "got: {err}");
-}
-
-#[test]
-fn overage_claim_names_present_but_without_groups_key_and_no_claim_sources_is_not_overage() {
-    // A = false (_claim_names present but does NOT carry a "groups" entry), B1 (_claim_sources
-    // present) = false, B2 (groups claim absent) = true, B3 (_claim_names present) = true.
-    // Isolates the first `&&` inside B: real code is `B1 && B2 && B3` = false (B1 is false), so this
-    // must NOT be treated as overage. The `&&`→`||` mutant at that spot would evaluate
-    // `B1 || (B2 && B3)` = true, wrongly rejecting.
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c.as_object_mut().unwrap().remove("groups");
-    c["_claim_names"] = serde_json::json!({ "unrelated_claim": "src1" });
-    let p = verifier("groups")
-        .validate_claims(&c, now)
-        .expect("no _claim_sources and no groups-in-_claim_names must not be treated as overage");
-    assert!(p.roles.is_empty());
-}
-
-#[test]
-fn overage_claim_sources_present_but_groups_claim_present_is_not_overage() {
-    // A = false, B1 (_claim_sources present) = true, B2 (groups claim absent) = FALSE (groups IS
-    // present), B3 (_claim_names present) = true. Isolates the second `&&` inside B: real code is
-    // `B1 && B2 && B3` = false (B2 is false), so a token that has a real groups list must verify
-    // normally. The `&&`→`||` mutant at that spot would evaluate `B1 && (B2 || B3)` = true, wrongly
-    // rejecting a token that actually carries its groups.
-    let now = 1_700_000_000;
-    let mut c = base_claims(now); // carries "groups"
-    c["_claim_sources"] = serde_json::json!({ "src1": {} });
-    c["_claim_names"] = serde_json::json!({ "unrelated_claim": "src1" });
-    let p = verifier("groups")
-        .validate_claims(&c, now)
-        .expect("a token that actually carries its groups claim must not be treated as overage");
-    assert_eq!(p.roles, vec!["11111111-aaaa", "22222222-bbbb"]);
-}
-
-// ── extract_string_list: scalar-string form ────────────────────────────────────────────────────
-
-#[test]
-fn role_claim_as_a_single_scalar_string_is_accepted() {
-    // extract_string_list accepts a bare string (not just a JSON array) as a single-role claim.
-    let now = 1_700_000_000;
-    let mut c = base_claims(now);
-    c["groups"] = serde_json::json!("single-role");
-    let p = verifier("groups").validate_claims(&c, now).unwrap();
-    assert_eq!(p.roles, vec!["single-role"]);
-}
-
-// ── AuthModule trivia: name/cacheable ──────────────────────────────────────────────────────────
-
-#[test]
-fn module_name_and_cacheable() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "groups");
-    assert_eq!(m.name(), "oidc");
-    assert!(
-        m.cacheable(),
-        "OIDC does real I/O and its verdicts are worth caching"
-    );
-}
-
-// ── browser-login primitives (auth ABI v2, 1.5.2 token-exchange) ─────────────────────────────────
-
-/// The authorize URL is an OAuth authorization-code request carrying PKCE + state + nonce, and
-/// STRUCTURALLY never a client_secret (the begin path is public).
-#[test]
-fn build_authorize_url_has_pkce_state_no_secret() {
-    let mut c = cfg("groups");
-    c.authorization_endpoint = Some("https://idp.test/authorize".to_string());
-    c.scopes = vec!["email".to_string(), "profile".to_string()];
-    let url = build_authorize_url(
-        &c,
-        "https://busbar.test/auth/token",
-        "state-xyz",
-        "challenge-abc",
-        Some("nonce-123"),
-    );
-    assert!(
-        url.starts_with("https://idp.test/authorize?"),
-        "URL must target the authorization endpoint: {url}"
-    );
-    assert!(url.contains("response_type=code"), "{url}");
-    assert!(url.contains("code_challenge=challenge-abc"), "{url}");
-    assert!(url.contains("code_challenge_method=S256"), "{url}");
-    assert!(url.contains("state=state-xyz"), "{url}");
-    assert!(url.contains("nonce=nonce-123"), "{url}");
-    // redirect_uri is percent-encoded as a query value.
-    assert!(
-        url.contains("redirect_uri=https%3A%2F%2Fbusbar.test%2Fauth%2Ftoken"),
-        "redirect_uri must be percent-encoded: {url}"
-    );
-    // scope is `openid` + the configured scopes, space (%20) delimited.
-    assert!(url.contains("scope=openid%20email%20profile"), "{url}");
-    // client_id defaults to the audience when not explicitly configured.
-    assert!(
-        url.contains(&format!("client_id={}", pct(AUDIENCE))),
-        "client_id must default to the audience: {url}"
-    );
-    // The confidential-client secret must NEVER appear on the begin path.
-    assert!(
-        !url.contains("client_secret") && !url.contains("secret"),
-        "authorize URL must not carry a secret: {url}"
-    );
-}
-
-/// The token-exchange hop is an authorization-code POST that NAMES the secret form field for the
-/// core to fill — it carries the key, never a secret value.
-#[test]
-fn build_token_exchange_marks_secret_field() {
-    let mut c = cfg("groups");
-    c.token_endpoint = Some("https://idp.test/token".to_string());
-    let hop = build_token_exchange(
-        &c,
-        "auth-code-1",
-        "https://busbar.test/auth/token",
-        "verifier-1",
-    );
-    assert_eq!(hop.method, "POST");
-    assert_eq!(hop.url, "https://idp.test/token");
-    // The core injects the secret VALUE into this named field; the module only wrote the KEY.
-    assert_eq!(hop.secret_form_field.as_deref(), Some("client_secret"));
-
-    let form: std::collections::HashMap<&str, &str> = hop
-        .form
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    assert_eq!(form.get("grant_type").copied(), Some("authorization_code"));
-    assert_eq!(form.get("code").copied(), Some("auth-code-1"));
-    assert_eq!(form.get("code_verifier").copied(), Some("verifier-1"));
-    assert_eq!(
-        form.get("redirect_uri").copied(),
-        Some("https://busbar.test/auth/token")
-    );
-    assert_eq!(form.get("client_id").copied(), Some(AUDIENCE));
-    // The secret field is present as a KEY with an EMPTY placeholder value — never a real secret.
-    assert_eq!(
-        form.get("client_secret").copied(),
-        Some(""),
-        "client_secret must be an empty placeholder the core overwrites, not a value the plugin set"
-    );
-}
-
-/// A good token-endpoint response verifies its id_token to an `oidc:<sub>` identity with groups; a
-/// bad-audience id_token is a fail-closed Reject.
-#[test]
-fn identity_from_token_response_verifies_id_token() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "groups");
-    let now = 1_700_000_000;
-
-    let id_token = key.mint(&base_claims(now));
-    let body = serde_json::json!({
-        "token_type": "Bearer",
-        "access_token": "opaque-access",
-        "id_token": id_token,
-    })
-    .to_string();
-    let resp = LoginHttpResponse { status: 200, body };
-    match m.identity_from_token_response(&resp, now, Instant::now()) {
-        LoginOutcome::Identify(p) => {
-            assert_eq!(p.id, "oidc:object-guid");
-            assert_eq!(p.roles, vec!["11111111-aaaa", "22222222-bbbb"]);
-        }
-        other => panic!("expected Identify, got {other:?}"),
-    }
-
-    // Bad audience id_token ⇒ Reject (reuses the verify signature+claims path).
-    let mut bad = base_claims(now);
-    bad["aud"] = serde_json::json!("api://some-other-app");
-    let bad_body = serde_json::json!({ "id_token": key.mint(&bad) }).to_string();
-    let bad_resp = LoginHttpResponse {
-        status: 200,
-        body: bad_body,
+fn an_id_token_requires_a_valid_subject_even_with_an_oid() {
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+    let oid_bearer = plugin(r#","subject_claim":"oid""#);
+    let oid_provider = provider(&format!(r#","subject_claim":"oid"{WIRED}"#));
+    let with = |tail: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000{tail}}}"#
+        ))
     };
-    assert!(
-        matches!(
-            m.identity_from_token_response(&bad_resp, now, Instant::now()),
-            LoginOutcome::Reject
+    for tail in [
+        String::new(),
+        r#","sub":" \t""#.to_owned(),
+        r#","sub":"é""#.to_owned(),
+        r#","sub":123"#.to_owned(),
+        format!(r#","sub":"{}""#, "s".repeat(256)),
+    ] {
+        let claims = with(&format!(r#","oid":"o"{tail}"#));
+        assert!(login.validate(&claims, 1).is_err(), "{tail}");
+        assert!(oid_bearer
+            .verifier
+            .validate(&claims, 1)
+            .unwrap()
+            .subject
+            .ends_with(":o"));
+        let id_tok = jwt(
+            HEADER,
+            &format!(
+                r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000,"nonce":"nonce-1","oid":"o"{tail}}}"#
+            ),
+            GOOD_SIG,
+        );
+        let host = Host::new();
+        host.answer(200, &[], &token_answer(&id_tok));
+        let bytes = complete_input(b"code=c&state=state-key", b"nonce-1", ISSUER);
+        assert_eq!(
+            run_login(&host, &oid_provider, auth::LOGIN_COMPLETE, &bytes)
+                .unwrap_fail()
+                .code(),
+            refused::R_DENIED,
+            "{tail}"
+        );
+    }
+    let max_subject = "s".repeat(255);
+    let projected_sub = login
+        .validate(&with(&format!(r#","sub":"{max_subject}""#)), 1)
+        .unwrap();
+    assert!(projected_sub.subject.ends_with(&format!(":{max_subject}")));
+    // Under the default `sub`-pinned verifier, `oid` does not override `sub`.
+    let projected_default = login.validate(&with(r#","oid":"o","sub":"s""#), 1).unwrap();
+    assert!(projected_default.subject.ends_with(":s"));
+    // Under an `oid`-pinned provider, a valid `sub` plus nonblank `oid` resolves to `:o`,
+    // while an ID token missing `oid` is declined instead of falling back to `sub`.
+    let host = Host::new();
+    let valid_oid_login = jwt(
+        HEADER,
+        &format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000,"nonce":"nonce-1","oid":"o","sub":"s"}}"#
         ),
-        "a bad-audience id_token must be rejected"
+        GOOD_SIG,
+    );
+    host.answer(200, &[], &token_answer(&valid_oid_login));
+    let bytes = complete_input(b"code=c&state=state-key", b"nonce-1", ISSUER);
+    let reply = run_login(&host, &oid_provider, auth::LOGIN_COMPLETE, &bytes).unwrap();
+    assert_eq!(
+        texts(&reply, tag::ID_SUBJECT),
+        ["oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:o"]
+    );
+    let host = Host::new();
+    let missing_oid_login = jwt(
+        HEADER,
+        &format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000,"nonce":"nonce-1","sub":"s"}}"#
+        ),
+        GOOD_SIG,
+    );
+    host.answer(200, &[], &token_answer(&missing_oid_login));
+    let bytes = complete_input(b"code=c&state=state-key", b"nonce-1", ISSUER);
+    assert_eq!(
+        run_login(&host, &oid_provider, auth::LOGIN_COMPLETE, &bytes)
+            .unwrap_fail()
+            .code(),
+        refused::R_DENIED
+    );
+}
+
+#[test]
+fn exp_and_nbf_are_judged_with_the_skew_and_fractions_round_conservatively() {
+    let at = |tail: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"s"{tail}}}"#
+        ))
+    };
+    let now = 1_800_000_000;
+    assert_eq!(
+        bearer().validate(&at(r#","exp":1799999000"#), now),
+        Err(Rejection::Expired)
+    );
+    // Inside the 60 s skew an expired token still passes; past it, it does not.
+    assert!(bearer().validate(&at(r#","exp":1799999950"#), now).is_ok());
+    assert_eq!(
+        bearer().validate(&at(r#","exp":1799999939"#), now),
+        Err(Rejection::Expired)
+    );
+    // A fractional exp is floored: it never outlives its stated expiry.
+    assert_eq!(
+        bearer().validate(&at(r#","exp":1799999939.9"#), now),
+        Err(Rejection::Expired)
+    );
+    assert!(matches!(
+        bearer().validate(&at(""), now),
+        Err(Rejection::Claims(_))
+    ));
+    assert!(matches!(
+        bearer().validate(&at(r#","exp":"soon""#), now),
+        Err(Rejection::Claims(_))
+    ));
+    // nbf: in the future beyond the skew is refused; unreadable is refused, never ignored; null is absent.
+    assert!(matches!(
+        bearer().validate(&at(r#","exp":1900000000,"nbf":1800000100"#), now),
+        Err(Rejection::Claims(_))
+    ));
+    assert!(bearer()
+        .validate(&at(r#","exp":1900000000,"nbf":1800000050"#), now)
+        .is_ok());
+    assert!(matches!(
+        bearer().validate(&at(r#","exp":1900000000,"nbf":"later""#), now),
+        Err(Rejection::Claims(_))
+    ));
+    assert!(bearer()
+        .validate(&at(r#","exp":1900000000,"nbf":null"#), now)
+        .is_ok());
+}
+
+#[test]
+fn a_clock_below_the_floor_judges_no_token() {
+    assert_eq!(clock_or_fail_closed(CLOCK_SANITY_FLOOR_UNIX - 1), i64::MAX);
+    assert_eq!(
+        clock_or_fail_closed(CLOCK_SANITY_FLOOR_UNIX),
+        CLOCK_SANITY_FLOOR_UNIX
+    );
+    let mut host = Host::new();
+    host.now = 5;
+    let outcome = judge(&host, Some(&keys()), &bearer(), &good_token(""), host.now);
+    let fail = outcome.expect_err("an outage, not a verdict");
+    assert_eq!(fail.status(), Status::FAILED);
+    assert_eq!(fail.code(), failed::F_UNAVAILABLE);
+}
+
+#[test]
+fn the_identity_is_the_pinned_subject_claim_and_never_a_blank_or_mutable_claim() {
+    let with = |tail: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","exp":1900000000{tail}}}"#
+        ))
+    };
+    // Default issuer pins `sub`: `oid` is ignored, and a token lacking `sub` is rejected.
+    let id = bearer()
+        .validate(&with(r#","oid":"o-1","sub":"s-1""#), 1)
+        .unwrap();
+    assert!(id.subject.ends_with(":s-1"));
+    assert!(bearer().validate(&with(r#","oid":"o-1""#), 1).is_err());
+    assert!(bearer().validate(&with(r#","sub":"""#), 1).is_err());
+    assert!(bearer()
+        .validate(&with(r#","preferred_username":"ada""#), 1)
+        .is_err());
+    // An `oid`-pinned issuer reads only `oid` and never falls back to `sub`.
+    let oid_oidc = plugin(r#","subject_claim":"oid""#);
+    let id = oid_oidc
+        .verifier
+        .validate(&with(r#","oid":"o-1","sub":"s-1""#), 1)
+        .unwrap();
+    assert!(id.subject.ends_with(":o-1"));
+    assert!(oid_oidc
+        .verifier
+        .validate(&with(r#","oid":"  ","sub":"s-1""#), 1)
+        .is_err());
+    assert!(oid_oidc
+        .verifier
+        .validate(&with(r#","sub":"s-1""#), 1)
+        .is_err());
+    let id = bearer()
+        .validate(&with(r#","sub":"s","upn":"ada@x","email":"e@x""#), 1)
+        .unwrap();
+    assert_eq!(id.name.as_deref(), Some("ada@x"));
+    // A blank display-name claim does not hide a usable later one.
+    let id = bearer()
+        .validate(
+            &with(r#","sub":"s","name":" ","preferred_username":"ada""#),
+            1,
+        )
+        .unwrap();
+    assert_eq!(id.name.as_deref(), Some("ada"));
+    let id = bearer()
+        .validate(&with(r#","sub":"s","name":"""#), 1)
+        .unwrap();
+    assert_eq!(id.name, None);
+}
+
+#[test]
+fn oid_and_sub_do_not_collide_in_one_principal_namespace() {
+    let sub_only = jwt(
+        HEADER,
+        &format!(r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"shared-id","exp":1900000000}}"#),
+        GOOD_SIG,
+    );
+    let oid_matches_sub = jwt(
+        HEADER,
+        &format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","oid":"shared-id","sub":"other-user","exp":1900000000}}"#
+        ),
+        GOOD_SIG,
     );
 
-    // A response missing the id_token entirely ⇒ Reject.
-    let no_id = LoginHttpResponse {
-        status: 200,
-        body: serde_json::json!({ "access_token": "opaque" }).to_string(),
+    // Default (`sub`-pinned): the two users resolve to distinct Busbar principals.
+    let Verdict::Identity(a) = judged(&sub_only).unwrap() else {
+        panic!("expected identity for sub-only token");
     };
-    assert!(matches!(
-        m.identity_from_token_response(&no_id, now, Instant::now()),
-        LoginOutcome::Reject
-    ));
-}
+    let Verdict::Identity(b) = judged(&oid_matches_sub).unwrap() else {
+        panic!("expected identity for token with both oid and sub");
+    };
+    assert_eq!(
+        a.subject,
+        "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:shared-id"
+    );
+    assert_eq!(
+        b.subject,
+        "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:other-user"
+    );
+    assert_ne!(a.subject, b.subject);
 
-/// Discovery resolves BOTH login endpoints from the issuer's openid-configuration (issuer-match
-/// guarded, the same document `resolve_jwks_url` reads).
-#[test]
-fn discovery_populates_authorization_and_token_endpoints() {
-    let doc = serde_json::json!({
-        "issuer": ISSUER,
-        "jwks_uri": "https://issuer.test/keys",
-        "authorization_endpoint": "https://issuer.test/authorize",
-        "token_endpoint": "https://issuer.test/token",
-    });
-    let fetcher = FixtureFetcher::new(doc.to_string());
-    let (auth_ep, tok_ep) = resolve_login_endpoints(&discovery_cfg(), &fetcher)
-        .expect("discovery must resolve the login endpoints");
-    assert_eq!(auth_ep.as_deref(), Some("https://issuer.test/authorize"));
-    assert_eq!(tok_ep.as_deref(), Some("https://issuer.test/token"));
+    // `oid`-pinned: `oid` resolves to `:shared-id` and a token carrying only `sub` is rejected.
+    let oid_oidc = plugin(r#","subject_claim":"oid""#);
+    let Verdict::Identity(b_oid) = judge(
+        &Host::new(),
+        Some(&keys()),
+        &oid_oidc.verifier,
+        &oid_matches_sub,
+        NOW,
+    )
+    .unwrap() else {
+        panic!("expected identity for oid-carrying token");
+    };
+    assert_eq!(
+        b_oid.subject,
+        "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:shared-id"
+    );
+    assert_eq!(
+        rejected_code(judge(
+            &Host::new(),
+            Some(&keys()),
+            &oid_oidc.verifier,
+            &sub_only,
+            NOW,
+        )),
+        Deny::BadCredential
+    );
 
-    // A poisoned discovery doc (issuer mismatch) is refused for login endpoints too.
-    let evil = serde_json::json!({
-        "issuer": "https://attacker.example/v2.0",
-        "authorization_endpoint": "https://attacker.example/authorize",
-        "token_endpoint": "https://attacker.example/token",
-    });
-    let evil_fetcher = FixtureFetcher::new(evil.to_string());
-    assert!(resolve_login_endpoints(&discovery_cfg(), &evil_fetcher).is_err());
-}
-
-/// ADDITIVE-CONFIG regression: a verify-only config that predates the login fields still parses (all
-/// login fields default to absent/empty), and a login-capable config parses the new fields.
-#[test]
-fn open_still_succeeds_with_and_without_login_fields() {
-    let without: OidcConfig =
-        serde_json::from_str(r#"{"issuer":"https://i/v2.0","audience":"a"}"#).unwrap();
-    assert!(without.client_id.is_none());
-    assert!(without.scopes.is_empty());
-    assert!(without.authorization_endpoint.is_none());
-    assert!(without.token_endpoint.is_none());
-
-    let with: OidcConfig = serde_json::from_str(
-        r#"{
-            "issuer":"https://i/v2.0","audience":"a",
-            "client_id":"cid","scopes":["email","profile"],
-            "authorization_endpoint":"https://i/authorize","token_endpoint":"https://i/token"
-        }"#,
+    // Settings accept `"sub"`, `"oid"`, and `null` (dropped), preserve `"subject_claim"` in
+    // canonical migration output, and refuse any other value.
+    let settled = migrate::settle(
+        format!(
+            r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","subject_claim":"oid","jwks_min_refetch_secs":60}}"#
+        )
+        .as_bytes(),
     )
     .unwrap();
-    assert_eq!(with.client_id.as_deref(), Some("cid"));
-    assert_eq!(
-        with.scopes,
-        vec!["email".to_string(), "profile".to_string()]
+    let canonical = settled.canonical.expect("retired key triggers canonical");
+    assert!(
+        canonical.contains(r#""subject_claim":"oid""#),
+        "{canonical}"
     );
-    assert_eq!(
-        with.authorization_endpoint.as_deref(),
-        Some("https://i/authorize")
-    );
-    assert_eq!(with.token_endpoint.as_deref(), Some("https://i/token"));
-}
+    let again = migrate::settle(canonical.as_bytes()).unwrap();
+    assert!(again.canonical.is_none() && again.notes.is_empty());
 
-// ── LoginModule trait wiring ─────────────────────────────────────────────────────────────────────
+    let null_claim = migrate::settle(
+        format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","subject_claim":null}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(null_claim.notes.len(), 1);
+    assert!(!null_claim
+        .canonical
+        .expect("null dropped")
+        .contains("subject_claim"));
 
-/// begin_login → Authorize URL, complete_login(code) → Exchange hop, complete_login(token_response)
-/// → Identify: the whole core-driven flow the module drives.
-#[test]
-fn begin_and_complete_login_drive_the_full_flow() {
-    let key = TestKey::generate(KID);
-    let now = 1_700_000_000;
-    let mut c = cfg("groups");
-    c.authorization_endpoint = Some("https://idp.test/authorize".to_string());
-    c.token_endpoint = Some("https://idp.test/token".to_string());
-    let m = OidcModule::new(
-        &c,
-        "https://jwks.test/keys".to_string(),
-        Box::new(FixtureFetcher::new(key.jwks())),
-    );
-
-    let begin = BeginLogin {
-        redirect_uri: "https://busbar.test/auth/token".to_string(),
-        state: "st".to_string(),
-        code_challenge: "ch".to_string(),
-        nonce: Some("nc".to_string()),
-        scopes: vec!["offline_access".to_string()],
-    };
-    match m.begin_login(&begin) {
-        LoginOutcome::Authorize(url) => {
-            assert!(url.starts_with("https://idp.test/authorize?"), "{url}");
-            // request-time scope folded in alongside openid + none configured
-            assert!(url.contains("scope=openid%20offline_access"), "{url}");
-        }
-        other => panic!("expected Authorize, got {other:?}"),
-    }
-
-    // complete_login with a code ⇒ an Exchange hop the core runs.
-    let cl = CompleteLogin {
-        code: Some("the-code".to_string()),
-        redirect_uri: Some("https://busbar.test/auth/token".to_string()),
-        code_verifier: Some("the-verifier".to_string()),
-        ..Default::default()
-    };
-    match m.complete_login(&cl) {
-        LoginOutcome::Exchange(hop) => {
-            assert_eq!(hop.url, "https://idp.test/token");
-            assert_eq!(hop.secret_form_field.as_deref(), Some("client_secret"));
-        }
-        other => panic!("expected Exchange, got {other:?}"),
-    }
-
-    // complete_login with the token_response fed back ⇒ Identify.
-    let body = serde_json::json!({ "id_token": key.mint(&base_claims(now)) }).to_string();
-    let cl2 = CompleteLogin {
-        token_response: Some(LoginHttpResponse { status: 200, body }),
-        ..Default::default()
-    };
-    // Uses the real clock inside complete_login; base_claims exp is 'now'+3600 relative to the fixed
-    // `now`, well in the past of the real clock, so drive identity_from_token_response directly for a
-    // deterministic time instead — the code path is identical.
-    match m.identity_from_token_response(cl2.token_response.as_ref().unwrap(), now, Instant::now())
-    {
-        LoginOutcome::Identify(p) => assert_eq!(p.id, "oidc:object-guid"),
-        other => panic!("expected Identify, got {other:?}"),
+    for bad in [
+        r#","subject_claim":"email""#,
+        r#","subject_claim":"""#,
+        r#","subject_claim":7"#,
+    ] {
+        let text = format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"{bad}}}"#);
+        let fail = migrate::settle(text.as_bytes()).unwrap_err();
+        assert_eq!(fail.code(), refused::R_CONFIG, "{bad}");
+        assert!(
+            fail.text().contains("subject_claim"),
+            "{bad}: {}",
+            fail.text()
+        );
     }
 }
 
-/// Fail-closed: a module with no login endpoints (a verify-only deployment) rejects both login
-/// steps rather than emitting a malformed authorize URL or exchange.
 #[test]
-fn login_fails_closed_without_endpoints() {
-    let key = TestKey::generate(KID);
-    let m = module_with(&key, "groups"); // cfg() leaves both endpoints None
-    let begin = BeginLogin {
-        redirect_uri: "https://busbar.test/auth/token".to_string(),
-        state: "st".to_string(),
-        code_challenge: "ch".to_string(),
-        nonce: None,
-        scopes: Vec::new(),
-    };
-    assert!(matches!(m.begin_login(&begin), LoginOutcome::Reject));
+fn groups_come_from_the_role_claim_and_unreadable_values_are_flagged() {
+    let with = |tail: &str| value(&claims(tail));
+    let read = |verifier: &Verifier, tail: &str| verifier.validate(&with(tail), 1).unwrap();
+    assert_eq!(read(&bearer(), r#","groups":["a","b"]"#).groups, ["a", "b"]);
+    assert_eq!(read(&bearer(), r#","groups":"solo""#).groups, ["solo"]);
+    let mixed = read(&bearer(), r#","groups":["a",1]"#);
+    assert_eq!(mixed.groups, ["a"]);
+    assert!(mixed.unreadable_groups);
+    assert!(read(&bearer(), "").groups.is_empty());
+    let roles = Verifier::new(ISSUER, AUDIENCE, "roles");
+    assert_eq!(
+        read(&roles, r#","roles":["admin"],"groups":["x"]"#).groups,
+        ["admin"]
+    );
+}
 
-    let cl = CompleteLogin {
-        code: Some("c".to_string()),
-        redirect_uri: Some("r".to_string()),
-        code_verifier: Some("v".to_string()),
-        ..Default::default()
-    };
-    assert!(matches!(m.complete_login(&cl), LoginOutcome::Reject));
+#[test]
+fn an_entra_groups_overage_is_refused_for_groups_and_not_for_roles() {
+    let overage = r#","_claim_names":{"groups":"src1"},"_claim_sources":{"src1":{"endpoint":"x"}}"#;
+    let with = value(&claims(overage));
+    assert!(bearer().validate(&with, 1).is_err());
+    assert!(Verifier::new(ISSUER, AUDIENCE, "roles")
+        .validate(&with, 1)
+        .is_ok());
+}
 
-    // No code and no token_response is also a hard reject.
+#[test]
+fn a_token_that_is_not_ours_is_not_mine() {
+    for token in [
+        "not-a-jwt".to_owned(),
+        "a.b".to_owned(),
+        "a.b.c.d".to_owned(),
+        jwt(
+            HEADER,
+            r#"{"iss":"https://other.example.com","aud":"api://busbar"}"#,
+            GOOD_SIG,
+        ),
+        jwt(HEADER, r#"{"aud":"api://busbar"}"#, GOOD_SIG),
+        jwt(HEADER, "[1]", GOOD_SIG),
+    ] {
+        assert!(matches!(judged(&token), Ok(Verdict::NotMine(_))), "{token}");
+    }
+}
+
+#[test]
+fn an_oversized_bearer_jwt_is_ignored_as_not_mine() {
+    const MAX_JWT_BYTES: usize = 65_536;
+    let pad = "a".repeat(MAX_JWT_BYTES);
+    let oversized = good_token(&format!(r#","pad":"{pad}""#));
+    assert!(oversized.len() > MAX_JWT_BYTES);
+    assert!(matches!(judged(&oversized), Ok(Verdict::NotMine(_))));
+    assert!(crate::jwt::split_signed(&oversized).is_err());
+
+    let fitted = good_token(&format!(r#","pad":"{}""#, "a".repeat(48_000)));
+    assert!(fitted.len() <= MAX_JWT_BYTES);
+    assert!(matches!(judged(&fitted), Ok(Verdict::Identity(_))));
+}
+
+#[test]
+fn empty_crit_array_in_jose_header_is_rejected() {
+    let empty_crit = jwt(
+        r#"{"alg":"RS256","kid":"k1","crit":[]}"#,
+        &claims(""),
+        GOOD_SIG,
+    );
+    assert!(crate::jwt::split_signed(&empty_crit).is_err());
+    assert_eq!(rejected_code(judged(&empty_crit)), Deny::BadCredential);
+
+    let null_crit = jwt(
+        r#"{"alg":"RS256","kid":"k1","crit":null}"#,
+        &claims(""),
+        GOOD_SIG,
+    );
+    let parts = crate::jwt::split_signed(&null_crit).expect("crit: null is accepted");
+    assert!(!parts.header.crit);
+}
+
+#[test]
+fn decode_wiped_rejects_base64url_padding() {
+    assert_eq!(crate::jwt::decode_wiped("Zm8").unwrap().as_slice(), b"fo");
+    assert_eq!(crate::jwt::decode_wiped("Zg").unwrap().as_slice(), b"f");
+    for padded in ["Zm8=", "Zg==", "c2VjcmV0="] {
+        assert!(
+            crate::jwt::decode_wiped(padded).is_none(),
+            "padded base64url {padded} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn a_bad_signature_a_wrong_alg_and_a_malformed_token_are_bad_credentials() {
+    let forged = jwt(HEADER, &claims(""), b"forged");
+    assert_eq!(rejected_code(judged(&forged)), Deny::BadCredential);
+    for header in [
+        r#"{"alg":"none","kid":"k1"}"#,
+        r#"{"alg":"HS256","kid":"k1"}"#,
+        r#"{"kid":"k1"}"#,
+        r#"{"alg":"RS256","kid":"k1","crit":["exp"]}"#,
+        r#"{"alg":"RS256","kid":7}"#,
+        "[]",
+    ] {
+        let token = jwt(header, &claims(""), GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&token)),
+            Deny::BadCredential,
+            "{header}"
+        );
+    }
+    assert_eq!(
+        rejected_code(judged(&format!(
+            "{}.{}.@@@",
+            b64(HEADER.as_bytes()),
+            b64(claims("").as_bytes())
+        ))),
+        Deny::BadCredential
+    );
+}
+
+#[test]
+fn an_expired_token_is_refused_expired_and_a_wrong_claim_is_a_bad_credential() {
+    let expired = jwt(
+        HEADER,
+        &claims("").replace("1900000000", "1700000000"),
+        GOOD_SIG,
+    );
+    assert_eq!(rejected_code(judged(&expired)), Deny::Expired);
+    let wrong_aud = jwt(
+        HEADER,
+        &claims("").replace(AUDIENCE, "api://elsewhere"),
+        GOOD_SIG,
+    );
+    assert_eq!(rejected_code(judged(&wrong_aud)), Deny::BadCredential);
+}
+
+#[test]
+fn an_unknown_key_id_and_no_key_set_at_all_are_both_keys_stale() {
+    let unknown = jwt(r#"{"alg":"RS256","kid":"k9"}"#, &claims(""), GOOD_SIG);
+    assert_eq!(judged(&unknown).unwrap(), Verdict::KeysStale);
+    // LAND-OK: EXPECTED-VALUE no_key_set abi auth.rs KEYS_STALE: keys not held => KEYS_STALE, so the host refreshes
+    let none = judge(&Host::new(), None, &bearer(), &good_token(""), NOW);
+    assert_eq!(none.unwrap(), Verdict::KeysStale);
+}
+
+#[test]
+fn an_unsupported_jose_header_is_rejected_before_key_selection() {
+    let empty = JwkSet::default();
+    for header in [
+        r#"{"alg":"PS256","kid":"k1"}"#,
+        r#"{"alg":"RS256","kid":"k1","crit":["example"],"example":true}"#,
+    ] {
+        let token = jwt(header, &claims(""), b"test-signature");
+        for keys in [None, Some(&empty)] {
+            let outcome = judge(&Host::new(), keys, &bearer(), &token, NOW).unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    Verdict::Rejected {
+                        code: Deny::BadCredential,
+                        ..
+                    }
+                ),
+                "{header} returned {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_token_naming_no_kid_is_tried_only_against_the_one_key_that_can_sign_it() {
+    let kidless = jwt(r#"{"alg":"RS256"}"#, &claims(""), GOOD_SIG);
+    assert!(matches!(judged(&kidless), Ok(Verdict::Identity(_))));
+    let two = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"a","n":"$modulus","e":"AQAB"},{"kty":"RSA","kid":"b","n":"$modulus","e":"AQAB"}]}"#)
+    .unwrap()
+    .set;
+    let outcome = judge(&Host::new(), Some(&two), &bearer(), &kidless, NOW);
+    assert_eq!(outcome.unwrap(), Verdict::KeysStale);
+}
+
+#[test]
+fn a_key_that_cannot_sign_never_verifies() {
+    for key in [
+        r#"{"kty":"RSA","kid":"k1","use":"enc","n":"$modulus","e":"AQAB"}"#,
+        r#"{"kty":"RSA","kid":"k1","alg":"RS512","n":"$modulus","e":"AQAB"}"#,
+        r#"{"kty":"RSA","kid":"k1","key_ops":["sign"],"n":"$modulus","e":"AQAB"}"#,
+        r#"{"kty":"RSA","kid":"k1"}"#,
+        r#"{"kty":"EC","kid":"k1","crv":"P-256","x":"AQAB","y":"AQAB"}"#,
+    ] {
+        let sibling = r#"{"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"}"#;
+        let set = parse_fixture_keys(&format!(r#"{{"keys":[{key},{sibling}]}}"#))
+            .unwrap()
+            .set;
+        let outcome = judge(&Host::new(), Some(&set), &bearer(), &good_token(""), NOW);
+        assert_eq!(rejected_code(outcome), Deny::BadCredential, "{key}");
+    }
+}
+
+#[test]
+fn only_a_key_whose_use_is_sig_or_unstated_verifies() {
+    let kidless = jwt(r#"{"alg":"RS256"}"#, &claims(""), GOOD_SIG);
+    let set = |key_use: &str| {
+        parse_fixture_keys(&format!(
+            r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"{key_use}}}]}}"#
+        ))
+        .expect("test JWKS")
+        .set
+    };
+    for key_use in ["", r#","use":null"#, r#","use":"sig""#] {
+        let set = set(key_use);
+        for token in [&good_token(""), &kidless] {
+            let outcome = judge(&Host::new(), Some(&set), &bearer(), token, NOW);
+            assert!(matches!(outcome, Ok(Verdict::Identity(_))), "{key_use}");
+        }
+    }
+    // RFC 7517 §4.2: the values are case-sensitive, and only `sig` names signature use.
+    for key_use in ["enc", "wrap", "SIG", ""] {
+        let set = set(&format!(r#","use":"{key_use}""#));
+        let named = judge(&Host::new(), Some(&set), &bearer(), &good_token(""), NOW);
+        assert_eq!(rejected_code(named), Deny::BadCredential, "{key_use:?}");
+        let lone = judge(&Host::new(), Some(&set), &bearer(), &kidless, NOW);
+        assert_eq!(lone.unwrap(), Verdict::KeysStale, "{key_use:?}");
+    }
+}
+
+#[test]
+fn key_selection_distinguishes_an_absent_id_from_an_explicit_empty_id() {
+    let one_usable = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"usable","n":"$modulus","e":"AQAB"},{"kty":"RSA","kid":"malformed"}]}"#)
+    .unwrap()
+    .set;
+    let two_usable = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"","n":"$modulus","e":"AQAB"},{"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"}]}"#)
+    .unwrap()
+    .set;
+    let selected_ids = [
+        (&one_usable, None),
+        (&two_usable, Some("")),
+        (&two_usable, None),
+        (&one_usable, Some("malformed")),
+    ]
+    .map(|(keys, kid)| {
+        keys.select(kid, ALG_RS256)
+            .map(|key| key.kid.as_deref())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        selected_ids,
+        [
+            vec![Some("usable")],
+            vec![Some("")],
+            vec![],
+            vec![Some("malformed")],
+        ]
+    );
+}
+
+#[test]
+fn a_key_set_skips_entries_that_are_not_keys_and_refuses_one_that_is_nothing_but() {
+    let parsed = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"a","n":"$modulus","e":"AQAB"},"junk",{"kid":"nokty"},{"kty":"RSA","kid":5}]}"#)
+    .unwrap();
+    assert_eq!(parsed.set.keys.len(), 1);
+    assert_eq!(parsed.malformed, 3);
+    let mixed = parse_fixture_keys(
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Aw"},{"kty":"RSA","kid":"broken"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(mixed.malformed, 1);
+    assert_eq!(mixed.set.keys.len(), 2);
+    assert!(JwkSet::parse(br#"{"keys":["junk"]}"#).is_err());
+    assert!(JwkSet::parse(br#"{"nokeys":[]}"#).is_err());
+    assert!(JwkSet::parse(b"[]").is_err());
+    assert!(JwkSet::parse(b"not json").is_err());
+}
+
+#[test]
+fn a_named_selection_keeps_all_equal_ids_in_document_order() {
+    let parsed = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"shared","use":"enc","n":"$modulus","e":"Aw"},{"kty":"RSA","kid":"other","n":"$modulus","e":"Aw"},{"kty":"RSA","kid":"shared","use":"sig","n":"$modulus","e":"Aw"}]}"#).unwrap();
+    let uses: Vec<_> = parsed
+        .set
+        .select(Some("shared"), ALG_RS256)
+        .map(|key| key.key_use.as_deref())
+        .collect();
+    assert_eq!(uses, [Some("enc"), Some("sig")]);
+}
+
+#[test]
+fn a_key_set_rejects_an_array_of_malformed_supported_keys() {
+    assert!(JwkSet::parse(MALFORMED_JWKS.as_bytes()).is_err());
+}
+
+#[test]
+fn a_key_set_rejects_more_than_256_keys() {
+    const MAX_JWKS_KEYS: usize = 256;
+    let make_jwks = |count: usize| {
+        let entries: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"kty":"RSA","kid":"k{i}","n":"$modulus","e":"AQAB"}}"#))
+            .collect();
+        format!(r#"{{"keys":[{}]}}"#, entries.join(","))
+    };
+    let at_limit =
+        parse_fixture_keys(&make_jwks(MAX_JWKS_KEYS)).expect("256 keys is within the limit");
+    assert_eq!(at_limit.set.keys.len(), MAX_JWKS_KEYS);
+
+    assert!(parse_fixture_keys(&make_jwks(MAX_JWKS_KEYS + 1)).is_err());
+}
+
+#[test]
+fn rsa_keys_need_valid_public_integers() {
+    let mut even_2048 = vec![0x80u8; 256];
+    even_2048[255] = 0xfe;
+    let even_2048_body = format!(
+        r#"{{"keys":[{{"kty":"RSA","n":"{}","e":"AQAB"}}]}}"#,
+        b64(&even_2048)
+    );
+    for body in [
+        r#"{"keys":[{"kty":"RSA","n":"","e":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"AQAF","e":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":""}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"AA"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"AQ"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Ag"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"$modulus"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"AQAE","e":"Aw"}]}"#,
+        even_2048_body.as_str(),
+    ] {
+        assert!(parse_fixture_keys(body).is_err());
+    }
+}
+
+#[test]
+fn a_key_set_rejects_duplicate_members_and_incomplete_octet_pair_keys() {
+    for body in [
+        r#"{"keys":[],"keys":[]}"#,
+        r#"{"keys":[{"kty":"RSA","kty":"RSA","n":"$modulus","e":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Aw","key_ops":["verify","verify"]}]}"#,
+        r#"{"keys":[{"kty":"oct"}]}"#,
+    ] {
+        assert!(parse_fixture_keys(body).is_err());
+    }
+    // Incomplete or malformed unsupported entries (missing RFC 8037 OKP parameters, wrong curve
+    // length, padded base64url, duplicate members, incomplete AKP, or unknown kty) must not count
+    // as well-formed unsupported rollovers and cannot authorize withdrawing active signing keys.
+    for body in [
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
+        r#"{"keys":[{"kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo="}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":5,"x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"AKP"}]}"#,
+        r#"{"keys":[{"kty":"AKP","alg":"ML-DSA-44"}]}"#,
+        r#"{"keys":[{"kty":"AKP","pub":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"UNKNOWN","x":"AQAB"}]}"#,
+    ] {
+        assert!(parse_fixture_keys(body).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn ec_keys_need_a_curve_name() {
+    for body in [
+        r#"{"keys":[{"kty":"EC","x":"AQAB","y":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"EC","crv":null,"x":"AQAB","y":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"EC","crv":"","x":"AQAB","y":"AQAB"}]}"#,
+    ] {
+        assert!(JwkSet::parse(body.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn public_key_sets_refuse_private_entries_even_with_a_usable_sibling() {
+    for private in [
+        r#"{"kty":"RSA","d":null}"#,
+        r#"{"kty":"EC","d":null}"#,
+        r#"{"kty":"OKP","d":null}"#,
+        r#"{"kty":"oct","k":null}"#,
+        r#"{"kty":"AKP","priv":null}"#,
+    ] {
+        let body = format!(r#"{{"keys":[{{"kty":"RSA","n":"$modulus","e":"Aw"}},{private}]}}"#);
+        assert!(parse_fixture_keys(&body).is_err());
+    }
+}
+
+#[test]
+fn public_key_sets_refuse_private_entries_that_repeat_their_key_type() {
+    for private in [
+        r#"{"kty":"oct","k":"c2VjcmV0","kty":"RSA"}"#,
+        r#"{"kty":"RSA","k":"c2VjcmV0","kty":"oct"}"#,
+        r#"{"kty":"RSA","d":"AQAB","kty":"UNKNOWN"}"#,
+        r#"{"kty":"UNKNOWN","d":"AQAB","kty":"RSA"}"#,
+    ] {
+        let body = format!(r#"{{"keys":[{{"kty":"RSA","n":"$modulus","e":"Aw"}},{private}]}}"#);
+        assert_eq!(
+            parse_fixture_keys(&body).err(),
+            Some("the public key set contains private or symmetric key material"),
+            "{private}"
+        );
+    }
+}
+
+#[test]
+fn a_key_set_accepts_withdrawal_of_all_signing_keys() {
+    for body in [
+        r#"{"keys":[]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"other","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"RSA","kid":"enc","use":"enc","n":"AQAF","e":"AQAB"}]}"#,
+    ] {
+        let set = JwkSet::parse(body.as_bytes()).unwrap().set;
+        assert!(set.select(None, ALG_RS256).next().is_none());
+    }
+}
+
+#[test]
+fn an_ec_key_needs_two_32_byte_coordinates() {
+    let (x_bytes, y_bytes) = ([1u8; 32], [2u8; 32]);
+    let (x, y) = (b64(&x_bytes), b64(&y_bytes));
+    let ok = JwkSet::parse(
+        format!(r#"{{"keys":[{{"kty":"EC","kid":"e","crv":"P-256","x":"{x}","y":"{y}"}}]}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut point = vec![0x04];
+    point.extend_from_slice(&x_bytes);
+    point.extend_from_slice(&y_bytes);
+    assert_eq!(ok.set.keys[0].material, crate::jwks::Material::Ec { point });
+    let outside = b64(&[0xff; 32]);
+    for (a, b) in [(&outside, &y), (&x, &outside)] {
+        let body = format!(r#"{{"keys":[{{"kty":"EC","crv":"P-256","x":"{a}","y":"{b}"}}]}}"#);
+        assert!(JwkSet::parse(body.as_bytes()).is_err());
+    }
+    let short = parse_fixture_keys(r#"{"keys":[{"kty":"EC","kid":"e","crv":"P-256","x":"AQAB","y":"AQAB"},{"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"}]}"#)
+    .unwrap();
     assert!(matches!(
-        m.complete_login(&CompleteLogin::default()),
-        LoginOutcome::Reject
+        short.set.keys[0].material,
+        crate::jwks::Material::Unusable(_)
     ));
 }
+
+#[test]
+fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
+    let cfg = settings("");
+    let (found, notes) = parse_discovery(DISCOVERY.as_bytes(), &cfg).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(
+        found.jwks_uri.as_deref(),
+        Some("https://idp.example.com/keys")
+    );
+    assert_eq!(
+        found.token_endpoint.as_deref(),
+        Some("https://idp.example.com/token")
+    );
+    let mut other = settings("");
+    other.issuer = "https://other.example.com".to_owned();
+    assert!(parse_discovery(DISCOVERY.as_bytes(), &other).is_err());
+    assert!(parse_discovery(br#"{"jwks_uri":"https://x/keys"}"#, &cfg).is_err());
+    // A key-set URL that is not one makes the document unusable: verify depends on it.
+    for bad in [
+        r#"{"issuer":"https://idp.example.com","jwks_uri":7}"#,
+        r#"{"issuer":"https://idp.example.com","jwks_uri":"not a url"}"#,
+    ] {
+        assert!(parse_discovery(bad.as_bytes(), &cfg).is_err(), "{bad}");
+    }
+    // A login member that is not a usable URL is left out with a note; the key-set URL still serves.
+    for bad in [
+        r#""token_endpoint":"ftp://x/t""#,
+        r#""token_endpoint":"https://x/t#frag""#,
+        r#""token_endpoint":7"#,
+        r#""authorization_endpoint":"https://x/a#frag""#,
+        r#""authorization_endpoint":"https://x/a ""#,
+        r#""authorization_endpoint":"http://id.example/a""#,
+    ] {
+        let body = format!(
+            r#"{{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys",{bad}}}"#
+        );
+        let (found, notes) = parse_discovery(body.as_bytes(), &cfg).expect(&body);
+        assert_eq!(
+            found.jwks_uri.as_deref(),
+            Some("https://idp.example.com/keys"),
+            "{body}"
+        );
+        assert!(
+            found.authorization_endpoint.is_none() && found.token_endpoint.is_none(),
+            "{body}"
+        );
+        assert_eq!(notes.len(), 1, "{body}");
+        // The note names why, never the URL.
+        assert!(!notes[0].contains("://"), "{body}: {}", notes[0]);
+    }
+    let (found, notes) = parse_discovery(
+        br#"{"issuer":"https://idp.example.com","authorization_endpoint":"http://127.0.0.1/a"}"#,
+        &cfg,
+    )
+    .unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(
+        found.authorization_endpoint.as_deref(),
+        Some("http://127.0.0.1/a")
+    );
+    // A member that is absent is just absent.
+    let (bare, notes) = parse_discovery(SPARSE_DISCOVERY.as_bytes(), &cfg).unwrap();
+    assert!(bare.jwks_uri.is_none() && bare.token_endpoint.is_none() && notes.is_empty());
+}
+
+#[test]
+fn overridden_discovery_fields_do_not_block_the_configured_endpoints() {
+    let cfg = settings(WIRED);
+    let body = br#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":5,"token_endpoint":false}"#;
+    let (found, notes) = parse_discovery(body, &cfg).unwrap();
+    // A member the settings configure is never read, so it raises no note however bad it is.
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(
+        found.jwks_uri.as_deref(),
+        Some("https://idp.example.com/keys")
+    );
+    assert!(found.authorization_endpoint.is_none() && found.token_endpoint.is_none());
+}
+
+#[test]
+fn the_retired_refetch_setting_and_nulls_are_dropped_and_the_canonical_form_is_a_fixed_point() {
+    let old = format!(
+        r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","jwks_min_refetch_secs":60,"client_id":null,"scopes":["profile"]}}"#
+    );
+    let settled = migrate::settle(old.as_bytes()).unwrap();
+    assert_eq!(settled.notes.len(), 2);
+    let canonical = settled.canonical.expect("converted");
+    assert!(!canonical.contains("jwks_min_refetch_secs") && !canonical.contains("client_id"));
+    let again = migrate::settle(canonical.as_bytes()).unwrap();
+    assert!(again.canonical.is_none() && again.notes.is_empty());
+    assert_eq!(again.config, settled.config);
+}
+
+#[test]
+fn bound_references_survive_the_round_trip_and_literals_are_refused() {
+    let bound = format!(
+        r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","ca_cert_pem":{{"$trust":2}},"client_secret":{{"$secret":3}}}}"#
+    );
+    let cfg = migrate::settle(bound.as_bytes()).unwrap().config;
+    assert_eq!(cfg.trust().0, 2);
+    assert_eq!(cfg.secret(), Some(SecretHandle(3)));
+    assert!(cfg.canonical().contains(r#""ca_cert_pem":{"$trust":2}"#));
+    assert!(cfg.canonical().contains(r#""client_secret":{"$secret":3}"#));
+    for literal in [
+        r#","client_secret":"hunter2""#,
+        r#","ca_cert_pem":"-----BEGIN CERTIFICATE-----""#,
+        r#","client_secret":{"$secret":0}"#,
+        r#","client_secret":{"$secret":1,"x":1}"#,
+    ] {
+        let text = format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"{literal}}}"#);
+        let fail = migrate::settle(text.as_bytes()).unwrap_err();
+        assert_eq!(fail.code(), refused::R_CONFIG, "{literal}");
+        assert!(!fail.text().contains("hunter2"));
+    }
+}
+
+#[test]
+fn settings_in_no_known_shape_are_refused_naming_the_key() {
+    for (tail, key) in [
+        (r#","surprise":1"#, "surprise"),
+        (r#","jwks_url":" ""#, "jwks_url"),
+        (r#","jwks_url":"ftp://x/keys""#, "jwks_url"),
+        (r#","token_endpoint":"nope""#, "token_endpoint"),
+        (r#","token_endpoint":"https://x/t#f""#, "token_endpoint"),
+        (
+            r#","authorization_endpoint":"https://x/a ""#,
+            "authorization_endpoint",
+        ),
+        (
+            r#","authorization_endpoint":"https://x/a#f""#,
+            "authorization_endpoint",
+        ),
+        (r#","jwks_ttl_secs":"soon""#, "jwks_ttl_secs"),
+        (r#","scopes":["a"," "]"#, "scopes"),
+        (r#","scopes":"a""#, "scopes"),
+        (r#","role_claim":"""#, "role_claim"),
+    ] {
+        let text = format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"{tail}}}"#);
+        let fail = migrate::settle(text.as_bytes()).unwrap_err();
+        assert_eq!(fail.code(), refused::R_CONFIG, "{tail}");
+        assert!(fail.text().contains(key), "{tail}: {}", fail.text());
+    }
+    for text in [
+        r#"{"audience":"a"}"#,
+        r#"{"issuer":"https://x"}"#,
+        r#"{"issuer":" https://x","audience":"a"}"#,
+        r#"{"issuer":"https://x?q=1","audience":"a"}"#,
+        r#"{"issuer":"https://x#f","audience":"a"}"#,
+        r#"{"issuer":"https://x","audience":" "}"#,
+        r#"[1]"#,
+        "null",
+        "",
+    ] {
+        assert!(migrate::settle(text.as_bytes()).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn config_read_rejects_token_endpoint_with_fragment() {
+    let doc = value(&format!(
+        r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","token_endpoint":"https://idp.example.com/token#frag"}}"#
+    ));
+    let fail = Config::read(&doc).unwrap_err();
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().contains("token_endpoint"), "{}", fail.text());
+    assert!(fail.text().contains("fragment"), "{}", fail.text());
+}
+
+#[test]
+fn the_issuer_and_audience_must_fit_a_minimal_compact_jwt() {
+    let prefix = "https://issuer.example/";
+    let issuer = format!("{prefix}{}x", "é".repeat(24_498));
+    let payload = format!(r#"{{"iss":"{issuer}","aud":"{AUDIENCE}","sub":"x","exp":9e9}}"#);
+    let token = jwt(r#"{"alg":"ES256"}"#, &payload, &[0; 64]);
+    assert_eq!(token.len(), crate::jwt::MAX_JWT_BYTES);
+    let settings_json =
+        |issuer: &str| format!(r#"{{"issuer":"{issuer}","audience":"{AUDIENCE}"}}"#);
+    let config = migrate::settle(settings_json(&issuer).as_bytes())
+        .unwrap()
+        .config;
+    assert_eq!(config.issuer, issuer);
+
+    let oversized = format!("{issuer}a");
+    let fail = migrate::settle(settings_json(&oversized).as_bytes()).unwrap_err();
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().contains("settings.issuer"));
+
+    let escaped = settings_json(&issuer).replace(AUDIENCE, r#"api://busba\""#);
+    assert_eq!(
+        migrate::settle(escaped.as_bytes()).unwrap_err().code(),
+        refused::R_CONFIG
+    );
+}
+
+#[test]
+fn discovery_matters_only_while_an_endpoint_is_unnamed() {
+    assert!(settings("").needs_discovery());
+    let all = r#","jwks_url":"https://x/k","authorization_endpoint":"https://x/a","token_endpoint":"https://x/t""#;
+    assert!(!settings(all).needs_discovery());
+    let mut nested = settings("");
+    nested.issuer = "https://id.example/tenant//".to_owned();
+    assert_eq!(
+        nested.discovery_url(),
+        "https://id.example/tenant//.well-known/openid-configuration"
+    );
+    assert_eq!(
+        settings("").discovery_url(),
+        "https://idp.example.com/.well-known/openid-configuration"
+    );
+}
+
+fn rec(record: u16, body: &[u8]) -> (u16, &[u8]) {
+    (record, body)
+}
+
+fn input(records: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
+    for (record, body) in records {
+        reply.put(*record, body).expect("room");
+    }
+    reply.as_bytes().to_vec()
+}
+
+fn begin_input(extra: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut all: Vec<(u16, &[u8])> = vec![
+        rec(auth::tag::L_RETURN_TO, b"/console"),
+        rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        rec(auth::tag::L_STATE_KEY, b"state-key"),
+        rec(auth::tag::L_NONCE, b"nonce-1"),
+    ];
+    all.extend_from_slice(extra);
+    input(&all)
+}
+
+fn sealed(issuer: &str, verifier: &str) -> Vec<u8> {
+    let mut state = u16::try_from(issuer.len())
+        .expect("short issuer")
+        .to_be_bytes()
+        .to_vec();
+    state.extend_from_slice(issuer.as_bytes());
+    state.extend_from_slice(verifier.as_bytes());
+    state
+}
+
+fn complete_with_state(query: &[u8], nonce: &[u8], state: &[u8]) -> Vec<u8> {
+    input(&[
+        rec(auth::tag::L_CALLBACK_QUERY, query),
+        rec(auth::tag::L_STATE, state),
+        rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        rec(auth::tag::L_NONCE, nonce),
+    ])
+}
+
+fn complete_input(query: &[u8], nonce: &[u8], issuer: &str) -> Vec<u8> {
+    complete_with_state(query, nonce, &sealed(issuer, RFC_VERIFIER))
+}
+
+fn bodies(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<Vec<u8>> {
+    Records::new(reply.as_bytes())
+        .filter_map(Result::ok)
+        .filter(|r| r.tag == wanted)
+        .map(|r| r.body.to_vec())
+        .collect()
+}
+
+fn login_records(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
+    let mut out = Vec::new();
+    for rec in Records::new(bytes) {
+        let Ok(rec) = rec else {
+            out.push(LoginRecord::Malformed);
+            break;
+        };
+        let body = rec.body;
+        out.push(match rec.tag {
+            auth::tag::L_RETURN_TO => LoginRecord::ReturnTo(body),
+            auth::tag::L_REDIRECT_URI => LoginRecord::RedirectUri(body),
+            auth::tag::L_STATE_KEY => LoginRecord::StateKey(body),
+            auth::tag::L_NONCE => LoginRecord::Nonce(body),
+            auth::tag::L_CALLBACK_QUERY => LoginRecord::CallbackQuery(body),
+            auth::tag::L_STATE => LoginRecord::State(body),
+            auth::tag::L_USERNAME => LoginRecord::Username(body),
+            auth::tag::L_PASSWORD => LoginRecord::Password(body),
+            auth::tag::L_CONNECT => LoginRecord::Connect(body),
+            auth::tag::L_SCOPE => LoginRecord::Scope(body),
+            auth::tag::L_CHALLENGE => LoginRecord::Challenge(body),
+            auth::tag::L_PRIOR_GRANT => LoginRecord::PriorGrant(body),
+            _ => LoginRecord::Other,
+        });
+    }
+    out
+}
+
+fn parse_step(step: u32, bytes: &[u8]) -> Result<login::Step, Fail> {
+    let step = match step {
+        auth::LOGIN_BEGIN => TypedStep::Begin,
+        auth::LOGIN_COMPLETE => TypedStep::Complete,
+        auth::LOGIN_CREDENTIAL => TypedStep::Credential,
+        _ => return Err(Fail::unsupported()),
+    };
+    login::Step::from_records(step, login_records(bytes))
+}
+
+fn login_answer(outcome: login::Outcome) -> Reply {
+    let mut reply = Reply::new();
+    match outcome {
+        login::Outcome::Redirect { url, state } => {
+            reply.put_text(auth::tag::REDIRECT, &url).expect("room");
+            reply.put(auth::tag::STATE, &state).expect("room");
+        }
+        login::Outcome::Admit(identity) => {
+            reply
+                .put_text(tag::ID_SUBJECT, &identity.subject)
+                .expect("room");
+            identity_records(&mut reply, &identity).expect("room");
+        }
+    }
+    reply
+}
+
+impl crate::IdentitySink for Reply {
+    fn group(&mut self, group: &str) -> Result<(), Full> {
+        self.put_text(tag::ID_GROUP, group)
+    }
+
+    fn claim(&mut self, name: &str, value: &[u8]) -> Result<(), Full> {
+        self.put_pair(tag::ID_CLAIM, name, value)
+    }
+
+    fn expires_at_s(&mut self, epoch_s: u64) -> Result<(), Full> {
+        self.put_fact(auth::F_EXPIRES_AT_S, epoch_s)
+    }
+
+    fn live_until_s(&mut self, epoch_s: u64) -> Result<(), Full> {
+        self.put_fact(auth::VF_LIVE_UNTIL, epoch_s)
+    }
+
+    fn audience(&mut self, audience: &str) -> Result<(), Full> {
+        self.put_fact_text(auth::VF_AUDIENCE, audience)
+    }
+}
+
+fn identity_records(reply: &mut Reply, identity: &Identity) -> Result<(), Full> {
+    crate::identity_answer(reply, identity)
+}
+
+fn verdict_answer(reply: &mut Reply, identity: &Identity) -> Result<(), Full> {
+    reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
+    crate::verdict_answer(reply, identity)
+}
+
+fn run_login(host: &Host, p: &Provider, step: u32, bytes: &[u8]) -> Result<Reply, Fail> {
+    let step = parse_step(step, bytes)?;
+    block_on(login::login(host, p, step)).map(login_answer)
+}
+
+fn texts(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<String> {
+    Records::new(reply.as_bytes())
+        .filter_map(Result::ok)
+        .filter(|r| r.tag == wanted)
+        .map(|r| String::from_utf8_lossy(r.body).into_owned())
+        .collect()
+}
+
+const WIRED: &str = r#","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token""#;
+
+#[test]
+fn begin_answers_the_authorize_url_with_its_own_s256_challenge_core_s_state_and_nonce() {
+    let p = provider(&format!(r#","scopes":["profile","openid"]{WIRED}"#));
+    let host = Host::new();
+    let reply = run_login(
+        &host,
+        &p,
+        auth::LOGIN_BEGIN,
+        &begin_input(&[rec(auth::tag::L_SCOPE, b"email profile")]),
+    )
+    .unwrap();
+    let url = &texts(&reply, auth::tag::REDIRECT)[0];
+    // The challenge is the plugin's own (RFC 7636 Appendix B's, from the scripted DRBG), never core's.
+    assert_eq!(
+        url,
+        "https://idp.example.com/authorize?response_type=code&client_id=api%3A%2F%2Fbusbar\
+         &redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb&scope=openid%20profile%20email\
+         &state=state-key&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+         &code_challenge_method=S256&nonce=nonce-1"
+    );
+    assert!(!url.contains("secret") && !url.contains(RFC_VERIFIER));
+    // The challenge is the host's SHA-256 of exactly the verifier, which is 43 base64url characters.
+    assert_eq!(host.digested(), [RFC_VERIFIER.as_bytes().to_vec()]);
+    assert_eq!(RFC_VERIFIER.len(), login::VERIFIER_LEN);
+    // STATE is the issuer asked and the verifier, length-prefixed, and never the nonce.
+    let state = &bodies(&reply, auth::tag::STATE)[0];
+    assert_eq!(state, &sealed(ISSUER, RFC_VERIFIER));
+    assert_eq!(
+        split_state(state),
+        Some((ISSUER.as_bytes(), RFC_VERIFIER.as_bytes()))
+    );
+    assert!(!state.windows(b"nonce".len()).any(|w| w == b"nonce"));
+    // No verifier reaches a log line.
+    for line in host.logs() {
+        assert!(!line.contains(RFC_VERIFIER), "{line}");
+    }
+}
+
+#[test]
+fn the_challenge_begin_sends_is_the_s256_of_the_verifier_complete_exchanges() {
+    let p = provider(&format!(r#","client_id":"{BROWSER_CLIENT_ID}"{WIRED}"#));
+    let host = Host::new();
+    let begun = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap();
+    let url = texts(&begun, auth::tag::REDIRECT).remove(0);
+    let query = url.split_once('?').unwrap().1;
+    assert_eq!(
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("client_id=")),
+        Some(BROWSER_CLIENT_ID)
+    );
+    let challenge = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("code_challenge="))
+        .expect("a code_challenge")
+        .to_owned();
+    let state = bodies(&begun, auth::tag::STATE).remove(0);
+    let token = jwt(
+        HEADER,
+        &claims_for_audience(BROWSER_CLIENT_ID, r#","nonce":"nonce-1","iat":1800000000"#),
+        GOOD_SIG,
+    );
+    host.answer(200, &[], &token_answer(&token));
+    let reply = run_login(
+        &host,
+        &p,
+        auth::LOGIN_COMPLETE,
+        &complete_with_state(b"code=c", b"nonce-1", &state),
+    )
+    .unwrap();
+    assert_eq!(
+        texts(&reply, tag::ID_SUBJECT),
+        ["oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1"]
+    );
+    let body = String::from_utf8(host.sent()[0].body.clone()).unwrap();
+    assert_eq!(
+        body.split('&')
+            .find_map(|pair| pair.strip_prefix("client_id=")),
+        Some(BROWSER_CLIENT_ID)
+    );
+    let sent = body
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("code_verifier="))
+        .expect("a code_verifier");
+    // The verifier COMPLETE sends is the one BEGIN sealed into STATE.
+    assert_eq!(
+        split_state(&state).map(|(_, verifier)| verifier),
+        Some(sent.as_bytes())
+    );
+    assert_eq!(sent, RFC_VERIFIER);
+    // S256: base64url-no-pad(SHA-256(verifier)), RFC 7636 §4.2 (the Appendix B pair).
+    let digest = host.digest(Hash::Sha256, sent.as_bytes()).unwrap();
+    assert_eq!(challenge, b64(digest.as_slice()));
+    assert_eq!(challenge, RFC_CHALLENGE);
+}
+
+#[test]
+fn begin_is_failed_when_the_host_cannot_draw_or_hash_the_verifier() {
+    let p = provider(WIRED);
+    let mut host = Host::new();
+    host.rng = None;
+    let fail = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+    // No fallback: the digest is never asked for a verifier that was not drawn.
+    assert!(host.digested().is_empty());
+    let mut host = Host::new();
+    host.digest_fails = true;
+    let fail = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+}
+
+#[test]
+fn begin_replaces_generated_parameters_and_retains_other_endpoint_parameters() {
+    let url = authorize_url(
+        "https:x/a?tenant=t%2bx+y&state=old&%73tate=stale&client%5fid=old&nonce&flag&tenant=other",
+        "c",
+        "openid",
+        "https://r",
+        "s",
+        "ch",
+        "n",
+    )
+    .unwrap();
+    assert_eq!(
+        url,
+        "https://x/a?tenant=t%2bx+y&flag&tenant=other&response_type=code&client_id=c\
+         &redirect_uri=https%3A%2F%2Fr&scope=openid&state=s&code_challenge=ch&code_challenge_method=S256&nonce=n"
+    );
+    assert_eq!(scope_value(&[], &[" ", "a", "a"]), "openid a");
+}
+
+#[test]
+fn begin_refuses_what_it_cannot_serve() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    // No nonce could never bind the id_token; a missing input is an invalid login.
+    let no_nonce = input(&[
+        rec(auth::tag::L_REDIRECT_URI, b"https://r"),
+        rec(auth::tag::L_STATE_KEY, b"s"),
+    ]);
+    assert_eq!(
+        run_login(&host, &p, auth::LOGIN_BEGIN, &no_nonce)
+            .unwrap_fail()
+            .code(),
+        refused::R_INVALID
+    );
+    // A caller connection and a username-and-password login are not a redirect login of this plugin.
+    let connect = begin_input(&[rec(auth::tag::L_CONNECT, b"upstream")]);
+    assert_eq!(
+        run_login(&host, &p, auth::LOGIN_BEGIN, &connect)
+            .unwrap_fail()
+            .code(),
+        refused::R_UNSUPPORTED
+    );
+    assert_eq!(
+        parse_step(auth::LOGIN_CREDENTIAL, &begin_input(&[]))
+            .err()
+            .map(|f| f.code()),
+        Some(refused::R_UNSUPPORTED)
+    );
+    // Nothing configured and nothing discovered: the login is declined, not an outage.
+    let bare = provider("");
+    host.answer(
+        200,
+        &[],
+        r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys"}"#,
+    );
+    block_on(bare.warm_discovery(&host)).unwrap();
+    let declined = run_login(&host, &bare, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (declined.status(), declined.code()),
+        (Status::REFUSED, refused::R_DENIED)
+    );
+}
+
+#[test]
+fn challenge_and_prior_grant_are_refused_as_caller_connections_not_ignored() {
+    let p = provider(WIRED);
+    let refused_connection = |fail: Fail, what: &str| {
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (
+                Status::REFUSED,
+                refused::R_UNSUPPORTED,
+                "this plugin serves user logins only, not caller connections"
+            ),
+            "{what}"
+        );
+    };
+    for (record, body) in [
+        (auth::tag::L_CHALLENGE, &b"Bearer scope=\"upstream\""[..]),
+        (auth::tag::L_CHALLENGE, &b"\xff"[..]),
+        (auth::tag::L_PRIOR_GRANT, &b"\x00\xffopaque-grant"[..]),
+        (auth::tag::L_PRIOR_GRANT, &b""[..]),
+    ] {
+        let what = format!("record {record} body {body:?}");
+        let begin = begin_input(&[rec(record, body)]);
+        let Ok(login::Step::Begin(parsed)) = parse_step(auth::LOGIN_BEGIN, &begin) else {
+            panic!("{what}: a BEGIN");
+        };
+        assert!(parsed.connect, "{what}: a caller connection");
+        let host = Host::new();
+        refused_connection(
+            run_login(&host, &p, auth::LOGIN_BEGIN, &begin).unwrap_fail(),
+            &format!("BEGIN {what}"),
+        );
+        assert!(host.sent().is_empty(), "BEGIN {what}: nothing sent");
+
+        let mut complete = complete_input(b"code=1&state=state-key", b"nonce-1", ISSUER);
+        complete.extend_from_slice(&input(&[rec(record, body)]));
+        let host = Host::new();
+        refused_connection(
+            run_login(&host, &p, auth::LOGIN_COMPLETE, &complete).unwrap_fail(),
+            &format!("COMPLETE {what}"),
+        );
+        assert!(host.sent().is_empty(), "COMPLETE {what}: nothing sent");
+
+        let fail = parse_step(auth::LOGIN_CREDENTIAL, &begin)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: CREDENTIAL refused"));
+        assert_eq!(
+            (fail.code(), fail.text()),
+            (
+                refused::R_UNSUPPORTED,
+                "this plugin serves redirect logins only"
+            ),
+            "CREDENTIAL {what}"
+        );
+    }
+    // Without them a browser login still answers its redirect.
+    assert!(run_login(&Host::new(), &p, auth::LOGIN_BEGIN, &begin_input(&[])).is_ok());
+}
+
+#[test]
+fn login_input_refuses_malformed_records_and_non_text_as_the_legacy_walk_did() {
+    let refused_invalid = |step: u32, bytes: &[u8], what: &str| {
+        let fail = parse_step(step, bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: refused"));
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (Status::REFUSED, refused::R_INVALID, ""),
+            "{what}"
+        );
+    };
+    let steps = [
+        auth::LOGIN_BEGIN,
+        auth::LOGIN_COMPLETE,
+        auth::LOGIN_CREDENTIAL,
+    ];
+    // A request whose framing breaks after well-formed records.
+    let mut truncated = begin_input(&[]);
+    truncated.extend_from_slice(&[1, 0, 0]);
+    for step in steps {
+        refused_invalid(step, &truncated, "a truncated record");
+    }
+    // Each text record that is not UTF-8, in either step and before a username-and-password step is declined.
+    for record in [
+        auth::tag::L_REDIRECT_URI,
+        auth::tag::L_STATE_KEY,
+        auth::tag::L_NONCE,
+        auth::tag::L_SCOPE,
+        auth::tag::L_CALLBACK_QUERY,
+    ] {
+        let bytes = begin_input(&[rec(record, b"\xff")]);
+        for step in steps {
+            refused_invalid(step, &bytes, &format!("record {record} in step {step}"));
+        }
+    }
+    // A step core does not define is the SDK adapter's refusal, before any record is read.
+    assert_eq!(
+        parse_step(0xdead, &truncated).err().map(|f| f.code()),
+        Some(refused::R_UNSUPPORTED)
+    );
+
+    // Raw L_STATE, a non-text L_CONNECT body and the unread records are taken as they come; the last of a
+    // duplicated record wins.
+    let unread = [
+        rec(auth::tag::L_RETURN_TO, b"\xff"),
+        rec(auth::tag::L_USERNAME, b"\xff"),
+        rec(auth::tag::L_PASSWORD, b"\xff"),
+        rec(0x7fff, b"\xff"),
+        rec(auth::tag::L_NONCE, b"nonce-2"),
+        rec(auth::tag::L_SCOPE, b"a"),
+        rec(auth::tag::L_SCOPE, b"b"),
+    ];
+    let Ok(login::Step::Begin(begin)) = parse_step(auth::LOGIN_BEGIN, &begin_input(&unread)) else {
+        panic!("a BEGIN");
+    };
+    assert!(!begin.connect);
+    assert_eq!(begin.nonce.as_deref(), Some("nonce-2"));
+    assert_eq!(begin.scope.as_deref(), Some("b"));
+    assert_eq!(begin.state_key.as_deref(), Some("state-key"));
+    assert_eq!(
+        begin.redirect_uri.as_deref(),
+        Some("https://busbar.example/cb")
+    );
+    let connect = begin_input(&[rec(auth::tag::L_CONNECT, b"\xff")]);
+    let Ok(login::Step::Begin(begin)) = parse_step(auth::LOGIN_BEGIN, &connect) else {
+        panic!("a BEGIN");
+    };
+    assert!(begin.connect);
+
+    let complete = input(&[
+        rec(auth::tag::L_STATE, b"\xff\x00first"),
+        rec(auth::tag::L_CALLBACK_QUERY, b"code=1"),
+        rec(auth::tag::L_STATE, b"\xfe\x00last"),
+        rec(auth::tag::L_CALLBACK_QUERY, b"code=2"),
+        rec(auth::tag::L_CONNECT, b"\xff"),
+        rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        rec(auth::tag::L_NONCE, b"nonce-1"),
+        rec(auth::tag::L_NONCE, b"nonce-2"),
+    ]);
+    let Ok(login::Step::Complete(complete)) = parse_step(auth::LOGIN_COMPLETE, &complete) else {
+        panic!("a COMPLETE");
+    };
+    assert!(complete.connect);
+    assert_eq!(
+        complete.state.as_ref().map(SecureVec::as_slice),
+        Some(&b"\xfe\x00last"[..])
+    );
+    assert_eq!(
+        complete.callback_query.as_ref().map(SecureVec::as_slice),
+        Some(&b"code=2"[..])
+    );
+    assert_eq!(complete.nonce.as_deref(), Some("nonce-2"));
+    assert_eq!(
+        complete.redirect_uri.as_deref(),
+        Some("https://busbar.example/cb")
+    );
+}
+
+#[test]
+fn begin_stops_before_redirect_when_discovery_has_no_token_endpoint() {
+    let p = provider("");
+    let host = Host::new();
+    host.answer(200, &[], UPDATED_DISCOVERY);
+    block_on(p.warm_discovery(&host)).unwrap();
+    let error = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (error.status(), error.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+}
+
+#[test]
+fn begin_uses_the_authorize_endpoint_discovered_at_open() {
+    let p = provider("");
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY);
+    block_on(p.warm_discovery(&host)).unwrap();
+    for _ in 0..2 {
+        let reply = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap();
+        assert!(
+            texts(&reply, auth::tag::REDIRECT)[0].starts_with("https://idp.example.com/authorize?")
+        );
+    }
+    let sent = host.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].url,
+        "https://idp.example.com/.well-known/openid-configuration"
+    );
+    assert_eq!(sent[0].egress, egress::OPERATOR_INFRASTRUCTURE);
+}
+
+fn id_token(extra: &str, signature: &[u8]) -> String {
+    jwt(
+        HEADER,
+        &claims(&format!(r#","iat":1800000000,"nonce":"nonce-1"{extra}"#)),
+        signature,
+    )
+}
+
+fn token_answer(id_token: &str) -> String {
+    format!(
+        r#"{{"access_token":"at","refresh_token":"rt","id_token":"{id_token}","token_type":"Bearer"}}"#
+    )
+}
+
+#[test]
+fn complete_exchanges_the_code_and_answers_the_verified_identity() {
+    let p = provider(&format!(
+        r#","ca_cert_pem":{{"$trust":4}},"client_secret":{{"$secret":5}}{WIRED}"#
+    ));
+    let mut host = Host::new();
+    host.secret = Some(b"s3cret & more".to_vec());
+    host.answer(
+        200,
+        &[],
+        &token_answer(&id_token(r#","groups":["g1",7],"name":"Ada""#, GOOD_SIG)),
+    );
+    let bytes = complete_input(b"code=abc%20123&state=state-key", b"nonce-1", ISSUER);
+    let reply = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap();
+    assert_eq!(
+        texts(&reply, tag::ID_SUBJECT),
+        ["oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1"]
+    );
+    assert_eq!(texts(&reply, tag::ID_GROUP), ["g1"]);
+    assert!(host
+        .logs()
+        .iter()
+        .any(|msg| msg == crate::claims::UNREADABLE_GROUPS));
+    let sent = host.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].url.as_str()),
+        ("POST", "https://idp.example.com/token")
+    );
+    assert_eq!(
+        (sent[0].egress, sent[0].trust),
+        (egress::OPERATOR_INFRASTRUCTURE, 4)
+    );
+    let body = String::from_utf8(sent[0].body.clone()).unwrap();
+    assert_eq!(
+        body,
+        "grant_type=authorization_code&code=abc%20123&redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb\
+         &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\
+         &client_id=api%3A%2F%2Fbusbar&client_secret=s3cret%20%26%20more"
+    );
+    // No secret, code or verifier reaches a log line.
+    for line in host.logs() {
+        assert!(
+            !line.contains("s3cret") && !line.contains("abc") && !line.contains(RFC_VERIFIER),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn complete_ignores_empty_error_param_when_code_is_present() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    let bytes = complete_input(b"code=abc&error=", b"nonce-1", ISSUER);
+    let reply = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap();
+    assert_eq!(
+        texts(&reply, tag::ID_SUBJECT),
+        ["oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1"]
+    );
+    assert_eq!(host.sent().len(), 1);
+}
+
+#[test]
+fn complete_sends_no_secret_when_core_bound_none() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    run_login(
+        &host,
+        &p,
+        auth::LOGIN_COMPLETE,
+        &complete_input(b"code=c", b"nonce-1", ISSUER),
+    )
+    .unwrap();
+    let body = String::from_utf8(host.sent()[0].body.clone()).unwrap();
+    assert!(!body.contains("client_secret"));
+}
+
+#[test]
+fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let code = |fail: Fail| (fail.status(), fail.code());
+    // A login begun for another issuer, its STATE otherwise well formed.
+    let other = complete_input(b"code=c", b"nonce-1", "https://other.example.com");
+    assert_eq!(
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &other).unwrap_fail()),
+        (Status::REFUSED, auth::SECURITY_CHECK)
+    );
+    // No nonce.
+    let state = sealed(ISSUER, RFC_VERIFIER);
+    let none = input(&[
+        rec(auth::tag::L_CALLBACK_QUERY, b"code=c"),
+        rec(auth::tag::L_STATE, &state),
+        rec(auth::tag::L_REDIRECT_URI, b"https://r"),
+    ]);
+    assert_eq!(
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &none).unwrap_fail()),
+        (Status::REFUSED, auth::SECURITY_CHECK)
+    );
+    // An id_token bound to another nonce.
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    let stale = complete_input(b"code=c", b"nonce-2", ISSUER);
+    assert_eq!(
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &stale).unwrap_fail()),
+        (Status::REFUSED, auth::SECURITY_CHECK)
+    );
+    assert_eq!(nonce_binds(&id_token("", GOOD_SIG), "nonce-1"), Some(true));
+    for nonce in ["nonce-2", ""] {
+        assert_eq!(nonce_binds(&id_token("", GOOD_SIG), nonce), Some(false));
+    }
+    assert_eq!(nonce_binds("not-a-jwt", "nonce-1"), None);
+    assert_eq!(
+        nonce_binds(&jwt(HEADER, &claims(""), GOOD_SIG), "nonce-1"),
+        Some(false)
+    );
+}
+
+#[test]
+fn a_token_endpoint_republished_while_the_secret_is_pending_receives_the_exchange() {
+    let p = provider(r#","client_secret":{"$secret":5},"jwks_url":"https://idp.example.com/keys""#);
+    let metadata = Host::new();
+    metadata.answer(200, &[], DISCOVERY);
+    block_on(p.warm_discovery(&metadata)).unwrap();
+    let host = Host {
+        pause_secret: true,
+        secret: Some(b"example".to_vec()),
+        ..Host::new()
+    };
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    let bytes = complete_input(b"code=c", b"nonce-1", ISSUER);
+    let step = parse_step(auth::LOGIN_COMPLETE, &bytes).unwrap();
+    let mut login = std::pin::pin!(login::login(&host, &p, step));
+    assert!(login
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    let changed = DISCOVERY.replace("/token", "/new-token");
+    metadata.answer(200, &[], JWKS).answer(200, &[], &changed);
+    block_on(p.refresh(&metadata)).unwrap();
+    block_on(login).unwrap();
+    assert_eq!(host.sent()[0].url, "https://idp.example.com/new-token");
+}
+
+#[test]
+fn complete_refuses_an_id_token_without_the_configured_issuer() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let bytes = complete_input(b"code=c", b"nonce-1", ISSUER);
+    for payload in [
+        claims(r#","iat":1800000000,"nonce":"nonce-1""#)
+            .replace(ISSUER, "https://other.example.com"),
+        String::from(r#"{"nonce":"nonce-1","iat":1800000000}"#),
+    ] {
+        host.answer(200, &[], &token_answer(&jwt(HEADER, &payload, GOOD_SIG)));
+        let fail = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail();
+        assert_eq!(
+            fail.text(),
+            "the id_token does not name the configured issuer"
+        );
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, auth::SECURITY_CHECK)
+        );
+    }
+}
+
+#[test]
+fn complete_refuses_a_state_without_a_verifier_as_security_check_even_beside_core_s_verifier() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let code = |fail: Fail| (fail.status(), fail.code());
+    let long = format!("{RFC_VERIFIER}A");
+    let bad = "dBjftJeZ4CVP+mB92K27uhbUJU1p1r/wW1gFWFOEjXk";
+    let mut past_the_end = sealed(ISSUER, RFC_VERIFIER);
+    let (prefix, rest) = past_the_end.split_at_mut(2);
+    let issuer_len = u16::try_from(rest.len() + 1).expect("short test state");
+    prefix.copy_from_slice(&issuer_len.to_be_bytes());
+    let states: [(&str, Vec<u8>); 7] = [
+        ("issuer only", ISSUER.as_bytes().to_vec()),
+        ("layout without a verifier", sealed(ISSUER, "")),
+        ("verifier cut short", sealed(ISSUER, &RFC_VERIFIER[..42])),
+        ("verifier too long", sealed(ISSUER, &long)),
+        ("verifier not base64url", sealed(ISSUER, bad)),
+        ("length prefix past the end", past_the_end),
+        ("empty", Vec::new()),
+    ];
+    for (what, state) in &states {
+        let bytes = complete_with_state(b"code=c", b"nonce-1", state);
+        assert_eq!(
+            code(run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail()),
+            (Status::REFUSED, auth::SECURITY_CHECK),
+            "{what}"
+        );
+        assert_eq!(split_state(state), None, "{what}");
+    }
+    // No STATE at all.
+    let stateless = input(&[
+        rec(auth::tag::L_CALLBACK_QUERY, b"code=c"),
+        rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        rec(auth::tag::L_NONCE, b"nonce-1"),
+    ]);
+    assert_eq!(
+        code(run_login(&host, &p, auth::LOGIN_COMPLETE, &stateless).unwrap_fail()),
+        (Status::REFUSED, auth::SECURITY_CHECK)
+    );
+    // None of them reached the token endpoint.
+    assert!(host.sent().is_empty());
+}
+
+#[test]
+fn complete_declines_a_login_the_provider_refused_and_an_id_token_that_does_not_verify() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let go = |query: &[u8]| {
+        run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(query, b"nonce-1", ISSUER),
+        )
+    };
+    // The provider sent the user back with an error, or the callback has no code: no token call is made.
+    assert_eq!(
+        go(b"error=access_denied").unwrap_fail().code(),
+        refused::R_DENIED
+    );
+    assert_eq!(go(b"state=x").unwrap_fail().code(), refused::R_INVALID);
+    assert_eq!(go(b"code=").unwrap_fail().code(), refused::R_INVALID);
+    assert!(host.sent().is_empty());
+    // invalid_grant (and invalid_client) at the token endpoint decline the login, they are not an outage.
+    for body in [
+        r#"{"error":"invalid_grant"}"#,
+        r#"{"error":"invalid_client"}"#,
+    ] {
+        host.answer(400, &[], body);
+        let fail = go(b"code=c").unwrap_fail();
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_DENIED),
+            "{body}"
+        );
+    }
+    // An id_token signed by no key of the provider is declined.
+    host.answer(200, &[], &token_answer(&id_token("", b"forged")));
+    assert_eq!(go(b"code=c").unwrap_fail().code(), refused::R_DENIED);
+    // One for another audience, too.
+    let wrong = jwt(
+        HEADER,
+        &claims_for_audience("api://elsewhere", r#","iat":1800000000,"nonce":"nonce-1""#),
+        GOOD_SIG,
+    );
+    host.answer(200, &[], &token_answer(&wrong));
+    assert_eq!(go(b"code=c").unwrap_fail().code(), refused::R_DENIED);
+}
+
+#[test]
+fn complete_classifies_callback_errors_without_exchanging_a_code() {
+    let p = provider(WIRED);
+    for (error, status, code) in [
+        ("server_error", Status::FAILED, failed::F_UPSTREAM),
+        (
+            "temporarily_unavailable",
+            Status::FAILED,
+            failed::F_UPSTREAM,
+        ),
+        ("access_denied", Status::REFUSED, refused::R_DENIED),
+        ("application_error", Status::REFUSED, refused::R_DENIED),
+    ] {
+        let host = Host::new();
+        let query = format!("error={error}");
+        let fail = run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(query.as_bytes(), b"nonce-1", ISSUER),
+        )
+        .unwrap_fail();
+        assert_eq!((fail.status(), fail.code()), (status, code), "{error}");
+        assert!(!fail.text().contains(error), "{error}");
+        assert!(host.sent().is_empty(), "{error}");
+        assert_eq!(
+            host.logs().iter().any(|line| line.contains(error)),
+            error != "application_error",
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn complete_refuses_repeated_or_undecodable_callback_parameters_without_an_exchange() {
+    let p = provider(WIRED);
+    for query in [
+        "error=&error=access_denied&code=abc",
+        "code=abc&error=access_denied&error=",
+        "code=first&code=second",
+        "code=abc&c%6Fde=abc",
+        "code=abc&code=%FF",
+        "code=abc&error=%FF",
+    ] {
+        let host = Host::new();
+        host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+        let fail = run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(query.as_bytes(), b"nonce-1", ISSUER),
+        )
+        .unwrap_fail();
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_INVALID),
+            "{query}"
+        );
+        assert!(host.sent().is_empty(), "{query}");
+    }
+}
+
+#[test]
+fn delay_seconds_do_not_need_a_readable_host_clock() {
+    assert_eq!(retry_after_at(b"15", None), Some(15));
+    assert_eq!(retry_after_at(b" \t15\t", None), Some(15));
+    assert_eq!(retry_after_at("\u{a0}15".as_bytes(), None), None);
+    assert_eq!(retry_after_at(b"Fri, 01 Jan 2027 00:00:00 GMT", None), None);
+}
+
+#[test]
+fn retry_after_accepts_http_dates_and_rejects_malformed_dates() {
+    // 1994-11-06 08:49:37 UTC.
+    let date_s = 784_111_777;
+    for date in [
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+    ] {
+        assert_eq!(
+            retry_after_at(date.as_bytes(), Some(date_s - 90)),
+            Some(90),
+            "{date}"
+        );
+        assert_eq!(
+            retry_after_at(date.as_bytes(), Some(date_s + 5)),
+            Some(0),
+            "{date}"
+        );
+    }
+    for date in [
+        "Thu, 31 Nov 1994 08:49:37 GMT",
+        "Mon, 29 Feb 2021 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 GMT trailing",
+    ] {
+        assert_eq!(
+            retry_after_at(date.as_bytes(), Some(date_s)),
+            None,
+            "{date}"
+        );
+    }
+}
+
+#[test]
+fn retry_after_rejects_a_missing_rfc850_separator() {
+    assert_eq!(
+        retry_after_at(b"Sunday, 06-Nov-94_08:49:37 GMT", Some(784_111_777)),
+        None
+    );
+}
+
+#[test]
+fn retry_after_places_an_rfc850_year_using_the_callers_clock() {
+    let start_of_2026 = 1_767_225_600;
+    let start_of_2076 = 3_345_062_400;
+    // One second before the 50-year boundary, "76" must refer to 1976.
+    assert_eq!(
+        retry_after_at(b"Thursday, 01-Jan-76 00:00:00 GMT", Some(start_of_2026 - 1)),
+        Some(0)
+    );
+    // At exactly 50 years ahead, "76" refers to 2076.
+    assert_eq!(
+        retry_after_at(b"Wednesday, 01-Jan-76 00:00:00 GMT", Some(start_of_2026)),
+        Some(start_of_2076 - start_of_2026)
+    );
+}
+
+#[test]
+fn retry_after_accepts_a_leap_second() {
+    assert_eq!(
+        retry_after_at(b"Sat, 31 Dec 2016 23:59:60 GMT", Some(1_483_228_799)),
+        Some(1)
+    );
+}
+
+#[test]
+fn retry_after_clamps_valid_pre_epoch_dates_to_zero() {
+    assert_eq!(
+        retry_after_at(b"Wed, 31 Dec 1969 23:59:59 GMT", Some(0)),
+        Some(0)
+    );
+}
+
+#[test]
+fn complete_reports_a_provider_outage_as_failed_with_its_retry_after() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let go = || {
+        run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(b"code=c", b"nonce-1", ISSUER),
+        )
+    };
+    let facts = |fail: &Fail| fail.facts().collect::<Vec<_>>();
+    host.answer(503, &[("retry-after", "120")], "busy");
+    let fail = go().unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UPSTREAM)
+    );
+    assert!(facts(&fail).contains(&(fact::FACT_RETRY_AFTER_S, 120)));
+    assert!(facts(&fail).contains(&(fact::FACT_BACKEND_STATUS, 503)));
+    // An error status with no recognised OAuth error is the provider not serving too.
+    host.answer(403, &[], "<html>blocked</html>");
+    let fail = go().unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UPSTREAM)
+    );
+    assert!(facts(&fail)
+        .iter()
+        .all(|(k, _)| *k != fact::FACT_RETRY_AFTER_S));
+    // Not reached at all.
+    host.unreachable(NeedErr::Unavailable);
+    assert_eq!(go().unwrap_fail().code(), failed::F_UNAVAILABLE);
+    host.unreachable(NeedErr::Timeout);
+    assert_eq!(go().unwrap_fail().code(), failed::F_TIMEOUT);
+    // A 200 that is not a token answer.
+    for body in [
+        "not json",
+        "[1]",
+        r#"{"access_token":"at"}"#,
+        r#"{"id_token":null}"#,
+        r#"{"id_token":7}"#,
+        r#"{"id_token":"unreadable"}"#,
+    ] {
+        host.answer(200, &[("retry-after", "25")], body);
+        let fail = go().unwrap_fail();
+        assert!(facts(&fail).contains(&(fact::FACT_RETRY_AFTER_S, 25)));
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_PROTOCOL),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_destination_the_guard_refuses_is_raised_once_as_the_declared_diagnostic() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let go = || {
+        run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(b"code=c", b"nonce-1", ISSUER),
+        )
+    };
+    host.unreachable(NeedErr::Denied);
+    host.unreachable(NeedErr::Denied);
+    for _ in 0..2 {
+        let fail = go().unwrap_fail();
+        assert_eq!(
+            (fail.status(), fail.code(), fail.error()),
+            (
+                Status::REFUSED,
+                refused::R_DENIED,
+                errors::DESTINATION_REFUSED
+            )
+        );
+    }
+    let lines: Vec<(u32, u16, String)> = host.logs.lock().unwrap().clone();
+    let raised: Vec<_> = lines
+        .iter()
+        .filter(|(_, n, _)| *n == errors::DESTINATION_REFUSED)
+        .collect();
+    assert_eq!(raised.len(), 1);
+    // It names the host and the role, never a path.
+    assert!(
+        raised[0].2.contains("idp.example.com")
+            && raised[0].2.contains("token")
+            && !raised[0].2.contains("/token")
+    );
+}
+
+#[test]
+fn an_unknown_key_at_login_is_retried_without_publishing_the_fetched_keys() {
+    let p = Provider::new(settings(WIRED));
+    p.hold_keys(
+        parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"old","n":"$modulus","e":"AQAB"}]}"#)
+            .unwrap()
+            .set,
+    );
+    let held = p.keys().unwrap();
+    let host = Host::new();
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    // The settings name no key-set URL, so the refetch first asks discovery where the keys are.
+    host.answer(200, &[], DISCOVERY);
+    host.answer(200, &[], JWKS);
+    let reply = run_login(
+        &host,
+        &p,
+        auth::LOGIN_COMPLETE,
+        &complete_input(b"code=c", b"nonce-1", ISSUER),
+    )
+    .unwrap();
+    assert_eq!(texts(&reply, tag::ID_SUBJECT).len(), 1);
+    let urls: Vec<String> = host.sent().into_iter().map(|s| s.url).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://idp.example.com/token",
+            "https://idp.example.com/.well-known/openid-configuration",
+            "https://idp.example.com/keys",
+        ]
+    );
+    assert!(Arc::ptr_eq(&p.keys().unwrap(), &held));
+}
+
+fn plugin(extra: &str) -> Oidc {
+    let text = format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"{extra}}}"#);
+    Oidc::over(migrate::settle(text.as_bytes()).unwrap())
+}
+
+fn keyed_plugin(extra: &str) -> Oidc {
+    plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{extra}{WIRED}"#
+    ))
+}
+
+fn held_verdict(oidc: &Oidc) -> Verdict {
+    let held = oidc.provider.keys();
+    judge(
+        &Host::new(),
+        held.as_deref(),
+        &bearer(),
+        &good_token(""),
+        NOW,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_configured_role_claim_becomes_identity_groups() {
+    let oidc = plugin(r#","role_claim":"roles""#);
+    let token = good_token(r#","roles":["admin"],"groups":["other"]"#);
+    let Verdict::Identity(identity) =
+        judge(&Host::new(), Some(&keys()), &oidc.verifier, &token, NOW).unwrap()
+    else {
+        panic!("expected an identity");
+    };
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
+    verdict_answer(&mut reply, &identity).unwrap();
+    assert_eq!(texts(&reply, tag::ID_GROUP), ["admin"]);
+}
+
+#[test]
+fn a_browser_client_setting_leaves_the_bearer_audience_in_effect() {
+    let oidc = plugin(&format!(r#","client_id":"{BROWSER_CLIENT_ID}""#));
+    let host = Host::new();
+    let keys = keys();
+    let api_token = good_token("");
+    let browser_token = jwt(
+        HEADER,
+        &claims_for_audience(BROWSER_CLIENT_ID, ""),
+        GOOD_SIG,
+    );
+    assert!(matches!(
+        judge(&host, Some(&keys), &oidc.verifier, &api_token, NOW).unwrap(),
+        Verdict::Identity(_)
+    ));
+    assert_eq!(
+        rejected_code(judge(
+            &host,
+            Some(&keys),
+            &oidc.verifier,
+            &browser_token,
+            NOW
+        )),
+        Deny::BadCredential
+    );
+}
+
+#[test]
+fn key_fetch_negotiates_a_jwk_set_and_discovery_negotiates_json() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    let sent = host.sent();
+    assert_eq!(sent[0].accept, b"application/json");
+    assert_eq!(
+        sent[1].accept,
+        b"application/jwk-set+json, application/json"
+    );
+}
+
+#[test]
+fn warming_with_a_configured_key_url_survives_an_unreachable_provider() {
+    let oidc = keyed_plugin("");
+    let host = Host::new();
+    host.unreachable(NeedErr::Unavailable);
+    block_on(oidc.warm(&host))
+        .expect("a key set that cannot be fetched at boot is an outage, not a refusal");
+    assert!(oidc.provider.keys().is_none());
+    assert!(host
+        .logs()
+        .iter()
+        .any(|l| l.contains("key set could not be fetched")));
+}
+
+#[test]
+fn warming_with_no_key_url_needs_the_discovery_document() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.unreachable(NeedErr::Unavailable);
+    let fail = block_on(oidc.warm(&host)).expect_err("nothing could ever verify");
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(
+        sent.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
+        [
+            "https://idp.example.com/.well-known/openid-configuration",
+            "https://idp.example.com/keys",
+        ]
+    );
+    assert!(sent
+        .iter()
+        .all(|s| s.method == "GET" && s.egress == egress::OPERATOR_INFRASTRUCTURE && s.trust == 0));
+}
+
+#[test]
+fn warming_requires_discovery_to_supply_an_unconfigured_key_url() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], SPARSE_DISCOVERY);
+    let fail = block_on(oidc.warm(&host)).unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_PROTOCOL)
+    );
+    assert!(oidc.provider.discovered().is_none());
+    assert!(oidc.provider.keys().is_none());
+}
+
+#[test]
+fn warming_accepts_sparse_discovery_with_a_configured_key_url() {
+    let oidc = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
+    let host = Host::new();
+    host.answer(200, &[], JWKS)
+        .answer(200, &[], SPARSE_DISCOVERY);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(oidc.provider.discovered().unwrap().jwks_uri.is_none());
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+}
+
+#[test]
+fn a_bad_login_endpoint_in_discovery_still_boots_and_no_login_is_sent_there() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(
+        200,
+        &[],
+        r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"http://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#,
+    )
+    .answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let found = oidc
+        .provider
+        .discovered()
+        .expect("the document is published");
+    assert!(found.authorization_endpoint.is_none());
+    assert!(host
+        .logs()
+        .iter()
+        .any(|l| l.contains("login endpoint is ignored") && !l.contains("http://")));
+    let declined =
+        run_login(&host, &oidc.provider, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (declined.status(), declined.code()),
+        (Status::REFUSED, refused::R_DENIED)
+    );
+}
+
+#[test]
+fn missing_provider_metadata_is_an_outage_with_status_and_retry_after() {
+    let host = Host::new();
+    host.answer(404, &[("retry-after", "30")], "Not Found");
+    let discovery = block_on(plugin("").warm(&host)).unwrap_fail();
+
+    let oidc = keyed_plugin("");
+    host.answer(404, &[("retry-after", "60")], "Not Found");
+    let jwks = block_on(oidc.refreshed(&host)).unwrap_fail();
+
+    for (fail, retry_after) in [(discovery, 30), (jwks, 60)] {
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        let facts = fail.facts().collect::<Vec<_>>();
+        assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, 404)));
+        assert!(facts.contains(&(fact::FACT_RETRY_AFTER_S, retry_after)));
+    }
+}
+
+#[test]
+fn a_redirect_from_discovery_or_the_key_set_is_a_failure_and_no_hop_is_followed() {
+    let host = Host::new();
+    host.answer(
+        302,
+        &[("location", "http://169.254.169.254/latest/meta-data/")],
+        "",
+    );
+    let discovery = block_on(plugin("").warm(&host)).unwrap_fail();
+
+    let oidc = keyed_plugin("");
+    host.answer(307, &[("location", "https://127.0.0.1/keys")], "");
+    let jwks = block_on(oidc.refreshed(&host)).unwrap_fail();
+
+    for (fail, status) in [(discovery, 302), (jwks, 307)] {
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        let facts = fail.facts().collect::<Vec<_>>();
+        assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, status)));
+    }
+    assert_eq!(
+        host.sent().len(),
+        2,
+        "one request per fetch: a redirect's target is never dialled"
+    );
+}
+
+#[test]
+fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
+    // OPEN_WEB rejects added trust anchors; operator-CA fetches use OPERATOR_INFRASTRUCTURE on written origins and DEFAULT off-origin.
+    let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent
+        .iter()
+        .all(|s| s.method == "GET" && s.egress == egress::OPERATOR_INFRASTRUCTURE && s.trust == 7));
+    let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
+    let host = Host::new();
+    host.answer(200, &[], OFF_ORIGIN_DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    let sent = host.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        (sent[1].url.as_str(), sent[1].egress, sent[1].trust),
+        (OFF_ORIGIN_JWKS, egress::DEFAULT, 7)
+    );
+    let with_ca = migrate::settle(
+        format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","ca_cert_pem":{{"$trust":7}}}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(with_ca.config.issuer_egress(), egress::DEFAULT);
+    let without =
+        migrate::settle(format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"}}"#).as_bytes())
+            .unwrap();
+    assert_eq!(without.config.issuer_egress(), egress::OPEN_WEB);
+}
+
+#[test]
+fn a_discovered_public_key_set_on_another_host_is_fetched_under_the_ordinary_rules() {
+    let oidc = plugin("");
+    let host = Host {
+        guard: Some(oidc.provider.config().operator_fetches()),
+        ..Host::new()
+    };
+    host.answer(200, &[], OFF_ORIGIN_DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(
+        sent.iter()
+            .map(|s| (s.url.as_str(), s.egress))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "https://idp.example.com/.well-known/openid-configuration",
+                egress::OPERATOR_INFRASTRUCTURE
+            ),
+            (OFF_ORIGIN_JWKS, egress::OPEN_WEB),
+        ]
+    );
+    assert_eq!(
+        oidc.provider
+            .config()
+            .egress_for(OFF_ORIGIN_JWKS, egress::OPEN_WEB),
+        egress::OPEN_WEB
+    );
+}
+
+#[test]
+fn a_private_key_set_is_reached_only_at_an_origin_the_operator_wrote() {
+    const PRIVATE_DISCOVERY: &str =
+        r#"{"issuer":"https://idp.example.com","jwks_uri":"https://10.0.0.7:8443/keys"}"#;
+    let oidc = plugin("");
+    let host = Host {
+        guard: Some(oidc.provider.config().operator_fetches()),
+        ..Host::new()
+    };
+    host.answer(200, &[], PRIVATE_DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(oidc.provider.keys().is_none(), "refused: no key set held");
+    let sent = host.sent();
+    assert_eq!(
+        (sent[1].url.as_str(), sent[1].egress),
+        ("https://10.0.0.7:8443/keys", egress::OPEN_WEB)
+    );
+    assert!(host.logs().iter().any(|line| line.contains(
+        "the key-set endpoint at host 10.0.0.7 was refused by the host's destination guard"
+    )));
+
+    let oidc = plugin(r#","jwks_url":"https://10.0.0.7:8443/keys""#);
+    let declared = oidc.provider.config().operator_fetches();
+    assert!(declared
+        .iter()
+        .any(|url| url == "https://10.0.0.7:8443/keys"));
+    let host = Host {
+        guard: Some(declared),
+        ..Host::new()
+    };
+    host.answer(200, &[], JWKS);
+    host.answer(200, &[], SPARSE_DISCOVERY);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(
+        (sent[0].url.as_str(), sent[0].egress),
+        (
+            "https://10.0.0.7:8443/keys",
+            egress::OPERATOR_INFRASTRUCTURE
+        )
+    );
+}
+
+#[test]
+fn a_discovery_document_naming_another_issuer_refuses_the_boot() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(
+        200,
+        &[],
+        r#"{"issuer":"https://evil.example.com","jwks_uri":"https://evil.example.com/keys"}"#,
+    );
+    let fail = block_on(oidc.warm(&host)).expect_err("a poisoned document");
+    assert_eq!(fail.code(), failed::F_PROTOCOL);
+    assert!(oidc.provider.discovered().is_none() && host.sent().len() == 1);
+}
+
+#[test]
+fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_held_set_on_failure() {
+    let oidc = keyed_plugin(r#","jwks_ttl_secs":900"#);
+    oidc.provider.hold_keys(
+        parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"old","n":"$modulus","e":"AQAB"}]}"#)
+            .unwrap()
+            .set,
+    );
+    let host = Host::new();
+    host.answer(200, &[], JWKS);
+    // The next refresh (F_NEXT_REFRESH_S) is the configured key-set lifetime.
+    assert_eq!(block_on(oidc.refreshed(&host)).unwrap(), 900);
+    let assert_k1_held = || {
+        let keys = oidc.provider.keys().expect("the key set is held");
+        let [key] = keys.keys.as_slice() else {
+            panic!("expected exactly one key");
+        };
+        assert_eq!(key.kid.as_deref(), Some("k1"));
+    };
+    assert_k1_held();
+    // A provider that is down leaves the keys it has, and the refresh fails for core to window.
+    host.answer(503, &[("retry-after", "30")], "");
+    let fail = block_on(oidc.refreshed(&host)).unwrap_fail();
+    assert_eq!(fail.code(), failed::F_UPSTREAM);
+    assert_k1_held();
+    let held = oidc.provider.keys().unwrap();
+    for body in [r#"{"keys":["junk"]}"#, MALFORMED_JWKS] {
+        host.answer(200, &[], body);
+        assert_eq!(
+            block_on(oidc.refreshed(&host)).unwrap_fail().code(),
+            failed::F_PROTOCOL
+        );
+        assert!(Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held));
+    }
+}
+
+#[test]
+fn a_named_unsupported_curve_can_replace_the_held_signing_keys() {
+    let oidc = keyed_plugin("");
+    oidc.provider.hold_keys(keys());
+    let host = Host::new();
+    let coordinate = b64(&[1; 48]);
+    host.answer(
+        200,
+        &[],
+        &format!(
+            r#"{{"keys":[{{"kty":"EC","kid":"other","crv":"P-384","x":"{coordinate}","y":"{coordinate}"}}]}}"#
+        ),
+    );
+    block_on(oidc.refreshed(&host)).unwrap();
+    let held = oidc.provider.keys().unwrap();
+    assert_eq!(held.keys.len(), 1);
+    assert_eq!(held.keys[0].crv.as_deref(), Some("P-384"));
+}
+
+#[test]
+fn refresh_commits_a_new_discovered_key_source_only_with_its_keys() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    let held_discovery = oidc.provider.discovered().unwrap();
+    let held_keys = oidc.provider.keys().unwrap();
+
+    // Known /keys fails, discovery points to /current-keys, and fetching /current-keys fails.
+    host.unreachable(NeedErr::Unavailable)
+        .answer(200, &[], UPDATED_DISCOVERY)
+        .unreachable(NeedErr::Unavailable);
+    assert_eq!(
+        block_on(oidc.refreshed(&host)).unwrap_fail().code(),
+        failed::F_UNAVAILABLE
+    );
+    assert_eq!(
+        host.sent().last().unwrap().url,
+        "https://idp.example.com/current-keys"
+    );
+    assert!(Arc::ptr_eq(
+        &oidc.provider.discovered().unwrap(),
+        &held_discovery
+    ));
+    assert!(Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held_keys));
+
+    host.unreachable(NeedErr::Unavailable)
+        .answer(200, &[], UPDATED_DISCOVERY)
+        .answer(200, &[], JWKS);
+    block_on(oidc.refreshed(&host)).unwrap();
+    assert_eq!(
+        oidc.provider.discovered().unwrap().jwks_uri.as_deref(),
+        Some("https://idp.example.com/current-keys")
+    );
+    assert!(!Arc::ptr_eq(&oidc.provider.keys().unwrap(), &held_keys));
+}
+
+#[test]
+fn an_overtaken_refresh_does_not_replace_the_rotated_keys() {
+    let rotated = r#"{"keys":[{"kty":"RSA","kid":"rotated","n":"$modulus","e":"AQAB"}]}"#
+        .replace("$modulus", test_modulus!());
+    // Case 1: slow refresh fetches the unchanged key source while another refresh moves it.
+    {
+        let oidc = plugin("");
+        let host = Host::new();
+        host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+        block_on(oidc.warm(&host)).unwrap();
+
+        let slow = Host {
+            pause_calls: true,
+            ..Host::new()
+        };
+        slow.answer(200, &[], JWKS).answer(200, &[], DISCOVERY);
+        let mut overtaken = std::pin::pin!(oidc.provider.refresh(&slow));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(overtaken.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(slow.sent().len(), 1, "suspended on its key fetch");
+
+        host.unreachable(NeedErr::Unavailable)
+            .answer(200, &[], UPDATED_DISCOVERY)
+            .answer(200, &[], &rotated);
+        block_on(oidc.provider.refresh(&host)).unwrap();
+        block_on(overtaken).unwrap();
+
+        assert_eq!(
+            oidc.provider.discovered().unwrap().jwks_uri.as_deref(),
+            Some("https://idp.example.com/current-keys"),
+        );
+        let held = oidc.provider.keys().unwrap();
+        assert_eq!(held.keys.len(), 1);
+        assert_eq!(held.keys[0].kid.as_deref(), Some("rotated"));
+    }
+
+    // Case 2: slow refresh moves to an older key source while another refresh moves to current.
+    {
+        let slow_discovery = DISCOVERY.replace("/keys", "/older-keys");
+        let oidc = plugin("");
+        let host = Host::new();
+        host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+        block_on(oidc.warm(&host)).unwrap();
+
+        let slow = Host {
+            pause_calls: true,
+            ..Host::new()
+        };
+        slow.unreachable(NeedErr::Unavailable)
+            .answer(200, &[], &slow_discovery)
+            .answer(200, &[], JWKS);
+        let mut overtaken = std::pin::pin!(oidc.provider.refresh(&slow));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..3 {
+            assert!(overtaken.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(slow.sent().len(), 3, "suspended on its moved key fetch");
+
+        host.unreachable(NeedErr::Unavailable)
+            .answer(200, &[], UPDATED_DISCOVERY)
+            .answer(200, &[], &rotated);
+        block_on(oidc.provider.refresh(&host)).unwrap();
+        block_on(overtaken).unwrap();
+
+        assert_eq!(
+            oidc.provider.discovered().unwrap().jwks_uri.as_deref(),
+            Some("https://idp.example.com/current-keys"),
+        );
+        let held = oidc.provider.keys().unwrap();
+        assert_eq!(held.keys.len(), 1);
+        assert_eq!(held.keys[0].kid.as_deref(), Some("rotated"));
+    }
+}
+
+#[test]
+fn a_pending_login_key_retry_releases_its_replaced_snapshot() {
+    let p = provider(r#","jwks_url":"https://idp.example.com/keys""#);
+    let checked = p.keys().unwrap();
+    let retired = Arc::downgrade(&checked);
+    let host = Host {
+        pause_calls: true,
+        ..Host::new()
+    };
+    host.answer(200, &[], JWKS);
+    let mut lookup = std::pin::pin!(p.login_keys(&host, Some(checked)));
+    assert!(lookup
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    p.hold_keys(JwkSet::default());
+    assert!(retired.upgrade().is_none());
+    assert!(block_on(lookup).unwrap().unwrap().keys.is_empty());
+}
+
+#[test]
+fn overlapping_cold_discoveries_keep_and_return_the_installed_endpoints() {
+    let p = Provider::new(settings(""));
+    let first = Host {
+        pause_calls: true,
+        ..Host::new()
+    };
+    first.answer(200, &[], DISCOVERY);
+    let mut lookup = std::pin::pin!(p.token_endpoint(&first));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(lookup.as_mut().poll(&mut cx).is_pending());
+
+    let winner = Host::new();
+    winner.answer(200, &[], &DISCOVERY.replace("/token", "/current-token"));
+    let endpoint = block_on(p.token_endpoint(&winner)).unwrap();
+    assert_eq!(
+        endpoint.as_deref(),
+        Some("https://idp.example.com/current-token")
+    );
+    assert_eq!(block_on(lookup).unwrap(), endpoint);
+    assert_eq!(p.discovered().unwrap().token_endpoint, endpoint);
+}
+
+mod custody;
+
+mod rc1_promises;
+
+mod boundaries;
+mod claims_json_contract;
+mod credential_json_contract;
+
+type VerdictFacts = (Vec<(u32, u64)>, Vec<(u32, String)>);
+
+fn verdict_facts(reply: &busbar_plugin_sdk::records::Reply) -> VerdictFacts {
+    let (mut facts, mut texts) = (Vec::new(), Vec::new());
+    for rec in Records::new(reply.as_bytes()).filter_map(Result::ok) {
+        if rec.tag == tag::FACT {
+            let f: busbar_plugin_sdk::records::FactRec = rec.pod().expect("a FACT");
+            facts.push((f.key, f.value));
+        } else if rec.tag == tag::FACT_TEXT {
+            let (head, text): (busbar_plugin_sdk::records::FactTextRec, &[u8]) =
+                rec.pod_tail().expect("a FACT_TEXT");
+            texts.push((head.key, String::from_utf8_lossy(text).into_owned()));
+        }
+    }
+    (facts, texts)
+}
+
+fn answered_for(aud: &str) -> busbar_plugin_sdk::records::Reply {
+    let identity = bearer()
+        .validate(
+            &value(&format!(
+                r#"{{"iss":"{ISSUER}","aud":{aud},"sub":"s","exp":1900000000}}"#
+            )),
+            1,
+        )
+        .expect("a valid bearer");
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
+    verdict_answer(&mut reply, &identity).expect("the answer fits");
+    reply
+}
+
+#[test]
+fn a_verified_bearer_states_its_standing_and_its_one_audience_as_verdict_facts() {
+    for aud in [r#""api://busbar""#, r#"["api://busbar"]"#] {
+        let (facts, texts) = verdict_facts(&answered_for(aud));
+        assert!(
+            facts.contains(&(
+                auth::VF_LIVE_UNTIL,
+                1_900_000_000 + crate::claims::CLOCK_SKEW_SECS as u64
+            )),
+            "VF_LIVE_UNTIL is the token's exp plus clock skew ({aud})"
+        );
+        assert!(facts.contains(&(auth::F_EXPIRES_AT_S, 1_900_000_000)));
+        assert_eq!(
+            texts,
+            [(auth::VF_AUDIENCE, AUDIENCE.to_owned())],
+            "VF_AUDIENCE is the one audience the token is bound to ({aud})"
+        );
+        assert!(
+            !facts.iter().any(|(key, _)| *key == auth::VF_BOUND),
+            "no sender-constraint proof was verified, so VF_BOUND is never stated"
+        );
+    }
+}
+
+#[test]
+fn a_bearer_naming_several_audiences_states_none() {
+    let (facts, texts) = verdict_facts(&answered_for(r#"["other","api://busbar"]"#));
+    assert!(
+        texts.iter().all(|(key, _)| *key != auth::VF_AUDIENCE),
+        "the plugin does not know which audience the route wants"
+    );
+    assert!(facts.contains(&(
+        auth::VF_LIVE_UNTIL,
+        1_900_000_000 + crate::claims::CLOCK_SKEW_SECS as u64
+    )));
+    assert!(!facts.iter().any(|(key, _)| *key == auth::VF_BOUND));
+}
+
+#[test]
+fn the_identity_names_its_one_audience_only_for_a_single_audience_token() {
+    let aud = |v: &str| {
+        value(&format!(
+            r#"{{"iss":"{ISSUER}","aud":{v},"sub":"s","exp":1900000000}}"#
+        ))
+    };
+    let one = bearer().validate(&aud(r#""api://busbar""#), 1).unwrap();
+    assert_eq!(one.audience.as_deref(), Some(AUDIENCE));
+    let listed_one = bearer().validate(&aud(r#"["api://busbar"]"#), 1).unwrap();
+    assert_eq!(listed_one.audience.as_deref(), Some(AUDIENCE));
+    let several = bearer()
+        .validate(&aud(r#"["other","api://busbar"]"#), 1)
+        .unwrap();
+    assert_eq!(several.audience, None);
+}
+
+fn assert_presented(lines: &[(&str, &str)], expected: crate::Presented<'_>) {
+    let headers = lines.iter().map(|&(name, value)| Header {
+        name,
+        value: value.as_bytes(),
+    });
+    assert_eq!(crate::presented(headers), expected, "{lines:?}");
+}
+
+#[test]
+fn header_text_is_visible_ascii_space_or_tab_and_nothing_else() {
+    assert_eq!(crate::header_text(b""), Some(""));
+    assert_eq!(crate::header_text(b"Bearer abc"), Some("Bearer abc"));
+    assert_eq!(crate::header_text(b"a\tb ~"), Some("a\tb ~"));
+    for bad in [
+        &b"Bearer \x7f"[..],
+        b"Bearer \x1f",
+        b"Bearer a\r\nb",
+        b"Bearer a\n",
+        b"Bearer \xc3\xa9",
+        b"Bearer \xff",
+        b"Bearer \x00",
+    ] {
+        assert_eq!(crate::header_text(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn the_bearer_scheme_is_case_insensitive_and_its_token_follows_one_or_more_spaces() {
+    for text in [
+        "Bearer abc",
+        "bearer abc",
+        "BEARER abc",
+        "bEaReR abc",
+        "Bearer    abc",
+    ] {
+        assert_eq!(crate::bearer_of_text(text), Some("abc"), "{text}");
+    }
+    // Every byte after the separator is the token.
+    assert_eq!(crate::bearer_of_text("Bearer abc def"), Some("abc def"));
+    assert_eq!(crate::bearer_of_text("Bearer  a.b.c "), Some("a.b.c "));
+    for text in [
+        "",
+        "Bearer",
+        "Bearer ",
+        "Bearer     ",
+        "Bearer\tabc",
+        "Bearerabc",
+        "Basic abc",
+        "Bearers abc",
+        " Bearer abc",
+        "abc",
+    ] {
+        assert_eq!(crate::bearer_of_text(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn the_request_presents_one_bearer_none_or_several() {
+    use crate::Presented;
+    assert_presented(&[], Presented::None);
+    assert_presented(&[("authorization", "Bearer abc")], Presented::Token("abc"));
+    assert_presented(&[("authorization", "bearer abc")], Presented::Token("abc"));
+    assert_presented(
+        &[("authorization", "Bearer    abc")],
+        Presented::Token("abc"),
+    );
+    assert_presented(&[("Authorization", "Bearer abc")], Presented::Token("abc"));
+    // No token, another scheme, another line, or a byte that is not header text: not a Bearer.
+    assert_presented(&[("authorization", "Bearer ")], Presented::None);
+    assert_presented(&[("authorization", "Bearer")], Presented::None);
+    assert_presented(&[("authorization", "Basic dXNlcjpwYXNz")], Presented::None);
+    assert_presented(&[("x-authorization", "Bearer abc")], Presented::None);
+    assert_presented(&[("authorization", "Bearer a\u{1}b")], Presented::None);
+    assert_presented(&[("authorization", "Bearer a\u{7f}")], Presented::None);
+    assert_presented(&[("authorization", "Bearer \u{e9}")], Presented::None);
+    // Two Bearer lines cannot say which is meant, whatever their text or name case.
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("authorization", "Bearer def"),
+        ],
+        Presented::Several,
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("Authorization", "bearer abc"),
+        ],
+        Presented::Several,
+    );
+    // A second Bearer line counts even when its token is not header text or is empty.
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("authorization", "Bearer \u{e9}"),
+        ],
+        Presented::Several,
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer a\u{1}b"),
+            ("authorization", "Bearer abc"),
+        ],
+        Presented::Several,
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer "),
+            ("authorization", "Bearer abc"),
+        ],
+        Presented::Several,
+    );
+    // One Bearer beside another scheme, in either order, is that Bearer.
+    assert_presented(
+        &[
+            ("authorization", "Basic dXNlcjpwYXNz"),
+            ("authorization", "Bearer abc"),
+        ],
+        Presented::Token("abc"),
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("authorization", "Basic dXNlcjpwYXNz"),
+        ],
+        Presented::Token("abc"),
+    );
+}
+
+#[test]
+fn only_a_400_or_401_carrying_an_oauth_error_declines_the_login_every_other_answer_is_an_outage() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let go = || {
+        run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(b"code=c", b"nonce-1", ISSUER),
+        )
+    };
+    let declined = (Status::REFUSED, refused::R_DENIED);
+    let outage = (Status::FAILED, failed::F_UPSTREAM);
+    for (status, body, expected) in [
+        (400, r#"{"error":"invalid_grant"}"#, declined),
+        (400, r#"{"error":"invalid_request"}"#, declined),
+        (401, r#"{"error":"invalid_client"}"#, declined),
+        (401, r#"{"error":"unauthorized_client"}"#, declined),
+        (500, r#"{"error":"invalid_grant"}"#, outage),
+        (503, r#"{"error":"invalid_grant"}"#, outage),
+        (429, r#"{"error":"invalid_grant"}"#, outage),
+        (403, r#"{"error":"invalid_client"}"#, outage),
+        (400, r#"{"error":"not_a_real_code"}"#, outage),
+        (401, r#"{"error":"not_a_real_code"}"#, outage),
+        (400, r#"{"error":7}"#, outage),
+        (400, "not json", outage),
+    ] {
+        host.answer(status, &[], body);
+        let fail = go().unwrap_fail();
+        assert_eq!((fail.status(), fail.code()), expected, "{status} {body}");
+        if expected == outage {
+            assert!(
+                fail.facts()
+                    .any(|f| f == (fact::FACT_BACKEND_STATUS, u64::from(status))),
+                "{status} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_client_secret_sends_no_client_secret_pair() {
+    let p = provider(&format!(r#","client_secret":{{"$secret":5}}{WIRED}"#));
+    let mut host = Host::new();
+    host.secret = Some(Vec::new());
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    run_login(
+        &host,
+        &p,
+        auth::LOGIN_COMPLETE,
+        &complete_input(b"code=c", b"nonce-1", ISSUER),
+    )
+    .unwrap();
+    let body = String::from_utf8(host.sent()[0].body.clone()).unwrap();
+    assert!(!body.contains("client_secret"), "{body}");
+    assert!(body.contains("code_verifier="), "{body}");
+}
+
+#[test]
+fn settings_with_every_key_and_a_retired_one_settle_to_an_equal_canonical_config() {
+    let bag = r#"{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","role_claim":"roles","jwks_ttl_secs":900,"ca_cert_pem":{"$trust":1},"client_id":"browser-client","scopes":["profile","email"],"authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token","client_secret":{"$secret":2},"jwks_min_refetch_secs":60}"#;
+    let settled = migrate::settle(bag.as_bytes()).unwrap();
+    assert_eq!(settled.notes.len(), 1);
+    let expected = Config {
+        issuer: ISSUER.to_owned(),
+        audience: AUDIENCE.to_owned(),
+        jwks_url: Some("https://idp.example.com/keys".to_owned()),
+        role_claim: Some("roles".to_owned()),
+        subject_claim: None,
+        jwks_ttl_secs: Some(900),
+        trust: Some(1),
+        client_id: Some(BROWSER_CLIENT_ID.to_owned()),
+        scopes: vec!["profile".to_owned(), "email".to_owned()],
+        authorization_endpoint: Some("https://idp.example.com/authorize".to_owned()),
+        token_endpoint: Some("https://idp.example.com/token".to_owned()),
+        client_secret: Some(2),
+    };
+    assert_eq!(settled.config, expected);
+    let canonical = settled.canonical.expect("converted");
+    assert!(!canonical.contains("jwks_min_refetch_secs"));
+    let again = migrate::settle(canonical.as_bytes()).unwrap();
+    assert_eq!(again.config, expected);
+    assert!(again.canonical.is_none() && again.notes.is_empty());
+}
+
+#[test]
+fn the_jwks_lifetime_defaults_to_an_hour_and_is_at_least_one_second() {
+    assert_eq!(settings("").jwks_ttl_secs(), 3_600);
+    assert_eq!(settings(r#","jwks_ttl_secs":0"#).jwks_ttl_secs(), 1);
+    assert_eq!(settings(r#","jwks_ttl_secs":1"#).jwks_ttl_secs(), 1);
+    assert_eq!(settings(r#","jwks_ttl_secs":900"#).jwks_ttl_secs(), 900);
+}
+
+fn ec_key_set(kid: &str, crv: &str, coordinate: &[u8]) -> JwkSet {
+    let c = b64(coordinate);
+    JwkSet::parse(
+        format!(r#"{{"keys":[{{"kty":"EC","kid":"{kid}","crv":"{crv}","x":"{c}","y":"{c}"}}]}}"#)
+            .as_bytes(),
+    )
+    .expect("test JWKS")
+    .set
+}
+
+fn rejection_why(verdict: Result<Verdict, Fail>) -> String {
+    match verdict.expect("a verdict") {
+        Verdict::Rejected { why, .. } => why.to_string(),
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_es256_token_reaches_the_host_as_es256_over_the_uncompressed_point() {
+    let host = Host::new();
+    let token = jwt(r#"{"alg":"ES256","kid":"e"}"#, &claims(""), GOOD_SIG);
+    let set = ec_key_set("e", "P-256", &[1; 32]);
+    let verdict = judge(&host, Some(&set), &bearer(), &token, NOW).unwrap();
+    assert!(matches!(verdict, Verdict::Identity(_)), "{verdict:?}");
+    let mut point = vec![0x04];
+    point.extend_from_slice(&[1; 32]);
+    point.extend_from_slice(&[1; 32]);
+    assert_eq!(point.len(), 65);
+    assert_eq!(host.checks(), [(Sig::Es256, SeenKey::EcPoint(point))]);
+    // An RS256 token goes to the host as RS256 over the key's modulus and exponent.
+    let host = Host::new();
+    judge(&host, Some(&keys()), &bearer(), &good_token(""), NOW).unwrap();
+    assert_eq!(
+        host.checks(),
+        [(
+            Sig::Rs256,
+            SeenKey::Rsa {
+                n: URL_SAFE_NO_PAD.decode(test_modulus!()).unwrap(),
+                e: vec![1, 0, 1],
+            }
+        )]
+    );
+}
+
+#[test]
+fn a_key_of_the_wrong_type_or_curve_is_refused_before_any_host_call() {
+    let p384 = ec_key_set("p", "P-384", &[1; 48]);
+    for (header, set, why) in [
+        (
+            r#"{"alg":"RS256","kid":"e"}"#,
+            ec_key_set("e", "P-256", &[1; 32]),
+            Why::Kty,
+        ),
+        (r#"{"alg":"ES256","kid":"k1"}"#, keys(), Why::Kty),
+        (r#"{"alg":"ES256","kid":"p"}"#, p384, Why::Curve),
+    ] {
+        let host = Host::new();
+        let token = jwt(header, &claims(""), GOOD_SIG);
+        let verdict = judge(&host, Some(&set), &bearer(), &token, NOW);
+        let words = rejection_why(verdict);
+        assert!(words.contains(why.words()), "{header}: {words}");
+        assert!(host.checks().is_empty(), "{header}");
+    }
+}
+
+fn rollover_modulus() -> String {
+    format!(
+        "{}Q",
+        test_modulus!()
+            .strip_suffix('w')
+            .expect("the fixture modulus ends in w")
+    )
+}
+
+#[test]
+fn keys_sharing_a_kid_are_each_tried_in_order_until_one_verifies() {
+    let first = test_modulus!();
+    let second = rollover_modulus();
+    let (n1, n2) = (
+        URL_SAFE_NO_PAD.decode(first).unwrap(),
+        URL_SAFE_NO_PAD.decode(&second).unwrap(),
+    );
+    assert_ne!(n1, n2);
+    let set = |a: &str, b: &str| {
+        JwkSet::parse(
+            format!(
+                r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"{a}","e":"AQAB"}},{{"kty":"RSA","kid":"k1","n":"{b}","e":"AQAB"}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("test JWKS")
+        .set
+    };
+    let asked = |n: &[u8]| {
+        (
+            Sig::Rs256,
+            SeenKey::Rsa {
+                n: n.to_vec(),
+                e: vec![1, 0, 1],
+            },
+        )
+    };
+    let token = good_token("");
+    // The host rejects the first key and accepts the second: the token verifies, both keys asked in order.
+    let host = Host {
+        only_rsa_n: Some(n2.clone()),
+        ..Host::new()
+    };
+    let verdict = judge(&host, Some(&set(first, &second)), &bearer(), &token, NOW).unwrap();
+    assert!(matches!(verdict, Verdict::Identity(_)), "{verdict:?}");
+    assert_eq!(host.checks(), [asked(&n1), asked(&n2)]);
+    // The accepting key first: nothing more is asked.
+    let host = Host {
+        only_rsa_n: Some(n2.clone()),
+        ..Host::new()
+    };
+    let verdict = judge(&host, Some(&set(&second, first)), &bearer(), &token, NOW).unwrap();
+    assert!(matches!(verdict, Verdict::Identity(_)), "{verdict:?}");
+    assert_eq!(host.checks(), [asked(&n2)]);
+    // No key verifies: every key was asked, and the token is a bad credential.
+    let host = Host {
+        only_rsa_n: Some(vec![1]),
+        ..Host::new()
+    };
+    let verdict = judge(&host, Some(&set(first, &second)), &bearer(), &token, NOW);
+    assert_eq!(rejected_code(verdict), Deny::BadCredential);
+    assert_eq!(host.checks(), [asked(&n1), asked(&n2)]);
+}
+
+#[test]
+fn a_plaintext_authorization_endpoint_is_accepted_for_loopback_hosts_only() {
+    let cfg = settings("");
+    let discovery = |host: &str| {
+        format!(r#"{{"issuer":"{ISSUER}","authorization_endpoint":"http://{host}/a"}}"#)
+    };
+    for host in [
+        "localhost",
+        "LOCALHOST",
+        "a.localhost",
+        "localhost.",
+        "localhost:8080",
+        "[::1]",
+        "127.0.0.1",
+        "127.1.2.3",
+    ] {
+        let (found, notes) = parse_discovery(discovery(host).as_bytes(), &cfg).unwrap();
+        assert!(
+            found.authorization_endpoint.is_some() && notes.is_empty(),
+            "{host}"
+        );
+    }
+    for host in [
+        "evillocalhost",
+        "localhost.evil.com",
+        "127.0.0.1.evil.com",
+        "notlocalhost.",
+        "example.com",
+        "0.0.0.0",
+        "[2001:db8::1]",
+    ] {
+        // Never published, so no login can redirect a browser there in plaintext.
+        let (found, notes) = parse_discovery(discovery(host).as_bytes(), &cfg).unwrap();
+        assert!(
+            found.authorization_endpoint.is_none() && notes.len() == 1,
+            "{host}"
+        );
+    }
+}
+
+fn answered_for_audience_of_len(len: usize) -> busbar_plugin_sdk::records::Reply {
+    let audience = "a".repeat(len);
+    let identity = Verifier::new(ISSUER, &audience, "groups")
+        .validate(
+            &value(&format!(
+                r#"{{"iss":"{ISSUER}","aud":"{audience}","sub":"s","exp":1900000000}}"#
+            )),
+            1,
+        )
+        .expect("a valid bearer");
+    assert_eq!(identity.audience.as_deref().map(str::len), Some(len));
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
+    verdict_answer(&mut reply, &identity).expect("the answer fits");
+    reply
+}
+
+#[test]
+fn an_audience_longer_than_512_bytes_states_no_vf_audience() {
+    let (facts, texts) = verdict_facts(&answered_for_audience_of_len(512));
+    assert_eq!(texts, [(auth::VF_AUDIENCE, "a".repeat(512))]);
+    assert!(facts.contains(&(
+        auth::VF_LIVE_UNTIL,
+        1_900_000_000 + crate::claims::CLOCK_SKEW_SECS as u64
+    )));
+    let (facts, texts) = verdict_facts(&answered_for_audience_of_len(513));
+    assert!(texts.iter().all(|(key, _)| *key != auth::VF_AUDIENCE));
+    assert!(facts.contains(&(
+        auth::VF_LIVE_UNTIL,
+        1_900_000_000 + crate::claims::CLOCK_SKEW_SECS as u64
+    )));
+}
+
+const OKP_KEY: &str =
+    r#"{"kty":"OKP","crv":"Ed25519","kid":"ed","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
+
+fn akp_key() -> String {
+    format!(
+        r#"{{"kty":"AKP","alg":"ML-DSA-44","kid":"pq","pub":"{}"}}"#,
+        b64(&[7u8; 1312])
+    )
+}
+
+#[test]
+fn okp_and_akp_keys_are_not_admitted_to_the_key_set() {
+    let akp = akp_key();
+    let parsed = parse_fixture_keys(&format!(
+        r#"{{"keys":[{OKP_KEY},{akp},{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}}]}}"#
+    ))
+    .unwrap();
+    let kinds: Vec<_> = parsed.set.keys.iter().map(|key| key.kty.as_str()).collect();
+    assert_eq!(kinds, ["RSA"]);
+    assert_eq!(parsed.set.select(Some("ed"), ALG_RS256).count(), 0);
+    assert_eq!(parsed.set.select(Some("pq"), ALG_RS256).count(), 0);
+}
+
+#[test]
+fn a_key_set_of_only_okp_and_akp_keys_withdraws_the_signing_keys() {
+    let akp = akp_key();
+    for body in [
+        format!(r#"{{"keys":[{OKP_KEY}]}}"#),
+        format!(r#"{{"keys":[{akp}]}}"#),
+        format!(r#"{{"keys":[{OKP_KEY},{akp}]}}"#),
+    ] {
+        let parsed = JwkSet::parse(body.as_bytes());
+        assert!(parsed.is_ok(), "{body}");
+        let parsed = parsed.unwrap();
+        assert!(parsed.set.keys.is_empty(), "{body}");
+        assert!(parsed.unsupported > 0, "{body}");
+    }
+}
+
+#[test]
+fn rsa_and_ec_keys_are_still_admitted_beside_unsupported_ones() {
+    let (x, y) = (b64(&[1u8; 32]), b64(&[2u8; 32]));
+    let ec = format!(r#"{{"kty":"EC","kid":"e","crv":"P-256","x":"{x}","y":"{y}"}}"#);
+    let parsed = parse_fixture_keys(&format!(
+        r#"{{"keys":[{OKP_KEY},{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}},{ec}]}}"#
+    ))
+    .unwrap();
+    assert_eq!(parsed.set.keys.len(), 2);
+    assert_eq!(parsed.set.select(Some("k1"), ALG_RS256).count(), 1);
+    assert_eq!(parsed.set.select(Some("e"), "ES256").count(), 1);
+}
+
+#[test]
+fn the_skipped_key_notice_is_rate_limited_and_names_only_kid_and_kty() {
+    let parsed = parse_fixture_keys(&format!(
+        r#"{{"keys":[{OKP_KEY},{},{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}}]}}"#,
+        akp_key()
+    ))
+    .unwrap();
+    assert_eq!(parsed.unsupported, 2);
+    assert_eq!(
+        parsed.skipped,
+        [
+            (Some("ed".to_owned()), "OKP".to_owned()),
+            (Some("pq".to_owned()), "AKP".to_owned())
+        ]
+    );
+    let line = crate::keys::skip_line(&parsed, 3);
+    assert!(line.contains("\"ed\"") && line.contains("\"AKP\"") && line.contains("3 earlier"));
+    assert!(
+        !line.contains("11qYAYKx") && !line.contains("BwcH"),
+        "{line}"
+    );
+    let limit = crate::keys::SkipLog::default();
+    assert_eq!(limit.admit(1_000), Some(0));
+    assert_eq!(limit.admit(1_001), None);
+    assert_eq!(limit.admit(1_299), None);
+    assert_eq!(limit.admit(1_300), Some(2));
+}
+
+#[test]
+fn a_provider_that_moves_to_eddsa_and_withdraws_its_rsa_keys_stops_verifying_with_them() {
+    let oidc = keyed_plugin("");
+    oidc.provider.hold_keys(keys());
+    assert!(matches!(held_verdict(&oidc), Verdict::Identity(_)));
+    let host = Host::new();
+    host.answer(200, &[], &format!(r#"{{"keys":[{OKP_KEY}]}}"#));
+    assert!(
+        block_on(oidc.refreshed(&host)).is_ok(),
+        "an OKP-only key set is a withdrawal, not a failed refresh"
+    );
+    assert!(oidc
+        .provider
+        .keys()
+        .is_some_and(|held| held.keys.is_empty()));
+    assert_eq!(held_verdict(&oidc), Verdict::KeysStale);
+}
+
+#[test]
+fn a_refresh_with_only_malformed_unsupported_keys_retains_the_active_key_set() {
+    let oidc = keyed_plugin("");
+    oidc.provider.hold_keys(keys());
+    assert!(matches!(held_verdict(&oidc), Verdict::Identity(_)));
+    for malformed in [
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"AKP"}]}"#,
+        r#"{"keys":[{"kty":"UNKNOWN"}]}"#,
+    ] {
+        let host = Host::new();
+        host.answer(200, &[], malformed);
+        let fail = block_on(oidc.refreshed(&host)).unwrap_fail();
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_PROTOCOL),
+            "{malformed}"
+        );
+        assert!(
+            oidc.provider
+                .keys()
+                .is_some_and(|held| held.keys.len() == 1),
+            "{malformed}: working keys must stay active"
+        );
+        assert!(
+            matches!(held_verdict(&oidc), Verdict::Identity(_)),
+            "{malformed}: valid sign-ins must keep working"
+        );
+    }
+
+    // A malformed unsupported entry beside a valid RSA key counts as malformed, not unsupported,
+    // and never enters the active set.
+    let mixed = parse_fixture_keys(
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"bad"},{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (mixed.unsupported, mixed.malformed, mixed.set.keys.len()),
+        (0, 1, 1)
+    );
+    assert_eq!(mixed.set.select(Some("bad"), ALG_RS256).count(), 0);
+}
+
+fn stated_authorization(oidc: &Oidc) -> Vec<&str> {
+    busbar_plugin_sdk::typed::auth::Auth::authorization_endpoint(oidc)
+        .into_iter()
+        .collect()
+}
+
+#[test]
+fn a_new_authorization_origin_takes_effect_only_on_reload() {
+    let host = Host::new();
+    let changed = DISCOVERY.replace("idp.example.com/authorize", "login.example.com/authorize");
+    let oidc = plugin("");
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    host.answer(200, &[], JWKS).answer(200, &[], &changed);
+    block_on(oidc.refreshed(&host)).unwrap();
+    let reloaded = plugin("");
+    host.answer(200, &[], &changed).answer(200, &[], JWKS);
+    block_on(reloaded.warm(&host)).unwrap();
+    for (instance, expected) in [
+        (&oidc, "https://idp.example.com/authorize"),
+        (&reloaded, "https://login.example.com/authorize"),
+    ] {
+        assert_eq!(stated_authorization(instance), [expected]);
+        let reply = run_login(
+            &host,
+            &instance.provider,
+            auth::LOGIN_BEGIN,
+            &begin_input(&[]),
+        )
+        .unwrap();
+        assert!(texts(&reply, auth::tag::REDIRECT)[0].starts_with(&format!("{expected}?")));
+    }
+}
+
+#[test]
+fn an_issuer_only_instance_states_its_discovered_authorization_endpoint_once() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(
+        stated_authorization(&oidc),
+        ["https://idp.example.com/authorize"]
+    );
+    assert_eq!(host.sent().len(), 2, "discovery and the key set, as before");
+}
+
+#[test]
+fn a_configured_authorization_endpoint_is_not_stated() {
+    let oidc = plugin(r#","authorization_endpoint":"https://idp.example.com/authorize""#);
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(stated_authorization(&oidc).is_empty());
+
+    let wired = plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
+    ));
+    let host = Host::new();
+    host.answer(200, &[], JWKS);
+    block_on(wired.warm(&host)).unwrap();
+    assert!(stated_authorization(&wired).is_empty());
+}
+
+#[test]
+fn nothing_is_stated_when_discovery_named_no_authorization_endpoint() {
+    let oidc = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
+    let host = Host::new();
+    host.answer(200, &[], JWKS)
+        .answer(200, &[], SPARSE_DISCOVERY);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(stated_authorization(&oidc).is_empty());
+
+    host.answer(200, &[], JWKS).answer(200, &[], DISCOVERY);
+    block_on(oidc.refreshed(&host)).unwrap();
+    assert!(stated_authorization(&oidc).is_empty());
+    assert_eq!(
+        run_login(&host, &oidc.provider, auth::LOGIN_BEGIN, &begin_input(&[]))
+            .unwrap_fail()
+            .code(),
+        refused::R_DENIED
+    );
+
+    let unreached = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
+    let host = Host::new();
+    host.unreachable(NeedErr::Unavailable)
+        .unreachable(NeedErr::Unavailable);
+    block_on(unreached.warm(&host)).expect("a configured key URL survives an unreachable provider");
+    assert!(stated_authorization(&unreached).is_empty());
+    let fail = run_login(
+        &host,
+        &unreached.provider,
+        auth::LOGIN_BEGIN,
+        &begin_input(&[]),
+    )
+    .unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+}
+
+#[test]
+fn complete_enforces_callback_iss_mixup_defence() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    // Matching callback iss is accepted.
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    let matching = complete_input(
+        b"code=c&iss=https%3A%2F%2Fidp.example.com",
+        b"nonce-1",
+        ISSUER,
+    );
+    assert!(run_login(&host, &p, auth::LOGIN_COMPLETE, &matching).is_ok());
+
+    // Mismatched callback iss is refused as a security check before any token exchange.
+    let wrong = complete_input(
+        b"code=c&iss=https%3A%2F%2Fother.example.com",
+        b"nonce-1",
+        ISSUER,
+    );
+    let fail = run_login(&host, &p, auth::LOGIN_COMPLETE, &wrong).unwrap_fail();
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (
+            Status::REFUSED,
+            busbar_plugin_sdk::typed::Fail::from(Deny::SecurityCheck).code()
+        )
+    );
+    assert_eq!(host.sent().len(), 1, "no token request sent on wrong iss");
+
+    // Repeated or non-UTF-8 callback iss is refused as invalid.
+    for query in [
+        &b"code=c&iss=https%3A%2F%2Fidp.example.com&iss=https%3A%2F%2Fidp.example.com"[..],
+        &b"code=c&iss=%ff"[..],
+    ] {
+        let bad = complete_input(query, b"nonce-1", ISSUER);
+        let fail = run_login(&host, &p, auth::LOGIN_COMPLETE, &bad).unwrap_fail();
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_INVALID)
+        );
+    }
+}
+
+#[test]
+fn configured_authorization_endpoint_requires_https_outside_loopback() {
+    let plain = format!(
+        r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","authorization_endpoint":"http://idp.example.com/authorize"}}"#
+    );
+    let err = migrate::settle(plain.as_bytes()).unwrap_err();
+    assert_eq!(err.code(), refused::R_CONFIG);
+    assert!(
+        err.text().contains("HTTPS outside loopback"),
+        "{}",
+        err.text()
+    );
+
+    for ok_url in [
+        "https://idp.example.com/authorize",
+        "http://127.0.0.1:8080/authorize",
+        "http://[::1]:8080/authorize",
+        "http://localhost/authorize",
+    ] {
+        let raw = format!(
+            r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","authorization_endpoint":"{ok_url}"}}"#
+        );
+        assert!(migrate::settle(raw.as_bytes()).is_ok(), "{ok_url}");
+    }
+}
+
+#[test]
+fn egress_for_distinguishes_scheme_and_port_on_same_host() {
+    let cfg = settings(r#","jwks_url":"https://idp.example.com/keys""#);
+    assert_eq!(
+        cfg.egress_for("https://idp.example.com:443/other", egress::OPEN_WEB),
+        egress::OPERATOR_INFRASTRUCTURE
+    );
+    assert_eq!(
+        cfg.egress_for("http://idp.example.com/keys", egress::OPEN_WEB),
+        egress::OPEN_WEB
+    );
+    assert_eq!(
+        cfg.egress_for("https://idp.example.com:8443/keys", egress::OPEN_WEB),
+        egress::OPEN_WEB
+    );
+}
+
+#[test]
+fn rsa_modulus_size_limits_are_checked_at_2048_and_8192_bit_edges() {
+    let make_modulus = |bits: usize| -> String {
+        let len = bits.div_ceil(8);
+        let mut bytes = vec![0u8; len];
+        let top_bit = (bits - 1) % 8;
+        bytes[0] = 1u8 << top_bit;
+        bytes[len - 1] |= 1;
+        b64(&bytes)
+    };
+    for (bits, usable) in [(2047, false), (2048, true), (8192, true), (8193, false)] {
+        let n = make_modulus(bits);
+        let body = format!(r#"{{"keys":[{{"kty":"RSA","kid":"k","n":"{n}","e":"AQAB"}}]}}"#);
+        let parsed = JwkSet::parse(body.as_bytes());
+        assert_eq!(
+            parsed.is_ok(),
+            usable,
+            "RSA modulus of {bits} bits should have usable={usable}"
+        );
+    }
+}
+
+#[test]
+fn refresh_fetches_known_keys_before_discovery_and_logs_transport_failures() {
+    let oidc = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
+    let host = Host::new();
+    host.answer(200, &[], JWKS)
+        .unreachable(NeedErr::Unavailable);
+    block_on(oidc.refreshed(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    assert_eq!(host.sent()[0].url, "https://idp.example.com/keys");
+    assert!(host
+        .logs()
+        .iter()
+        .any(|l| l.contains("discovery endpoint could not be reached")));
+
+    let keyed = keyed_plugin("");
+    let host = Host::new();
+    host.unreachable(NeedErr::Unavailable);
+    let fail = block_on(keyed.refreshed(&host)).unwrap_fail();
+    assert!(fail.text().contains("key-set"), "{}", fail.text());
+    assert!(host
+        .logs()
+        .iter()
+        .any(|l| l.contains("key-set endpoint could not be reached")));
+}
+
+#[test]
+fn key_bound_access_tokens_with_cnf_are_refused() {
+    let bound_dpop = value(&format!(
+        r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"s","exp":1900000000,"cnf":{{"jkt":"abc"}}}}"#
+    ));
+    let bound_mtls = value(&format!(
+        r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"s","exp":1900000000,"cnf":{{"x5t#S256":"xyz"}}}}"#
+    ));
+    let null_cnf = value(&format!(
+        r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"s","exp":1900000000,"cnf":null}}"#
+    ));
+    assert!(matches!(
+        bearer().validate(&bound_dpop, 1),
+        Err(Rejection::Claims(msg)) if msg.contains("cnf")
+    ));
+    assert!(matches!(
+        bearer().validate(&bound_mtls, 1),
+        Err(Rejection::Claims(msg)) if msg.contains("cnf")
+    ));
+    assert!(bearer().validate(&null_cnf, 1).is_ok());
+}
+
+mod hotpath;
