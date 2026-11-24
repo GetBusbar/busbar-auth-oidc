@@ -48,7 +48,7 @@ pub(crate) struct Parts<'a> {
 /// Decode base64url into a wiped buffer sized once, so no partial copy of a credential is left in a reallocated
 /// block and none survives a late error.
 pub(crate) fn decode_wiped(encoded: &str) -> Result<SecureVec, base64::DecodeSliceError> {
-    let mut bytes = SecureVec::zeroed(encoded.len());
+    let mut bytes = SecureVec::zeroed(base64::decoded_len_estimate(encoded.len()));
     let len = URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes)?;
     bytes.truncate(len);
     Ok(bytes)
@@ -129,7 +129,7 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
 
 /// Why a key cannot verify a token: what [`verify_signature`] found before any crypto ran. The words are built
 /// only for the one refusal that is logged.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Why {
     /// The header names critical extensions (RFC 7515 §4.1.11).
     Crit,

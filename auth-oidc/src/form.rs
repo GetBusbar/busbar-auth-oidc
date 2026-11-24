@@ -44,8 +44,8 @@ impl Form {
     }
 
     /// The pairs as text (a query string; every byte is ASCII by construction).
-    pub(crate) fn into_query(self) -> String {
-        String::from_utf8_lossy(&self.out).into_owned()
+    pub(crate) fn as_query(&self) -> &str {
+        std::str::from_utf8(&self.out).expect("percent-encoded ASCII form")
     }
 }
 
@@ -62,25 +62,44 @@ pub(crate) fn query_value(query: &str, name: &str) -> Option<SecureVec> {
     let query = query.strip_prefix('?').unwrap_or(query);
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(k).as_deref() == Some(name.as_bytes()))
-            .then(|| decode(v))
-            .flatten()
+        let matches = if k.contains(['%', '+']) {
+            decode(k).as_deref() == Some(name.as_bytes())
+        } else {
+            k == name
+        };
+        matches.then(|| decode(v)).flatten()
     })
 }
 
 fn decode(text: &str) -> Option<SecureVec> {
     // Replace literal '+' before percent decoding: an encoded %2B must stay '+'.
     // Both stages stay guarded, including malformed UTF-8 and early returns.
-    let mut spaced = SecureVec::from(text.as_bytes());
-    for byte in spaced.iter_mut() {
+    if !text.contains('%') {
+        let mut decoded = SecureVec::from(text.as_bytes());
+        replace_plus(&mut decoded);
+        return Some(decoded);
+    }
+    let spaced = text.contains('+').then(|| {
+        let mut bytes = SecureVec::from(text.as_bytes());
+        replace_plus(&mut bytes);
+        bytes
+    });
+    let encoded = spaced.as_deref().unwrap_or(text.as_bytes());
+    let mut decoded = SecureVec::zeroed(encoded.len());
+    let mut len = 0;
+    for (offset, byte) in percent_encoding::percent_decode(encoded).enumerate() {
+        decoded[offset] = byte;
+        len = offset + 1;
+    }
+    decoded.truncate(len);
+    std::str::from_utf8(&decoded).ok()?;
+    Some(decoded)
+}
+
+fn replace_plus(bytes: &mut [u8]) {
+    for byte in bytes {
         if *byte == b'+' {
             *byte = b' ';
         }
     }
-    let mut decoded = SecureVec::new();
-    for byte in percent_encoding::percent_decode(&spaced) {
-        decoded.extend_from_slice(&[byte]);
-    }
-    std::str::from_utf8(&decoded).ok()?;
-    Some(decoded)
 }

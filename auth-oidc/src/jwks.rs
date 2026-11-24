@@ -33,18 +33,11 @@ pub(crate) enum Material {
 /// One JSON Web Key, the subset this plugin's algorithms need. Unknown members (`x5c`, ...) are ignored.
 #[derive(Debug, Clone)]
 pub(crate) struct Jwk {
-    /// Key type: `RSA` or `EC`.
-    pub kty: String,
     /// Key id, matched against a JWT header's `kid` (a key naming none matches only a token naming none).
     pub kid: Option<String>,
-    /// EC curve name (`P-256` for ES256).
-    pub crv: Option<String>,
-    /// Public key use (RFC 7517 §4.2): a key marked `enc` never verifies a signature.
-    pub key_use: Option<String>,
-    /// The one algorithm the key is for (RFC 7517 §4.4), when it names one.
-    pub alg: Option<String>,
-    /// The operations the key is for (RFC 7517 §4.3): when present it must name `verify`.
-    pub key_ops: Option<Vec<String>>,
+    /// Eligibility for each supported algorithm, determined when the key set is read.
+    rs256: Option<Why>,
+    es256: Option<Why>,
     /// The decoded material.
     pub material: Material,
 }
@@ -54,24 +47,9 @@ impl Jwk {
     /// absent or equal to it, `key_ops` absent or naming `verify`, and the key type `alg` needs (`RS256`: RSA,
     /// `ES256`: EC on P-256; no other algorithm fits any key).
     pub(crate) fn unfit(&self, alg: &str) -> Option<Why> {
-        if self.key_use.as_deref() == Some("enc") {
-            return Some(Why::EncryptionOnly);
-        }
-        if self.alg.as_deref().is_some_and(|a| a != alg) {
-            return Some(Why::KeyAlg);
-        }
-        if self
-            .key_ops
-            .as_ref()
-            .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
-        {
-            return Some(Why::KeyOps);
-        }
         match alg {
-            ALG_RS256 if self.kty == "RSA" => None,
-            ALG_ES256 if self.kty == "EC" => {
-                (self.crv.as_deref() != Some("P-256")).then_some(Why::Curve)
-            }
+            ALG_RS256 => self.rs256,
+            ALG_ES256 => self.es256,
             _ => Some(Why::Kty),
         }
     }
@@ -133,15 +111,18 @@ impl JwkSet {
         kid: &'a str,
         alg: &'a str,
     ) -> impl Iterator<Item = &'a Jwk> {
-        let fits = move |k: &&Jwk| k.unfit(alg).is_none();
-        let lone = kid.is_empty() && self.keys.iter().filter(fits).count() == 1;
-        self.keys.iter().filter(move |k| {
-            if kid.is_empty() {
-                lone && fits(k)
-            } else {
-                k.kid.as_deref() == Some(kid)
+        let candidates = if kid.is_empty() {
+            let mut fits = self.keys.iter().filter(|key| key.unfit(alg).is_none());
+            match (fits.next(), fits.next()) {
+                (Some(key), None) => std::slice::from_ref(key),
+                _ => &[],
             }
-        })
+        } else {
+            self.keys.as_slice()
+        };
+        candidates
+            .iter()
+            .filter(move |key| kid.is_empty() || key.kid.as_deref() == Some(kid))
     }
 }
 
@@ -150,40 +131,52 @@ fn jwk(entry: &Value) -> Option<Jwk> {
     if !entry.is_object() {
         return None;
     }
-    let kty = entry.get("kty")?.as_str()?.to_owned();
-    let kid = text(entry, "kid").ok()?;
+    let kty = entry.get("kty")?.as_str()?;
+    let kid = text(entry, "kid").ok()?.map(str::to_owned);
     let crv = text(entry, "crv").ok()?;
     let key_use = text(entry, "use").ok()?;
     let alg = text(entry, "alg").ok()?;
-    let key_ops = match entry.get("key_ops") {
-        None => None,
-        Some(v) if v.is_null() => None,
+    let permits_verify = match entry.get("key_ops") {
+        None => true,
+        Some(v) if v.is_null() => true,
         Some(v) => {
-            let mut ops = Vec::new();
+            let mut verify = false;
             for op in v.as_array()?.iter() {
-                ops.push(op.as_str()?.to_owned());
+                verify |= op.as_str()? == "verify";
             }
-            Some(ops)
+            verify
         }
     };
-    let material = material(entry, &kty, crv.as_deref());
+    let unfit = |candidate| {
+        if key_use == Some("enc") {
+            return Some(Why::EncryptionOnly);
+        }
+        if alg.is_some_and(|alg| alg != candidate) {
+            return Some(Why::KeyAlg);
+        }
+        if !permits_verify {
+            return Some(Why::KeyOps);
+        }
+        match candidate {
+            ALG_RS256 if kty == "RSA" => None,
+            ALG_ES256 if kty == "EC" => (crv != Some("P-256")).then_some(Why::Curve),
+            _ => Some(Why::Kty),
+        }
+    };
     Some(Jwk {
-        kty,
         kid,
-        crv,
-        key_use,
-        alg,
-        key_ops,
-        material,
+        rs256: unfit(ALG_RS256),
+        es256: unfit(ALG_ES256),
+        material: material(entry, kty, crv),
     })
 }
 
 /// A string member: absent or `null` is `Ok(None)`, any other type is `Err`.
-fn text(entry: &Value, name: &str) -> Result<Option<String>, ()> {
+fn text<'a>(entry: &'a Value, name: &str) -> Result<Option<&'a str>, ()> {
     match entry.get(name) {
         None => Ok(None),
         Some(v) if v.is_null() => Ok(None),
-        Some(v) => v.as_str().map(|s| Some(s.to_owned())).ok_or(()),
+        Some(v) => v.as_str().map(Some).ok_or(()),
     }
 }
 

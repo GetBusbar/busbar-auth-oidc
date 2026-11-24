@@ -10,6 +10,7 @@
 //! it by the `F_EXPIRES_AT_S` this verdict states.
 
 use std::fmt::{self, Write};
+use std::sync::Arc;
 
 use crate::credential_json::{Claims, Text};
 
@@ -73,7 +74,7 @@ pub(crate) struct Identity {
     /// The one audience the token is bound to, when its `aud` names exactly one (a string, or a list of one): the
     /// configured audience, which the `aud` rule proved it is. `None` for a token naming several: which of them a
     /// route wants is core's to judge, so none is stated (E01 VF_AUDIENCE, phase 1).
-    pub audience: Option<String>,
+    pub audience: Option<Arc<str>>,
     /// Whether the role claim held values that are not strings (ignored, and worth a log line).
     pub unreadable_groups: bool,
 }
@@ -102,7 +103,7 @@ pub(crate) struct Verifier {
     issuer: String,
     /// The issuer as the identity id names it (base64url, no padding), encoded once here.
     issuer_namespace: String,
-    audience: String,
+    audience: Arc<str>,
     role_claim: String,
     /// Whether this verifier judges a browser-login `id_token` (OIDC Core 1.0 §3.1.3.7's authorized-party rules
     /// against `audience`, the client id) rather than a bearer access token (RFC 9068 §4: `aud` contains the
@@ -118,7 +119,7 @@ impl Verifier {
         Self {
             issuer_namespace: URL_SAFE_NO_PAD.encode(issuer.as_bytes()),
             issuer: issuer.to_owned(),
-            audience: audience.to_owned(),
+            audience: Arc::from(audience),
             role_claim: role_claim.to_owned(),
             id_token: false,
         }
@@ -214,7 +215,7 @@ impl Verifier {
             groups,
             expires_at: u64::try_from(exp).unwrap_or(0),
             // The token names exactly one audience and check_audience proved it is the configured one.
-            audience: single_audience.then(|| self.audience.clone()),
+            audience: single_audience.then(|| Arc::clone(&self.audience)),
             unreadable_groups,
         })
     }
@@ -223,8 +224,8 @@ impl Verifier {
     /// no untrusted additional audience without an `azp` naming the trusted client). `Ok(true)` when the `aud`
     /// names exactly one audience (a string, or a list of one), `Ok(false)` when it names several.
     fn check_audience(&self, claims: &impl Claims) -> Result<bool, Rejection> {
-        let trusted = self.audience.as_str();
-        let azp = claims.string("azp");
+        let trusted = self.audience.as_ref();
+        let azp = self.id_token.then(|| claims.string("azp")).flatten();
         let azp = azp.as_deref();
         let (listed, single) = if let Some(aud) = claims.string("aud") {
             (&*aud == trusted, true)

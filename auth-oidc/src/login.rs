@@ -61,7 +61,7 @@ pub(crate) const VERIFIER_LEN: usize = 43;
 const STATE_ISSUER_LEN: usize = 2;
 
 /// BEGIN's inputs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Begin {
     connect: bool,
     redirect_uri: Option<String>,
@@ -71,7 +71,6 @@ pub(crate) struct Begin {
 }
 
 /// COMPLETE's inputs.
-#[derive(Default)]
 pub(crate) struct Complete {
     connect: bool,
     callback_query: Option<SecureVec>,
@@ -95,39 +94,39 @@ impl Step {
     /// # Errors
     /// `R_UNSUPPORTED` for another step, `R_INVALID` for records that do not frame or are not text.
     pub(crate) fn parse(step: u32, bytes: &[u8]) -> Result<Step, Fail> {
-        let mut begin = Begin::default();
-        let mut complete = Complete::default();
+        let (mut connect, mut redirect_uri, mut nonce) = (false, None, None);
+        let (mut state_key, mut scope) = (None, None);
+        let (mut callback_query, mut state) = (None, None);
         for rec in Records::new(bytes) {
             let rec = rec?;
             match rec.tag {
-                atag::L_CONNECT => {
-                    begin.connect = true;
-                    complete.connect = true;
-                }
-                atag::L_REDIRECT_URI => {
-                    let uri = rec.text()?.to_owned();
-                    complete.redirect_uri = Some(uri.clone());
-                    begin.redirect_uri = Some(uri);
-                }
-                atag::L_STATE_KEY => begin.state_key = Some(rec.text()?.to_owned()),
-                atag::L_NONCE => {
-                    let nonce = rec.text()?.to_owned();
-                    complete.nonce = Some(nonce.clone());
-                    begin.nonce = Some(nonce);
-                }
-                atag::L_SCOPE => begin.scope = Some(rec.text()?.to_owned()),
-                atag::L_CALLBACK_QUERY => {
-                    complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()))
-                }
-                atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
+                atag::L_CONNECT => connect = true,
+                atag::L_REDIRECT_URI => redirect_uri = Some(rec.text()?),
+                atag::L_STATE_KEY => state_key = Some(rec.text()?),
+                atag::L_NONCE => nonce = Some(rec.text()?),
+                atag::L_SCOPE => scope = Some(rec.text()?),
+                atag::L_CALLBACK_QUERY => callback_query = Some(rec.text()?.as_bytes()),
+                atag::L_STATE => state = Some(rec.body),
                 // L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) fall here: the PKCE pair is this
                 // plugin's own, never core's.
                 _ => {}
             }
         }
         match step {
-            auth::LOGIN_BEGIN => Ok(Step::Begin(begin)),
-            auth::LOGIN_COMPLETE => Ok(Step::Complete(complete)),
+            auth::LOGIN_BEGIN => Ok(Step::Begin(Begin {
+                connect,
+                redirect_uri: redirect_uri.map(str::to_owned),
+                state_key: state_key.map(str::to_owned),
+                nonce: nonce.map(str::to_owned),
+                scope: scope.map(str::to_owned),
+            })),
+            auth::LOGIN_COMPLETE => Ok(Step::Complete(Complete {
+                connect,
+                redirect_uri: redirect_uri.map(str::to_owned),
+                nonce: nonce.map(str::to_owned),
+                callback_query: callback_query.map(SecureVec::from),
+                state: state.map(SecureVec::from),
+            })),
             _ => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
@@ -632,8 +631,8 @@ pub(crate) fn authorize_url(
         .pair("state", state)
         .pair("code_challenge", code_challenge)
         .pair("code_challenge_method", "S256")
-        .pair("nonce", nonce)
-        .into_query();
+        .pair("nonce", nonce);
+    let query = query.as_query();
     let sep = if endpoint.contains('?') { '&' } else { '?' };
     format!("{endpoint}{sep}{query}")
 }
