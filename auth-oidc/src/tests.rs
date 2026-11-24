@@ -1001,7 +1001,9 @@ fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
 fn overridden_discovery_fields_do_not_block_the_configured_endpoints() {
     let cfg = settings(WIRED);
     let body = br#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":5,"token_endpoint":false}"#;
-    let (found, _) = parse_discovery(body, &cfg).unwrap();
+    let (found, notes) = parse_discovery(body, &cfg).unwrap();
+    // A member the settings configure is never read, so it raises no note however bad it is.
+    assert!(notes.is_empty(), "{notes:?}");
     assert_eq!(
         found.jwks_uri.as_deref(),
         Some("https://idp.example.com/keys")
