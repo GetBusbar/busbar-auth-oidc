@@ -22,7 +22,7 @@ use busbar_plugin_abi::need::need::NeedErr;
 use busbar_plugin_abi::need::{egress, SecretHandle};
 use busbar_plugin_abi::records::{tag, FactRec, Records, Writer};
 use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_abi::types::{Bytes, Pair, Slice, Status, Str};
 use sonic_rs::Value;
 
 use crate::claims::{clock_or_fail_closed, Rejection, Verifier, CLOCK_SANITY_FLOOR_UNIX};
@@ -30,7 +30,7 @@ use crate::config::Config;
 use crate::http::{errors, retry_after_at};
 use crate::io::{Answer, Call, Crypto, Io};
 use crate::jwks::JwkSet;
-use crate::jwt::ALG_RS256;
+use crate::jwt::{Why, ALG_RS256};
 use crate::keys::{parse_discovery, Provider};
 use crate::login::{self, authorize_url, nonce_binds, scope_value, split_state};
 use crate::verify::{judge, Verdict};
@@ -108,6 +108,18 @@ struct Host {
     digest_fails: bool,
     /// Every input the digest was asked to hash.
     digested: Mutex<Vec<Vec<u8>>>,
+    /// When set, the signature check accepts [`GOOD_SIG`] only under the RSA key with this modulus.
+    only_rsa_n: Option<Vec<u8>>,
+    /// Every signature check the host was asked for: the algorithm and the key it was handed.
+    checks: Mutex<Vec<(Sig, SeenKey)>>,
+}
+
+/// The key a scripted signature check was handed, owned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SeenKey {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    EcPoint(Vec<u8>),
+    Other,
 }
 
 impl Host {
@@ -123,7 +135,16 @@ impl Host {
             rng: Some(RFC_OCTETS),
             digest_fails: false,
             digested: Mutex::new(Vec::new()),
+            only_rsa_n: None,
+            checks: Mutex::new(Vec::new()),
         }
+    }
+
+    fn checks(&self) -> Vec<(Sig, SeenKey)> {
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn digested(&self) -> Vec<Vec<u8>> {
@@ -177,11 +198,28 @@ impl Host {
 impl Crypto for Host {
     fn check_signature(
         &self,
-        _alg: Sig,
-        _key: Key<'_>,
+        alg: Sig,
+        key: Key<'_>,
         _message: &[u8],
         signature: &[u8],
     ) -> Result<bool, CryptoErr> {
+        let seen = match key {
+            Key::Rsa { n, e } => SeenKey::Rsa {
+                n: n.to_vec(),
+                e: e.to_vec(),
+            },
+            Key::EcPoint(point) => SeenKey::EcPoint(point.to_vec()),
+            _ => SeenKey::Other,
+        };
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((alg, seen));
+        if let (Some(wanted), Key::Rsa { n, .. }) = (self.only_rsa_n.as_deref(), key) {
+            if n != wanted {
+                return Ok(false);
+            }
+        }
         Ok(signature == GOOD_SIG)
     }
 }
@@ -567,6 +605,18 @@ fn the_identity_is_the_oid_else_the_sub_and_never_a_blank_or_mutable_claim() {
         .validate(&with(r#","sub":"s","upn":"ada@x","email":"e@x""#), 1)
         .unwrap();
     assert_eq!(id.name.as_deref(), Some("ada@x"));
+    // A blank display-name claim does not hide a usable later one.
+    let id = bearer()
+        .validate(
+            &with(r#","sub":"s","name":" ","preferred_username":"ada""#),
+            1,
+        )
+        .unwrap();
+    assert_eq!(id.name.as_deref(), Some("ada"));
+    let id = bearer()
+        .validate(&with(r#","sub":"s","name":"""#), 1)
+        .unwrap();
+    assert_eq!(id.name, None);
 }
 
 #[test]
@@ -1149,7 +1199,6 @@ fn begin_answers_the_authorize_url_with_its_own_s256_challenge_core_s_state_and_
          &state=state-key&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
          &code_challenge_method=S256&nonce=nonce-1"
     );
-    assert!(!url.contains("challenge-abc"));
     assert!(!url.contains("secret") && !url.contains(RFC_VERIFIER));
     // The challenge is the host's SHA-256 of exactly the verifier, which is 43 base64url characters.
     assert_eq!(host.digested(), [RFC_VERIFIER.as_bytes().to_vec()]);
@@ -1162,6 +1211,10 @@ fn begin_answers_the_authorize_url_with_its_own_s256_challenge_core_s_state_and_
         Some((ISSUER.as_bytes(), RFC_VERIFIER.as_bytes()))
     );
     assert!(!state.windows(b"nonce".len()).any(|w| w == b"nonce"));
+    // The verifier BEGIN sealed into STATE is the one whose challenge the URL carries, never the URL's text.
+    let (_, sealed_verifier) = split_state(state).expect("a well-formed STATE");
+    assert_eq!(sealed_verifier, RFC_VERIFIER.as_bytes());
+    assert!(!url.contains(std::str::from_utf8(sealed_verifier).unwrap()));
     // No verifier reaches a log line.
     for line in host.logs() {
         assert!(!line.contains(RFC_VERIFIER), "{line}");
@@ -1214,8 +1267,12 @@ fn the_challenge_begin_sends_is_the_s256_of_the_verifier_complete_exchanges() {
         .split('&')
         .find_map(|pair| pair.strip_prefix("code_verifier="))
         .expect("a code_verifier");
+    // The verifier COMPLETE sends is the one BEGIN sealed into STATE.
+    assert_eq!(
+        split_state(&state).map(|(_, verifier)| verifier),
+        Some(sent.as_bytes())
+    );
     assert_eq!(sent, RFC_VERIFIER);
-    assert!(!body.contains("the-verifier"));
     // S256: base64url-no-pad(SHA-256(verifier)), RFC 7636 §4.2 (the Appendix B pair).
     let digest = host.digest(Hash::Sha256, sent.as_bytes()).unwrap();
     assert_eq!(challenge, b64(digest.as_slice()));
@@ -1389,14 +1446,10 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
          &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\
          &client_id=api%3A%2F%2Fbusbar&client_secret=s3cret%20%26%20more"
     );
-    assert!(!body.contains("the-verifier"));
     // No secret, code or verifier reaches a log line.
     for line in host.logs() {
         assert!(
-            !line.contains("s3cret")
-                && !line.contains("abc")
-                && !line.contains(RFC_VERIFIER)
-                && !line.contains("the-verifier"),
+            !line.contains("s3cret") && !line.contains("abc") && !line.contains(RFC_VERIFIER),
             "{line}"
         );
     }
@@ -2268,4 +2321,454 @@ fn the_identity_names_its_one_audience_only_for_a_single_audience_token() {
         .validate(&aud(r#"["other","api://busbar"]"#), 1)
         .unwrap();
     assert_eq!(several.audience, None);
+}
+
+// ------------------------------------------------------------------------------------------ the Bearer header
+
+fn req_over<'a>(headers: &'a [Pair<'a>]) -> auth::AuthReq<'a> {
+    auth::AuthReq {
+        flags: 0,
+        _r: 0,
+        method: Str::new("GET"),
+        path: Str::new("/x"),
+        query: Str::new(""),
+        authority: Str::new("gateway.example"),
+        headers: Slice::new(headers),
+        peer: Str::new("203.0.113.9:4000"),
+        tls_peer_cert: Bytes::EMPTY,
+        body: Bytes::EMPTY,
+        issued: Bytes::EMPTY,
+        now_s: NOW,
+    }
+}
+
+fn assert_presented(lines: &[(&str, &str)], expected: crate::Presented<'_>) {
+    let pairs: Vec<Pair<'_>> = lines
+        .iter()
+        .map(|(name, value)| Pair {
+            name: Str::new(name),
+            value: Bytes::new(value.as_bytes()),
+        })
+        .collect();
+    let req = req_over(&pairs);
+    assert_eq!(crate::presented(&req), expected, "{lines:?}");
+}
+
+#[test]
+fn header_text_is_visible_ascii_space_or_tab_and_nothing_else() {
+    assert_eq!(crate::header_text(b""), Some(""));
+    assert_eq!(crate::header_text(b"Bearer abc"), Some("Bearer abc"));
+    assert_eq!(crate::header_text(b"a\tb ~"), Some("a\tb ~"));
+    for bad in [
+        &b"Bearer \x7f"[..],
+        b"Bearer \x1f",
+        b"Bearer a\r\nb",
+        b"Bearer a\n",
+        b"Bearer \xc3\xa9",
+        b"Bearer \xff",
+        b"Bearer \x00",
+    ] {
+        assert_eq!(crate::header_text(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn the_bearer_scheme_is_case_insensitive_and_its_token_follows_one_or_more_spaces() {
+    for text in [
+        "Bearer abc",
+        "bearer abc",
+        "BEARER abc",
+        "bEaReR abc",
+        "Bearer    abc",
+    ] {
+        assert_eq!(crate::bearer_of_text(text), Some("abc"), "{text}");
+    }
+    // Every byte after the separator is the token.
+    assert_eq!(crate::bearer_of_text("Bearer abc def"), Some("abc def"));
+    assert_eq!(crate::bearer_of_text("Bearer  a.b.c "), Some("a.b.c "));
+    for text in [
+        "",
+        "Bearer",
+        "Bearer ",
+        "Bearer     ",
+        "Bearer\tabc",
+        "Bearerabc",
+        "Basic abc",
+        "Bearers abc",
+        " Bearer abc",
+        "abc",
+    ] {
+        assert_eq!(crate::bearer_of_text(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn the_request_presents_one_bearer_none_or_several() {
+    use crate::Presented;
+    assert_presented(&[], Presented::None);
+    assert_presented(&[("authorization", "Bearer abc")], Presented::Token("abc"));
+    assert_presented(&[("authorization", "bearer abc")], Presented::Token("abc"));
+    assert_presented(
+        &[("authorization", "Bearer    abc")],
+        Presented::Token("abc"),
+    );
+    assert_presented(&[("Authorization", "Bearer abc")], Presented::Token("abc"));
+    // No token, another scheme, another line, or a byte that is not header text: not a Bearer.
+    assert_presented(&[("authorization", "Bearer ")], Presented::None);
+    assert_presented(&[("authorization", "Bearer")], Presented::None);
+    assert_presented(&[("authorization", "Basic dXNlcjpwYXNz")], Presented::None);
+    assert_presented(&[("x-authorization", "Bearer abc")], Presented::None);
+    assert_presented(&[("authorization", "Bearer a\u{1}b")], Presented::None);
+    assert_presented(&[("authorization", "Bearer a\u{7f}")], Presented::None);
+    assert_presented(&[("authorization", "Bearer \u{e9}")], Presented::None);
+    // Two Bearer lines cannot say which is meant, whatever their text or name case.
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("authorization", "Bearer def"),
+        ],
+        Presented::Several,
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("Authorization", "bearer abc"),
+        ],
+        Presented::Several,
+    );
+    // A second Bearer line counts even when its token is not header text or is empty.
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("authorization", "Bearer \u{e9}"),
+        ],
+        Presented::Several,
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer a\u{1}b"),
+            ("authorization", "Bearer abc"),
+        ],
+        Presented::Several,
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer "),
+            ("authorization", "Bearer abc"),
+        ],
+        Presented::Several,
+    );
+    // One Bearer beside another scheme, in either order, is that Bearer.
+    assert_presented(
+        &[
+            ("authorization", "Basic dXNlcjpwYXNz"),
+            ("authorization", "Bearer abc"),
+        ],
+        Presented::Token("abc"),
+    );
+    assert_presented(
+        &[
+            ("authorization", "Bearer abc"),
+            ("authorization", "Basic dXNlcjpwYXNz"),
+        ],
+        Presented::Token("abc"),
+    );
+}
+
+// ------------------------------------------------------------------------------- the token endpoint's refusals
+
+#[test]
+fn only_a_400_or_401_carrying_an_oauth_error_declines_the_login_every_other_answer_is_an_outage() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    let go = || {
+        run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(b"code=c", b"nonce-1", ISSUER),
+        )
+    };
+    let declined = (Status::REFUSED, refused::R_DENIED);
+    let outage = (Status::FAILED, failed::F_UPSTREAM);
+    for (status, body, expected) in [
+        (400, r#"{"error":"invalid_grant"}"#, declined),
+        (400, r#"{"error":"invalid_request"}"#, declined),
+        (401, r#"{"error":"invalid_client"}"#, declined),
+        (401, r#"{"error":"unauthorized_client"}"#, declined),
+        (500, r#"{"error":"invalid_grant"}"#, outage),
+        (503, r#"{"error":"invalid_grant"}"#, outage),
+        (429, r#"{"error":"invalid_grant"}"#, outage),
+        (403, r#"{"error":"invalid_client"}"#, outage),
+        (400, r#"{"error":"not_a_real_code"}"#, outage),
+        (401, r#"{"error":"not_a_real_code"}"#, outage),
+        (400, r#"{"error":7}"#, outage),
+        (400, "not json", outage),
+    ] {
+        host.answer(status, &[], body);
+        let fail = go().unwrap_fail();
+        assert_eq!((fail.status(), fail.code()), expected, "{status} {body}");
+        if expected == outage {
+            assert!(
+                fail.facts()
+                    .any(|f| f == (fact::FACT_BACKEND_STATUS, u64::from(status))),
+                "{status} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_client_secret_sends_no_client_secret_pair() {
+    let p = provider(&format!(r#","client_secret":{{"$secret":5}}{WIRED}"#));
+    let mut host = Host::new();
+    host.secret = Some(Vec::new());
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    run_login(
+        &host,
+        &p,
+        auth::LOGIN_COMPLETE,
+        &complete_input(b"code=c", b"nonce-1", ISSUER),
+    )
+    .unwrap();
+    let body = String::from_utf8(host.sent()[0].body.clone()).unwrap();
+    assert!(!body.contains("client_secret"), "{body}");
+    assert!(body.contains("code_verifier="), "{body}");
+}
+
+// ----------------------------------------------------------------------------------- the settings, fully set
+
+#[test]
+fn settings_with_every_key_and_a_retired_one_settle_to_an_equal_canonical_config() {
+    let bag = r#"{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","role_claim":"roles","jwks_ttl_secs":900,"ca_cert_pem":{"$trust":1},"client_id":"browser-client","scopes":["profile","email"],"authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token","client_secret":{"$secret":2},"jwks_min_refetch_secs":60}"#;
+    let settled = migrate::settle(bag.as_bytes()).unwrap();
+    assert_eq!(settled.notes.len(), 1);
+    let expected = Config {
+        issuer: ISSUER.to_owned(),
+        audience: AUDIENCE.to_owned(),
+        jwks_url: Some("https://idp.example.com/keys".to_owned()),
+        role_claim: Some("roles".to_owned()),
+        jwks_ttl_secs: Some(900),
+        trust: Some(1),
+        client_id: Some(BROWSER_CLIENT_ID.to_owned()),
+        scopes: vec!["profile".to_owned(), "email".to_owned()],
+        authorization_endpoint: Some("https://idp.example.com/authorize".to_owned()),
+        token_endpoint: Some("https://idp.example.com/token".to_owned()),
+        client_secret: Some(2),
+    };
+    assert_eq!(settled.config, expected);
+    let canonical = settled.canonical.expect("converted");
+    assert!(!canonical.contains("jwks_min_refetch_secs"));
+    let again = migrate::settle(canonical.as_bytes()).unwrap();
+    assert_eq!(again.config, expected);
+    assert!(again.canonical.is_none() && again.notes.is_empty());
+}
+
+#[test]
+fn the_jwks_lifetime_defaults_to_an_hour_and_is_at_least_one_second() {
+    assert_eq!(settings("").jwks_ttl_secs(), 3_600);
+    assert_eq!(settings(r#","jwks_ttl_secs":0"#).jwks_ttl_secs(), 1);
+    assert_eq!(settings(r#","jwks_ttl_secs":1"#).jwks_ttl_secs(), 1);
+    assert_eq!(settings(r#","jwks_ttl_secs":900"#).jwks_ttl_secs(), 900);
+}
+
+// ------------------------------------------------------------------------------------- key and algorithm routing
+
+fn ec_key_set(kid: &str, crv: &str, coordinate: &[u8]) -> JwkSet {
+    let c = b64(coordinate);
+    JwkSet::parse(
+        format!(r#"{{"keys":[{{"kty":"EC","kid":"{kid}","crv":"{crv}","x":"{c}","y":"{c}"}}]}}"#)
+            .as_bytes(),
+    )
+    .expect("test JWKS")
+    .set
+}
+
+fn rejection_why(verdict: Result<Verdict, Fail>) -> String {
+    match verdict.expect("a verdict") {
+        Verdict::Rejected { why, .. } => why,
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_es256_token_reaches_the_host_as_es256_over_the_uncompressed_point() {
+    let host = Host::new();
+    let token = jwt(r#"{"alg":"ES256","kid":"e"}"#, &claims(""), GOOD_SIG);
+    let set = ec_key_set("e", "P-256", &[1; 32]);
+    let verdict = judge(&host, Some(&set), &bearer(), &token, NOW).unwrap();
+    assert!(matches!(verdict, Verdict::Identity(_)), "{verdict:?}");
+    let mut point = vec![0x04];
+    point.extend_from_slice(&[1; 32]);
+    point.extend_from_slice(&[1; 32]);
+    assert_eq!(point.len(), 65);
+    assert_eq!(host.checks(), [(Sig::Es256, SeenKey::EcPoint(point))]);
+    // An RS256 token goes to the host as RS256 over the key's modulus and exponent.
+    let host = Host::new();
+    judge(&host, Some(&keys()), &bearer(), &good_token(""), NOW).unwrap();
+    assert_eq!(
+        host.checks(),
+        [(
+            Sig::Rs256,
+            SeenKey::Rsa {
+                n: URL_SAFE_NO_PAD.decode(test_modulus!()).unwrap(),
+                e: vec![1, 0, 1],
+            }
+        )]
+    );
+}
+
+#[test]
+fn a_key_of_the_wrong_type_or_curve_is_refused_before_any_host_call() {
+    let p384 = ec_key_set("p", "P-384", &[1; 48]);
+    for (header, set, why) in [
+        (
+            r#"{"alg":"RS256","kid":"e"}"#,
+            ec_key_set("e", "P-256", &[1; 32]),
+            Why::Kty,
+        ),
+        (r#"{"alg":"ES256","kid":"k1"}"#, keys(), Why::Kty),
+        (r#"{"alg":"ES256","kid":"p"}"#, p384, Why::Curve),
+    ] {
+        let host = Host::new();
+        let token = jwt(header, &claims(""), GOOD_SIG);
+        let verdict = judge(&host, Some(&set), &bearer(), &token, NOW);
+        let words = rejection_why(verdict);
+        assert!(words.contains(why.words()), "{header}: {words}");
+        assert!(host.checks().is_empty(), "{header}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ key rollover
+
+/// The fixture modulus with its last bits changed: another odd 2048-bit modulus.
+fn rollover_modulus() -> String {
+    format!(
+        "{}Q",
+        test_modulus!()
+            .strip_suffix('w')
+            .expect("the fixture modulus ends in w")
+    )
+}
+
+#[test]
+fn keys_sharing_a_kid_are_each_tried_in_order_until_one_verifies() {
+    let first = test_modulus!();
+    let second = rollover_modulus();
+    let (n1, n2) = (
+        URL_SAFE_NO_PAD.decode(first).unwrap(),
+        URL_SAFE_NO_PAD.decode(&second).unwrap(),
+    );
+    assert_ne!(n1, n2);
+    let set = |a: &str, b: &str| {
+        JwkSet::parse(
+            format!(
+                r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"{a}","e":"AQAB"}},{{"kty":"RSA","kid":"k1","n":"{b}","e":"AQAB"}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("test JWKS")
+        .set
+    };
+    let asked = |n: &[u8]| {
+        (
+            Sig::Rs256,
+            SeenKey::Rsa {
+                n: n.to_vec(),
+                e: vec![1, 0, 1],
+            },
+        )
+    };
+    let token = good_token("");
+    // The host rejects the first key and accepts the second: the token verifies, both keys asked in order.
+    let host = Host {
+        only_rsa_n: Some(n2.clone()),
+        ..Host::new()
+    };
+    let verdict = judge(&host, Some(&set(first, &second)), &bearer(), &token, NOW).unwrap();
+    assert!(matches!(verdict, Verdict::Identity(_)), "{verdict:?}");
+    assert_eq!(host.checks(), [asked(&n1), asked(&n2)]);
+    // The accepting key first: nothing more is asked.
+    let host = Host {
+        only_rsa_n: Some(n2.clone()),
+        ..Host::new()
+    };
+    let verdict = judge(&host, Some(&set(&second, first)), &bearer(), &token, NOW).unwrap();
+    assert!(matches!(verdict, Verdict::Identity(_)), "{verdict:?}");
+    assert_eq!(host.checks(), [asked(&n2)]);
+    // No key verifies: every key was asked, and the token is a bad credential.
+    let host = Host {
+        only_rsa_n: Some(vec![1]),
+        ..Host::new()
+    };
+    let verdict = judge(&host, Some(&set(first, &second)), &bearer(), &token, NOW);
+    assert_eq!(rejected_code(verdict), auth::BAD_CREDENTIAL);
+    assert_eq!(host.checks(), [asked(&n1), asked(&n2)]);
+}
+
+// --------------------------------------------------------------------- discovery's plaintext authorize endpoint
+
+#[test]
+fn a_plaintext_authorization_endpoint_is_accepted_for_loopback_hosts_only() {
+    let cfg = settings("");
+    let discovery = |host: &str| {
+        format!(r#"{{"issuer":"{ISSUER}","authorization_endpoint":"http://{host}/a"}}"#)
+    };
+    for host in [
+        "localhost",
+        "LOCALHOST",
+        "a.localhost",
+        "localhost.",
+        "localhost:8080",
+        "[::1]",
+        "127.0.0.1",
+        "127.1.2.3",
+    ] {
+        assert!(
+            parse_discovery(discovery(host).as_bytes(), &cfg).is_ok(),
+            "{host}"
+        );
+    }
+    for host in [
+        "evillocalhost",
+        "localhost.evil.com",
+        "127.0.0.1.evil.com",
+        "notlocalhost.",
+        "example.com",
+        "0.0.0.0",
+        "[2001:db8::1]",
+    ] {
+        assert!(
+            parse_discovery(discovery(host).as_bytes(), &cfg).is_err(),
+            "{host}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------------------------- VF_AUDIENCE's length cap
+
+fn answered_for_audience_of_len(len: usize) -> busbar_plugin_abi::records::Reply {
+    let audience = "a".repeat(len);
+    let identity = Verifier::new(ISSUER, &audience, "groups")
+        .validate(
+            &value(&format!(
+                r#"{{"iss":"{ISSUER}","aud":"{audience}","sub":"s","exp":1900000000}}"#
+            )),
+            1,
+        )
+        .expect("a valid bearer");
+    assert_eq!(identity.audience.as_deref().map(str::len), Some(len));
+    let mut reply = busbar_plugin_abi::records::Reply::new();
+    crate::verdict_answer(&mut reply, &identity).expect("the answer fits");
+    reply
+}
+
+#[test]
+fn an_audience_longer_than_512_bytes_states_no_vf_audience() {
+    let (facts, texts) = verdict_facts(&answered_for_audience_of_len(512));
+    assert_eq!(texts, [(auth::VF_AUDIENCE, "a".repeat(512))]);
+    assert!(facts.contains(&(auth::VF_LIVE_UNTIL, 1_900_000_000)));
+    let (facts, texts) = verdict_facts(&answered_for_audience_of_len(513));
+    assert!(texts.iter().all(|(key, _)| *key != auth::VF_AUDIENCE));
+    assert!(facts.contains(&(auth::VF_LIVE_UNTIL, 1_900_000_000)));
 }

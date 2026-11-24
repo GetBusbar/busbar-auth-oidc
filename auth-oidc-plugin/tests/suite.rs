@@ -13,6 +13,7 @@
 use busbar_auth_oidc::PLUGIN;
 use busbar_plugin_abi::auth::{BAD_CREDENTIAL, EXPIRED};
 use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_abi::need::{egress, need_flag};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::{self, AuthCase, AuthIn, Expect, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
@@ -221,5 +222,64 @@ fn the_image_states_its_carriers_as_d_carrier_only() {
             .iter()
             .all(|(tag, _)| *tag != RETIRED_D_CRED_HEADER),
         "the describe states no retired D_CRED_HEADER item"
+    );
+}
+
+/// The ENDPOINTs `check` declares for `settings`: each one's destination and egress class, in order.
+fn declared_by_check(settings: &str) -> Vec<(String, u32)> {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, needs())
+        .expect("the image is admitted");
+    harness
+        .check("oidc", settings.as_bytes())
+        .unwrap_or_else(|e| panic!("check refused the settings: {e:?}"));
+    harness
+        .declared()
+        .iter()
+        .map(|ep| {
+            (
+                ep.dest.to_string(),
+                (ep.flags >> need_flag::EGRESS_SHIFT) & 0xF,
+            )
+        })
+        .collect()
+}
+
+/// `check` declares the discovery document while an endpoint is left to it, the key set and the token endpoint when
+/// named, in the egress class the settings call for: open web, or the default class once an operator CA is set.
+#[test]
+fn check_declares_the_fetches_the_settings_call_for() {
+    let discovery = "https://idp.example.com/.well-known/openid-configuration".to_owned();
+    let (jwks, token) = (
+        "https://idp.example.com/keys".to_owned(),
+        "https://idp.example.com/token".to_owned(),
+    );
+    let head = r#""issuer":"https://idp.example.com","audience":"api://busbar""#;
+    // An omitted endpoint: the discovery document alone, on the open web.
+    assert_eq!(
+        declared_by_check(&format!("{{{head}}}")),
+        [(discovery.clone(), egress::OPEN_WEB)]
+    );
+    // Everything named: no discovery; the key set on the open web, the token call in the default class.
+    assert_eq!(
+        declared_by_check(&format!(
+            r#"{{{head},"jwks_url":"{jwks}","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"{token}"}}"#
+        )),
+        [
+            (jwks.clone(), egress::OPEN_WEB),
+            (token.clone(), egress::DEFAULT)
+        ]
+    );
+    // An operator CA takes the issuer's documents out of the open-web class.
+    let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    assert_eq!(
+        declared_by_check(&format!(
+            r#"{{{head},"ca_cert_pem":"{}","jwks_url":"{jwks}","token_endpoint":"{token}"}}"#,
+            pem.replace('\n', "\\n")
+        )),
+        [
+            (discovery, egress::DEFAULT),
+            (jwks, egress::DEFAULT),
+            (token, egress::DEFAULT)
+        ]
     );
 }

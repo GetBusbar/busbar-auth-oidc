@@ -250,7 +250,7 @@ fn header_text(value: &[u8]) -> Option<&str> {
 fn bearer_of_text(text: &str) -> Option<&str> {
     let (scheme, token) = text.split_once(' ')?;
     let token = token.trim_start_matches(' ');
-    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+    (scheme.eq_ignore_ascii_case(BEARER_SCHEME) && !token.is_empty()).then_some(token)
 }
 
 /// What the request's `authorization` lines come to.
@@ -264,19 +264,30 @@ enum Presented<'a> {
     Several,
 }
 
-/// The Bearer the request presents.
+/// Whether an `authorization` value names the Bearer scheme, whatever bytes follow the scheme word.
+fn names_bearer(value: &[u8]) -> bool {
+    value.split(|&b| b == b' ').next().is_some_and(|scheme| {
+        scheme.len() < value.len() && scheme.eq_ignore_ascii_case(BEARER_SCHEME.as_bytes())
+    })
+}
+
+/// The Bearer the request presents. Every line naming the Bearer scheme counts toward [`Presented::Several`], even
+/// one whose token is not header text: which credential is meant is then not decidable.
 fn presented<'r>(req: &'r AuthReq<'_>) -> Presented<'r> {
-    let mut found = None;
+    let (mut bearers, mut found) = (0_usize, None);
     for pair in req.headers.get() {
         if !pair.name.get().eq_ignore_ascii_case(AUTHORIZATION_HEADER) {
             continue;
         }
-        let Some(token) = header_text(pair.value.get()).and_then(bearer_of_text) else {
+        let value = pair.value.get();
+        if !names_bearer(value) {
             continue;
-        };
-        if found.replace(token).is_some() {
+        }
+        bearers += 1;
+        if bearers > 1 {
             return Presented::Several;
         }
+        found = header_text(value).and_then(bearer_of_text);
     }
     found.map_or(Presented::None, Presented::Token)
 }

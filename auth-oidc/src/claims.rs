@@ -45,7 +45,7 @@ pub(crate) fn clock_or_fail_closed(t: i64) -> i64 {
 }
 
 /// A FAR-END string (a JWKS key's `kty`, a discovery document's `issuer`) or an ATTACKER one (a token's `alg`,
-/// `kid`, `iss`) as a log line repeats it: escaped and capped at [`UNTRUSTED_MAX`] characters, then `...`.
+/// `kid`, `iss`) as a log line repeats it: escaped and capped at [`UNTRUSTED_MAX`] characters, then `…` (U+2026).
 pub(crate) fn untrusted(s: &str) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| {
         let mut chars = s.chars();
@@ -64,7 +64,7 @@ pub(crate) fn untrusted(s: &str) -> impl fmt::Display + '_ {
 pub(crate) struct Identity {
     /// `oidc-v2:` + base64url(issuer) + `:` + the token's `oid` or `sub`.
     pub subject: String,
-    /// The display name, when the token carries one.
+    /// The display name: the first nonblank of `name`, `preferred_username`, `upn` and `email`.
     pub name: Option<String>,
     /// The role claim's strings.
     pub groups: Vec<String>,
@@ -108,6 +108,7 @@ pub(crate) struct Verifier {
     id_token: bool,
 }
 
+/// The log line for a role claim holding values that are not strings.
 pub(crate) const UNREADABLE_GROUPS: &str =
     "the role claim holds values that are not strings; only string roles are used";
 
@@ -214,7 +215,7 @@ impl Verifier {
             ))?;
         let name = ["name", "preferred_username", "upn", "email"]
             .into_iter()
-            .find_map(|k| claims.string(k))
+            .find_map(|k| non_empty_claim(claims.string(k)))
             .map(|value| String::from(&*value));
         // Subjects are unique only inside their verified issuer. Base64url keeps the issuer's URL separators out of
         // the subject path; its alphabet excludes ':' so the issuer/subject boundary is unambiguous.
