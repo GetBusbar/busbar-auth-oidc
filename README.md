@@ -1,7 +1,7 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-auth-oidc
 
-The OIDC auth module as a droppable busbar plugin: a cdylib exporting the auth C ABI. Drop it in the plugins folder and add oidc to auth.chain with its settings nested under it.
+The OIDC auth plugin verifies bearer tokens. Define a provider with module oidc and its verification settings under identity-providers, then add the provider's name to auth.chain.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
@@ -35,10 +35,9 @@ link the same plugin in.
   with its `settings:` pointed at an IdP (Entra ID, Okta, Auth0, Keycloak,
   or any standards-compliant OIDC provider) and reference it by name from
   `auth.chain` — `identity-providers: { corp-oidc: { module: oidc,
-  settings: {...} } }` + `auth: { chain: [keys, corp-oidc] }`. Every
-  request's bearer token is verified
-  against the IdP's live JWKS — the plugin never trusts an unsigned
-  claim.
+  settings: {...} } }` + `auth: { chain: [keys, corp-oidc] }`. The plugin verifies
+  bearer tokens from this issuer against the signing keys it already holds.
+  Core can reuse the cached verdict on later requests.
 - **Several identity providers in one chain** (`auth.chain` or
   `auth.admin_auth`): each token is routed by its issuer, as a
   multi-issuer OIDC resource server routes it. A bearer that is not a JWT,
@@ -95,22 +94,25 @@ The plugin implements `verify`, `login` and `refresh`:
 
 - `verify` is pure compute over the keys already fetched: it makes no request. A key id
   the held key set does not name answers `KEYS_STALE`, and core refreshes once and asks again.
-- `refresh` re-fetches the issuer's discovery document and its key set and states when
-  to run again (`jwks_ttl_secs`).
+- `refresh` re-fetches the key set and, if any endpoint is omitted from settings, the
+  issuer's discovery document. It states when to run again (`jwks_ttl_secs`).
 - `login` runs the browser flow; core mints the state key and the nonce, and the plugin mints
   its own PKCE pair with the host's `random` and `digest` and keeps the verifier in the
   login's STATE (sealed by core).
 
-Core owns the verdict cache (keyed on the credential bytes and bounded by the token's
-`exp`, which `verify` states), the redaction of secrets, the rate limit and single-flight
-of a refresh, and the page a login outage shows. This plugin keeps no cache, no timer and
-no backoff.
+The plugin holds the last accepted key set and discovery document. Core owns
+the verdict cache (keyed on the credential bytes and bounded by the token's `exp`, which
+`verify` states), secret redaction, refresh scheduling and rate limiting, and the login
+outage page. Core also coalesces concurrent refresh requests.
 
-`jwks_url` in the config is optional: when omitted it is found through the issuer's OIDC
-discovery document, fetched at `open`; a discovery failure then refuses the boot, since
-nothing could verify. A configured `jwks_url` makes a key-set fetch failure at `open` an
-outage that `refresh` and the first KEYS_STALE retry, not a refusal. The document is
-fetched again on every `refresh`; the previous one serves if that fetch fails.
+At `open`, the plugin attempts OIDC discovery if any of `jwks_url`,
+`authorization_endpoint`, or `token_endpoint` is omitted. Discovery failure refuses boot
+when `jwks_url` is omitted. With a configured `jwks_url`, the plugin logs the discovery
+failure and continues. Fetching the key set at `open` is best effort. Core can retry the
+fetch through `refresh`, including when verification returns `KEYS_STALE`. While any
+endpoint is omitted, each `refresh` retries discovery and keeps the last document if the fetch
+fails. Browser login also retries discovery when it needs an omitted endpoint and no
+discovery document is held.
 
 ## Config
 
@@ -122,25 +124,32 @@ fetched again on every `refresh`; the previous one serves if that fetch fails.
 | `role_claim` | no | `groups` | The claim mapped onto the resulting identity's groups; set `roles` to use Entra app-roles instead. |
 | `jwks_ttl_secs` | no | `3600` | How long the key set is held before `refresh` runs again (stated to core as `F_NEXT_REFRESH_S`). A key the set does not name is refreshed at once whatever this says. |
 | `ca_cert_pem` | no | — | The issuer's own root CA, bound by core as a trust anchor (`{"$trust": n}`) and lent to every request the plugin sends. It pins the issuer: core trusts that CA alone for those requests, never the public roots or the other policy roots beside it. |
-| `client_id` | no | `audience` | The OAuth `client_id` presented on the browser-login authorize URL and token exchange; the login's `id_token` must name it in `aud` (and in `azp` when it carries one, OIDC Core §3.1.3.7). |
+| `client_id` | no | `audience` | The OAuth `client_id` presented on the browser-login authorize URL and token exchange. The login's `id_token` must list this as its sole audience in `aud` and match it in `azp` when that claim is present. |
 | `client_secret` | no | — | A SECRET REFERENCE bound by core (`{"$secret": n}`, from the browser login's `client_secret`), never the secret itself: the plugin reads it through the SECRET Need at the one login step that sends it (the token exchange's form body) and wipes it after. Absent for a public client. |
-| `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. A blank entry is refused at load. Entra ID needs `profile` here: it puts `oid` in an id_token only then, and its `sub` is pairwise per application, so without it login identities would not match bearer identities (`oid`). |
-| `authorization_endpoint` | no | discovered from `issuer` | The IdP authorize endpoint for browser login. When omitted, taken from the issuer's discovery document (fetched at `open` when `jwks_url` is omitted too, else on the first browser login), absent and undiscoverable means browser login is refused (token verification is unaffected). A login the host lends no nonce is refused. |
+| `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. Each entry must be one scope token as defined by RFC 6749 §3.3. Entra ID needs `profile` here: it puts `oid` in an id_token only then, and its `sub` is pairwise per application, so without it login identities would not match bearer identities (`oid`). |
+| `authorization_endpoint` | no | discovered from `issuer` | The IdP authorize endpoint for browser login. When omitted, the plugin looks for it in the discovery document starting at `open`. Browser login requires an authorization endpoint and a host-provided nonce. |
 | `token_endpoint` | no | discovered from `issuer` | The IdP token endpoint for the browser-login code exchange. Discovered like `authorization_endpoint` when omitted. |
 
-Endpoints (every URL the settings name, and the discovery document's) are declared to core
-through `check`, each with its scheme's TLS mode: discovery and the key set go out as FETCH
-Needs with the open-web egress class (public roots only), the token exchange with the default class.
-When `ca_cert_pem` is set, the issuer is a pinned destination of the operator's own: discovery and the key set go
-out in the default class too, carrying that CA, and core trusts that CA alone for them (never the public roots); its
-private or loopback addresses are still reached only when `outbound.block_private_addresses` is false. The open-web
-class never trusts an added root. The plugin
-has no plaintext, loopback or private-address rule of its own: whether a destination may be
-dialed is the host's destination guard's (`advanced.block_private_addresses` with
-`advanced.allow_destinations`, the one setting that governs every outbound connection: an IdP
-on a private network is reached by listing its host there). A destination the guard refuses
-fails the request and is raised once per instance as the declared diagnostic `BUSBAR-oidc-4031`
-(`docs/diagnostics.json`), naming the host and the endpoint's role, never a path.
+Browser login requires a numeric `iat` and a nonblank ASCII `sub` of at most 255 characters.
+It accepts fractional `iat` values without an age limit and requires a valid `sub` even when
+identity mapping prefers a nonblank `oid`. It declines ID tokens that list any other audience
+even when `azp` matches the configured `client_id`. An audience array may repeat the client ID.
+[OpenID Connect Core §2](https://openid.net/specs/openid-connect-core-1_0.html#IDToken),
+[§3.1.3.7](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation)
+
+`check` declares the server-side FETCH URLs known from settings. It includes the discovery URL
+when any endpoint is omitted, plus `jwks_url` and `token_endpoint` when configured, each
+with the TLS mode indicated by its scheme. The authorization endpoint is sent to the browser
+as a redirect. A discovered authorization URL requires HTTPS outside loopback. The host checks URLs learned from discovery when the plugin fetches them.
+
+Discovery and key-set fetches use the open-web egress class with public roots. When
+`ca_cert_pem` is configured, they use the default class with that CA as their sole trust
+anchor. The token exchange uses the default class. The host's destination guard enforces
+scheme and address rules for these fetches. It blocks private and loopback dials in both
+classes by default. Setting the global `outbound.block_private_addresses` to `false`
+lifts that default block. Busbar 1.6 removed `advanced.allow_destinations`. A guard
+refusal fails the fetch with diagnostic `BUSBAR-oidc-4031` (`docs/diagnostics.json`),
+which names the host and the endpoint's role.
 
 Unknown config fields are rejected: a typo'd or stray key fails loudly at boot instead of
 being silently ignored. Every settings refusal is a `settings[.<key>]: <reason>` line
@@ -155,7 +164,7 @@ canonical settings to core. Settings that are already canonical are one parse an
 - `jwks_min_refetch_secs` (1.5.5's bound on the plugin's own kid-rotation refetch) is dropped
   with one report line: core rate-limits the refetch of an unknown key now
   (`auth.unknown_key_refresh_s`).
-- An optional setting that is `null` is the same as absent and is dropped.
+- A nullable setting supplied as `null` is dropped. Omit `scopes` or supply an array of scope tokens.
 
 The plugin holds no data of its own, so it has no data marker and nothing to refuse as newer.
 
@@ -167,15 +176,16 @@ The plugin holds no data of its own, so it has no data marker and nothing to ref
 - **No plaintext, loopback or private rule, and no https-only check of `jwks_url`** in the plugin
   (see above): a configured plaintext `jwks_url` loads, and the host's guard decides at the fetch.
 - A successful `{"keys":[]}` JWKS response authoritatively withdraws all signing keys. The
-  previous key set is retained only for a failed fetch or a malformed document.
-- A blank optional setting or `scopes` entry is refused at load; a blank scope a login requests
-  is left out of the authorize URL (RFC 6749 §3.3).
+  previous key set is retained for a failed fetch or a structurally malformed document. The host validates cryptographic key properties when it checks a signature.
+- At load, a blank optional setting or an invalid configured OAuth scope token is refused.
+  A blank scope supplied at login is left out of the authorize URL (RFC 6749 §3.3).
 - A JWT whose JOSE header is not a JSON object, a JWKS that is not an object and a `keys` entry
   that is not an object are refused or skipped as RFC 7515 §4 and RFC 7517 §5 say.
 - A token endpoint's answer that is not a JSON object, or whose `id_token` is missing or not a
   string, is a protocol failure (an outage), never a decline.
-- A token's decoded bytes are held in wiped buffers; the claims document the JSON parser builds is
-  not wiped.
+- Decoded JWT bytes and JSON scratch space use wiped buffers. The parser borrows credential
+  JSON fields from the input or guarded buffers. Verified identity fields such as the subject,
+  display name, and groups are returned as ordinary strings.
 - A request presenting more than one Bearer is refused rather than guessed at.
 
 ## Build
@@ -185,7 +195,7 @@ the version CI uses. busbar is a pinned git dependency (see
 [Dependencies](#dependencies) below).
 
 ```sh
-cargo build --release      # cdylib: target/release/libbusbar_auth_oidc_plugin.{so,dylib}
+cargo build --release --locked -p busbar-auth-oidc-plugin --lib --features dropped-in # cdylib: target/release/libbusbar_auth_oidc_plugin.{so,dylib}
 cargo test                 # unit tests + the suites (see Tests)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check

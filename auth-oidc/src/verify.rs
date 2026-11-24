@@ -53,7 +53,7 @@ fn rejected(why: impl Into<String>) -> Verdict {
 ///
 /// # Errors
 /// FAILED `F_UNAVAILABLE` when the clock cannot be trusted (an outage, never a verdict on the token), and the host's
-/// crypto failure. No key set held is [`Verdict::KeysStale`]: the host fetches one.
+/// crypto failure. If the header is supported and no key set is held, [`Verdict::KeysStale`] asks the host to fetch one.
 pub(crate) fn judge<C: Crypto + ?Sized>(
     crypto: &C,
     keys: Option<&JwkSet>,
@@ -67,7 +67,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         )));
     };
     let mut decoded = SecureVec::zeroed(payload.len());
-    let Ok(claims) = Fields::read(&payload, &mut decoded) else {
+    let Ok(claims) = Fields::read_jwt(&payload, &mut decoded) else {
         return Ok(Verdict::NotMine(Cow::Borrowed(
             "the bearer's payload is not JSON: not this provider's credential",
         )));
@@ -97,10 +97,6 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         Ok(parts) => parts,
         Err(why) => return Ok(rejected(format!("the token is malformed: {why}"))),
     };
-    // No key set held: the host must fetch one (KEYS_STALE), not an outage.
-    let Some(keys) = keys else {
-        return Ok(Verdict::KeysStale);
-    };
     let alg = text(&parts.header.alg);
     if alg != ALG_RS256 && alg != ALG_ES256 {
         return Ok(rejected(format!(
@@ -108,8 +104,16 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             untrusted(alg)
         )));
     }
-    let kid = parts.header.kid.as_deref().map(text).unwrap_or_default();
-    // What the last key tried made of the token: none tried is a key id the held set does not name.
+    if parts.header.crit {
+        return Ok(rejected(
+            "the header names critical extensions this verifier does not implement",
+        ));
+    }
+    let Some(keys) = keys else {
+        return Ok(Verdict::KeysStale);
+    };
+    let kid = parts.header.kid.as_deref().map(text);
+    // What the last key tried made of the token. An empty selection asks the host to refresh the set.
     let mut checked = None;
     for key in keys.select(kid, alg) {
         checked = Some(jwt::verify_signature(crypto, &parts, key)?);
@@ -134,8 +138,9 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             code: auth::EXPIRED,
             why: String::from("the token has expired"),
         }),
-        Err(Rejection::Claims(why)) => Ok(rejected(format!(
-            "the token's claims do not validate: {why}"
+        Err(other) => Ok(rejected(format!(
+            "the token's claims do not validate: {}",
+            other.words()
         ))),
     }
 }

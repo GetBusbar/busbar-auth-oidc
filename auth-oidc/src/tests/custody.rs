@@ -56,8 +56,16 @@ fn credential_form_growth_preserves_every_encoded_byte() {
 fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[cfg(target_os = "linux")]
+    use busbar_plugin_test::canary_scan::{WipeProof, CANARY_LEN, OFFSET, PAYLOAD_LEN};
+
+    const SECRET_SUFFIX: &[u8] = b"secret & value";
+
     struct PendingHost {
         inner: Host,
+        secret: Mutex<Option<SecureVec>>,
+        #[cfg(target_os = "linux")]
+        expected_canary: Mutex<Option<SecureVec>>,
         entered: AtomicBool,
         cancelled: AtomicBool,
     }
@@ -88,19 +96,31 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
         fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec, CryptoErr> {
             self.inner.digest(hash, data)
         }
-        async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {
-            self.inner.secret(handle).await
+        async fn secret(&self, _: SecretHandle) -> Result<SecureVec, NeedErr> {
+            self.secret.lock().unwrap().take().ok_or(NeedErr::Absent)
         }
         async fn call(&self, call: &Call<'_>) -> Result<Answer, NeedErr> {
             let _cancelled = Cancelled(&self.cancelled);
-            let verifier = format!("&code_verifier={RFC_VERIFIER}&");
+            let mut fields = call.body.rsplit(|&byte| byte == b'&');
+            let payload = fields
+                .next()
+                .and_then(|field| field.strip_prefix(b"client_secret="))
+                .and_then(|secret| secret.strip_suffix(b"secret%20%26%20value"))
+                .expect("the form ends with the encoded client secret");
+            assert!(fields
+                .filter_map(|field| field.strip_prefix(b"code_verifier="))
+                .any(|value| value == RFC_VERIFIER.as_bytes()));
+            #[cfg(target_os = "linux")]
+            {
+                let expected = self.expected_canary.lock().unwrap().take().unwrap();
+                assert_eq!(payload.len(), PAYLOAD_LEN);
+                assert!(&payload[OFFSET..OFFSET + CANARY_LEN] == expected.as_slice());
+            }
+            #[cfg(not(target_os = "linux"))]
+            assert!(payload.is_empty());
+            self.entered.store(true, Ordering::SeqCst);
             std::future::poll_fn(|_| {
-                assert!(call.body.ends_with(b"&client_secret=secret%20%26%20value"));
-                assert!(call
-                    .body
-                    .windows(verifier.len())
-                    .any(|part| part == verifier.as_bytes()));
-                self.entered.store(true, Ordering::SeqCst);
+                std::hint::black_box(call.body);
                 Poll::<Result<Answer, NeedErr>>::Pending
             })
             .await
@@ -109,10 +129,24 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
             self.inner.log(level, error, msg);
         }
     }
-    let mut inner = Host::new();
-    inner.secret = Some(b"secret & value".to_vec());
+    #[cfg(target_os = "linux")]
+    let (mut proof, secret, expected_canary) = {
+        let proof = WipeProof::new_text();
+        let mut secret = SecureVec::zeroed(PAYLOAD_LEN + SECRET_SUFFIX.len());
+        secret[..PAYLOAD_LEN].fill(b'.');
+        secret[PAYLOAD_LEN..].copy_from_slice(SECRET_SUFFIX);
+        let canary = &mut secret[OFFSET..OFFSET + CANARY_LEN];
+        proof.write_canary(canary);
+        let expected_canary = SecureVec::from(&*canary);
+        (proof, secret, expected_canary)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let secret = SecureVec::from(SECRET_SUFFIX);
     let host = PendingHost {
-        inner,
+        inner: Host::new(),
+        secret: Mutex::new(Some(secret)),
+        #[cfg(target_os = "linux")]
+        expected_canary: Mutex::new(Some(expected_canary)),
         entered: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
     };
@@ -125,7 +159,12 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
     assert!(future.as_mut().poll(&mut context).is_pending());
     assert!(host.entered.load(Ordering::SeqCst));
     assert!(!host.cancelled.load(Ordering::SeqCst));
+    // The host moved the source secret into login and dropped the comparison buffer before yielding.
+    #[cfg(target_os = "linux")]
+    proof.assert_held("the pending token exchange still borrows the credential form");
     drop(future);
+    #[cfg(target_os = "linux")]
+    proof.assert_absent("cancelling the token exchange wipes the credential form");
     assert!(host.cancelled.load(Ordering::SeqCst));
     assert!(host.inner.logs().is_empty());
 }

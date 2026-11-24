@@ -32,15 +32,36 @@ use busbar_plugin_abi::auth::{self, tag as atag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{ct_eq, level, Hash};
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::records::{Records, Reply, Writer};
+use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 
+use crate::claims::Verifier;
 use crate::form::{query_value, Form};
-use crate::http::{outage, plain_word, FORM_HEADERS, MAX_BODY};
+use crate::http::{outage, with_retry_after, Endpoint, FORM_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
 use crate::jwt;
 use crate::keys::Provider;
 use crate::verify::{judge, Verdict};
+
+/// Authorization callback error codes safe to name in logs (RFC 6749 §4.1.2.1 and OIDC Core §3.1.2.6).
+const CALLBACK_ERRORS: &[&str] = &[
+    "invalid_request",
+    "unauthorized_client",
+    "access_denied",
+    "unsupported_response_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "interaction_required",
+    "login_required",
+    "account_selection_required",
+    "consent_required",
+    "invalid_request_uri",
+    "invalid_request_object",
+    "request_not_supported",
+    "request_uri_not_supported",
+    "registration_not_supported",
+];
 
 /// The RFC 6749 §5.2 error codes a token endpoint answers a refused exchange with.
 const OAUTH_ERRORS: &[&str] = &[
@@ -60,7 +81,7 @@ pub(crate) const VERIFIER_LEN: usize = 43;
 const STATE_ISSUER_LEN: usize = 2;
 
 /// BEGIN's inputs.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Begin {
     connect: bool,
     redirect_uri: Option<String>,
@@ -70,6 +91,7 @@ pub(crate) struct Begin {
 }
 
 /// COMPLETE's inputs.
+#[derive(Default)]
 pub(crate) struct Complete {
     connect: bool,
     callback_query: Option<SecureVec>,
@@ -93,39 +115,39 @@ impl Step {
     /// # Errors
     /// `R_UNSUPPORTED` for another step, `R_INVALID` for records that do not frame or are not text.
     pub(crate) fn parse(step: u32, bytes: &[u8]) -> Result<Step, Fail> {
-        let (mut connect, mut redirect_uri, mut nonce) = (false, None, None);
-        let (mut state_key, mut scope) = (None, None);
-        let (mut callback_query, mut state) = (None, None);
+        let mut begin = Begin::default();
+        let mut complete = Complete::default();
         for rec in Records::new(bytes) {
             let rec = rec?;
             match rec.tag {
-                atag::L_CONNECT => connect = true,
-                atag::L_REDIRECT_URI => redirect_uri = Some(rec.text()?),
-                atag::L_STATE_KEY => state_key = Some(rec.text()?),
-                atag::L_NONCE => nonce = Some(rec.text()?),
-                atag::L_SCOPE => scope = Some(rec.text()?),
-                atag::L_CALLBACK_QUERY => callback_query = Some(rec.text()?.as_bytes()),
-                atag::L_STATE => state = Some(rec.body),
+                atag::L_CONNECT => {
+                    begin.connect = true;
+                    complete.connect = true;
+                }
+                atag::L_REDIRECT_URI => {
+                    let uri = rec.text()?.to_owned();
+                    complete.redirect_uri = Some(uri.clone());
+                    begin.redirect_uri = Some(uri);
+                }
+                atag::L_STATE_KEY => begin.state_key = Some(rec.text()?.to_owned()),
+                atag::L_NONCE => {
+                    let nonce = rec.text()?.to_owned();
+                    complete.nonce = Some(nonce.clone());
+                    begin.nonce = Some(nonce);
+                }
+                atag::L_SCOPE => begin.scope = Some(rec.text()?.to_owned()),
+                atag::L_CALLBACK_QUERY => {
+                    complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()))
+                }
+                atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
                 // L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) fall here: the PKCE pair is this
                 // plugin's own, never core's.
                 _ => {}
             }
         }
         match step {
-            auth::LOGIN_BEGIN => Ok(Step::Begin(Begin {
-                connect,
-                redirect_uri: redirect_uri.map(str::to_owned),
-                state_key: state_key.map(str::to_owned),
-                nonce: nonce.map(str::to_owned),
-                scope: scope.map(str::to_owned),
-            })),
-            auth::LOGIN_COMPLETE => Ok(Step::Complete(Complete {
-                connect,
-                redirect_uri: redirect_uri.map(str::to_owned),
-                nonce: nonce.map(str::to_owned),
-                callback_query: callback_query.map(SecureVec::from),
-                state: state.map(SecureVec::from),
-            })),
+            auth::LOGIN_BEGIN => Ok(Step::Begin(begin)),
+            auth::LOGIN_COMPLETE => Ok(Step::Complete(complete)),
             _ => Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "this plugin serves redirect logins only",
@@ -192,19 +214,30 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         ));
     };
     let cfg = provider.config();
-    let extra = input.scope.as_deref().unwrap_or_default();
+    if cfg.token_endpoint.is_none()
+        && provider
+            .discovered()
+            .is_some_and(|metadata| metadata.token_endpoint.is_none())
+    {
+        return Err(missing_token_endpoint(io));
+    }
+    let extra: Vec<&str> = input
+        .scope
+        .as_deref()
+        .map(|s| s.split_whitespace().collect())
+        .unwrap_or_default();
     let (verifier, challenge) = pkce_pair(io)?;
     let state = state_of(&cfg.issuer, &verifier)?;
     drop(verifier);
     let url = authorize_url(
         &endpoint,
         cfg.client_id(),
-        &scope_value(&cfg.scopes, extra),
+        &scope_value(&cfg.scopes, &extra),
         redirect_uri,
         state_key,
         &challenge,
         nonce,
-    );
+    )?;
     let mut reply = Reply::new();
     reply.put_text(atag::REDIRECT, &url)?;
     reply.put(atag::STATE, &state)?;
@@ -325,20 +358,31 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     let query =
         std::str::from_utf8(query).map_err(|_| invalid("the callback query is not UTF-8"))?;
     if let Some(error) = query_value(query, "error") {
-        // The provider declined the user (access_denied, login_required, ...): not an outage.
-        let word = std::str::from_utf8(&error)
-            .ok()
-            .filter(|word| plain_word(word))
-            .unwrap_or("?");
+        let code = CALLBACK_ERRORS
+            .iter()
+            .copied()
+            .find(|code| code.as_bytes() == error.as_slice())
+            .unwrap_or("an unrecognized error");
+        let (log_level, failure) = if matches!(code, "server_error" | "temporarily_unavailable") {
+            (
+                level::WARN,
+                Fail::failed_because(
+                    failed::F_UPSTREAM,
+                    "the authorization endpoint is unavailable",
+                ),
+            )
+        } else {
+            (
+                level::INFO,
+                Fail::refused_because(refused::R_DENIED, "the provider declined the login"),
+            )
+        };
         io.log(
-            level::INFO,
+            log_level,
             0,
-            &format!("the provider answered the callback with error {word}; login declined"),
+            &format!("the authorization endpoint reported {code}"),
         );
-        return Err(Fail::refused_because(
-            refused::R_DENIED,
-            "the provider declined the login",
-        ));
+        return Err(failure);
     }
     let (Some(code), Some(redirect_uri)) = (
         query_value(query, "code").filter(|c| !c.is_empty()),
@@ -351,19 +395,10 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(invalid("the callback lacks what the token exchange needs"));
     };
+    drop(input.callback_query);
     let code_text =
         std::str::from_utf8(&code).map_err(|_| invalid("the callback code is not UTF-8"))?;
-    let Some(token_url) = provider.token_endpoint(io).await? else {
-        io.log(
-            level::WARN,
-            0,
-            "no token_endpoint is configured and the discovery document names none; login unavailable",
-        );
-        return Err(Fail::failed_because(
-            failed::F_UNAVAILABLE,
-            "no token_endpoint is configured or discovered",
-        ));
-    };
+    let mut token_url = token_endpoint_for_login(io, provider).await?;
     let secret: Option<SecureVec> = match cfg.secret() {
         Some(handle) => {
             let value = io.secret(handle).await?;
@@ -391,7 +426,15 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         Some(secret) => form.pair("client_secret", secret),
         None => form,
     };
+    // The encoded form owns the bytes needed for the POST. Release the spent inputs
+    // before the network wait and any later JWKS retry.
+    drop(code);
+    drop(input.state);
     drop(secret);
+    // A secret Need can suspend this login while a refresh changes its discovered endpoint.
+    if cfg.secret().is_some() && cfg.token_endpoint.is_none() {
+        token_url = token_endpoint_for_login(io, provider).await?;
+    }
     let call = Call {
         method: "POST",
         url: &token_url,
@@ -402,23 +445,35 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         cert: None,
         egress: egress::DEFAULT,
     };
-    let answer = io
-        .call(&call)
-        .await
-        .map_err(|e| provider.reports().unreached(io, e, "token", &token_url))?;
+    let answer = io.call(&call).await.map_err(|e| {
+        provider
+            .reports()
+            .unreached(io, e, Endpoint::Token, &token_url)
+    })?;
     drop(form);
     if !(200..300).contains(&answer.status) {
         return Err(refused_exchange(io, &answer));
     }
-    let id_token = id_token_of(&answer.body)?;
-    drop(answer);
+    let id_token =
+        id_token_of(&answer.body).map_err(|fail| with_retry_after(fail, &answer, io.now_s()))?;
     let id_token_text = std::str::from_utf8(&id_token).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint's id_token is not UTF-8",
         )
     })?;
-    if !nonce_binds(id_token_text, nonce) {
+    let bound = nonce_binds(id_token_text, nonce).ok_or_else(|| {
+        with_retry_after(
+            Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the token endpoint returned an unreadable ID token payload",
+            ),
+            &answer,
+            io.now_s(),
+        )
+    })?;
+    drop(answer);
+    if !bound {
         io.log(
             level::WARN,
             0,
@@ -426,29 +481,26 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(security("the id_token does not carry this login's nonce"));
     }
-    let verifier = provider.login_verifier();
-    let mut verdict = judge(
-        io,
-        provider.keys().as_deref(),
-        verifier,
-        id_token_text,
-        io.now_s(),
-    )?;
+    let verifier = Verifier::for_id_token(&cfg.issuer, cfg.client_id(), cfg.role_claim());
+    let held = provider.keys();
+    let mut verdict = judge(io, held.as_deref(), &verifier, id_token_text, io.now_s())?;
     if verdict == Verdict::KeysStale {
-        // Login is not `verify`: it may do I/O, so an unknown key id is one refetch of the key set, once.
-        provider.refresh_keys(io).await?;
-        verdict = judge(
-            io,
-            provider.keys().as_deref(),
-            verifier,
-            id_token_text,
-            io.now_s(),
-        )?;
+        let keys = provider.login_keys(io, held).await?;
+        verdict = judge(io, keys.as_deref(), &verifier, id_token_text, io.now_s())?;
     }
     match verdict {
         Verdict::Identity(identity) => {
+            if identity.unreadable_groups {
+                io.log(level::WARN, 0, crate::claims::UNREADABLE_GROUPS);
+            }
             let mut reply = Reply::new();
-            crate::write_identity(&mut reply, &identity)?;
+            reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
+            for group in &identity.groups {
+                reply.put_text(tag::ID_GROUP, group)?;
+            }
+            if let Some(name) = &identity.name {
+                reply.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
+            }
             Ok(reply)
         }
         Verdict::NotMine(why) => {
@@ -457,10 +509,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
                 0,
                 &format!("the provider's id_token is not accepted: {why}"),
             );
-            Err(Fail::refused_because(
-                refused::R_DENIED,
-                "the id_token names another issuer",
-            ))
+            Err(security("the id_token does not name the configured issuer"))
         }
         Verdict::Rejected { why, .. } => {
             io.log(level::INFO, 0, &format!("the id_token is rejected: {why}"));
@@ -473,14 +522,33 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
             io.log(
                 level::INFO,
                 0,
-                "the id_token names a key the provider's key set does not hold",
+                "the provider's key set has no unambiguous signing key for the id_token",
             );
             Err(Fail::refused_because(
                 refused::R_DENIED,
-                "the id_token's key is unknown",
+                "the provider could not select a signing key for the id_token",
             ))
         }
     }
+}
+
+async fn token_endpoint_for_login<I: Io>(io: &I, provider: &Provider) -> Result<String, Fail> {
+    provider
+        .token_endpoint(io)
+        .await?
+        .ok_or_else(|| missing_token_endpoint(io))
+}
+
+fn missing_token_endpoint<I: Io>(io: &I) -> Fail {
+    io.log(
+        level::WARN,
+        0,
+        "no token_endpoint is configured and the discovery document names none; login unavailable",
+    );
+    Fail::failed_because(
+        failed::F_UNAVAILABLE,
+        "no token_endpoint is configured or discovered",
+    )
 }
 
 /// What a non-2xx token answer is: a 400 or 401 carrying an RFC 6749 §5.2 error code is the provider declining the
@@ -507,7 +575,7 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
             }
             return Fail::refused_because(
                 refused::R_DENIED,
-                "the token endpoint declined the code",
+                "the token endpoint declined the exchange",
             );
         }
     }
@@ -519,7 +587,7 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
             answer.status
         ),
     );
-    outage("token", answer, io.now_s())
+    outage(Endpoint::Token, answer, None, io.now_s())
 }
 
 /// The RFC 6749 §5.2 error a token-endpoint `body` carries: the allow-listed code; `None` for any other string, or
@@ -565,44 +633,41 @@ fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
     }
 }
 
-/// The nonce binding: `true` when the id_token's (unverified) payload names `nonce` as its `nonce` claim, compared
+/// The nonce binding: `Some(true)` when the id_token's (unverified) payload names `nonce` as its `nonce` claim, compared
 /// in constant time. The binding is checked before the signature only because it is cheap; the signature check
-/// then covers the claim.
-pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> bool {
-    if nonce.is_empty() {
-        return false;
-    }
-    let Some(payload) = jwt::payload(id_token) else {
-        return false;
-    };
+/// then covers the claim. An unreadable compact payload or claims object yields `None`.
+pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> Option<bool> {
+    let payload = jwt::payload(id_token)?;
     let mut decoded = SecureVec::zeroed(payload.len());
-    let Ok(claims) = Fields::read(&payload, &mut decoded) else {
-        return false;
-    };
-    claims
-        .string("nonce")
-        .is_some_and(|claimed| ct_eq(claimed.as_bytes(), nonce.as_bytes()))
+    let claims = Fields::read_jwt(&payload, &mut decoded).ok()?;
+    claims.is_object().then(|| {
+        !nonce.is_empty()
+            && claims
+                .string("nonce")
+                .is_some_and(|claimed| ct_eq(claimed.as_bytes(), nonce.as_bytes()))
+    })
 }
 
 /// The space-delimited `scope` value: always `openid` first, then the configured scopes and the login's `extra`
 /// ones, deduped (each entry as given). A blank entry is left out: a scope-token is never empty (RFC 6749 §3.3).
-pub(crate) fn scope_value(configured: &[String], extra: &str) -> String {
-    let mut scopes: Vec<&str> = vec!["openid"];
+pub(crate) fn scope_value(configured: &[String], extra: &[&str]) -> String {
+    let mut scopes = String::from("openid");
+    let mut seen = std::collections::HashSet::new();
     for s in configured
         .iter()
         .map(String::as_str)
-        .chain(extra.split_whitespace())
+        .chain(extra.iter().copied())
     {
-        if !s.trim().is_empty() && !scopes.contains(&s) {
-            scopes.push(s);
+        if s != "openid" && !s.trim().is_empty() && seen.insert(s) {
+            scopes.push(' ');
+            scopes.push_str(s);
         }
     }
-    scopes.join(" ")
+    scopes
 }
 
-/// The OAuth authorization-code authorize URL at `endpoint`: `response_type=code`, `client_id`, `redirect_uri`,
-/// `scope`, `state`, PKCE `code_challenge` with `code_challenge_method=S256`, and `nonce`. Structurally cannot
-/// contain a `client_secret`.
+/// The OAuth authorization-code request URL at a validated, fragment-free `endpoint`. The generated parameters
+/// replace any values for the same names in the endpoint query. All other parameters retain their original encoding.
 pub(crate) fn authorize_url(
     endpoint: &str,
     client_id: &str,
@@ -611,19 +676,45 @@ pub(crate) fn authorize_url(
     state: &str,
     code_challenge: &str,
     nonce: &str,
-) -> String {
-    let query = Form::new()
-        .pair("response_type", "code")
-        .pair("client_id", client_id)
-        .pair("redirect_uri", redirect_uri)
-        .pair("scope", scope)
-        .pair("state", state)
-        .pair("code_challenge", code_challenge)
-        .pair("code_challenge_method", "S256")
-        .pair("nonce", nonce);
-    let query = query.as_query();
-    let sep = if endpoint.contains('?') { '&' } else { '?' };
-    format!("{endpoint}{sep}{query}")
+) -> Result<String, Fail> {
+    // Serialize the absolute URL the settings/discovery validator understood.
+    // Browsers can resolve a raw spelling without the authority slashes as a relative reference.
+    let parsed = url::Url::parse(endpoint).map_err(|_| {
+        Fail::failed_because(
+            failed::F_PROTOCOL,
+            "the authorization endpoint is not a URL",
+        )
+    })?;
+    let endpoint = parsed.as_str();
+    let fields = [
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("scope", scope),
+        ("state", state),
+        ("code_challenge", code_challenge),
+        ("code_challenge_method", "S256"),
+        ("nonce", nonce),
+    ];
+    let (base, existing_query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+    let mut url = String::from(base);
+    url.push('?');
+    for pair in existing_query.split('&') {
+        let Some((name, _)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
+            continue;
+        };
+        if !fields.iter().any(|(field, _)| *field == name.as_ref()) {
+            url.push_str(pair);
+            url.push('&');
+        }
+    }
+
+    let mut query = Form::new();
+    for (name, value) in fields {
+        query = query.pair(name, value);
+    }
+    url.push_str(&query.into_query());
+    Ok(url)
 }
 
 #[cfg(test)]

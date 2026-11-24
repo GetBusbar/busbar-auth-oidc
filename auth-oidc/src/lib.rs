@@ -19,16 +19,18 @@
 //!   not name is `KEYS_STALE`: core refreshes once and asks again. The answer states `F_EXPIRES_AT_S` (the token's
 //!   `exp`); this plugin names no cache time, so core's default applies, bounded by that expiry.
 //! * `login` (async, `FB_LOGIN_REDIRECT`): BEGIN answers the authorize URL, COMPLETE the token exchange and the
-//!   verified `id_token`'s identity (module `login`).
-//! * `refresh` (async): re-fetch the discovery document and the key set, and state `F_NEXT_REFRESH_S`.
+//!   verified `id_token`'s identity (module `login`). Keys fetched for a login retry stay local to that request.
+//! * `refresh` (async): re-fetch discovery when a setting omits an endpoint, re-fetch the key set, and state
+//!   `F_NEXT_REFRESH_S`.
 //!
 //! **Core owns the rest** (IF §12.2, §12.28, §17 P r21 to r23): the verdict cache (this plugin holds none, and has no
 //! `verdicts` module), the redaction of secrets, the single-flight and rate limit of a refresh, the retry and the
 //! page a login outage shows. Discovery and the key set go out as FETCH Needs, egress OPEN_WEB (public roots only), or
 //! egress DEFAULT when an operator CA is set (the open-web class refuses an added anchor; core trusts that CA
-//! alone); the token call as a FETCH, egress DEFAULT. The plugin has no HTTP client, no TLS, no socket, no crypto and no plaintext or loopback
-//! rule of its own (TRANSPORT-SECURITY-POLICY §5): `check` declares every URL the settings name through
-//! `Endpoints`, and the host's destination guard decides.
+//! alone). The token call uses FETCH with egress DEFAULT. The host supplies HTTP and cryptography and enforces
+//! destination policy (TRANSPORT-SECURITY-POLICY §5). Through `Endpoints`, `check` declares the discovery URL when
+//! needed and the JWKS and token URLs when configured. The authorization URL goes to the browser as a redirect,
+//! and the host checks URLs learned from discovery at fetch time.
 //!
 //! ## `open` is the migration
 //!
@@ -115,9 +117,9 @@ impl Oidc {
     async fn warm<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let cfg = self.provider.config();
         if cfg.jwks_url.is_none() {
-            self.provider.discover(io).await?;
+            self.provider.warm_discovery(io).await?;
         } else if cfg.needs_discovery() {
-            if let Err(e) = self.provider.discover(io).await {
+            if let Err(e) = self.provider.warm_discovery(io).await {
                 io.log(
                     level::WARN,
                     0,
@@ -125,7 +127,7 @@ impl Oidc {
                 );
             }
         }
-        if let Err(e) = self.provider.refresh_keys(io).await {
+        if let Err(e) = self.provider.warm_keys(io).await {
             io.log(
                 level::WARN,
                 0,
@@ -137,27 +139,12 @@ impl Oidc {
 
     /// The `refresh` body over any host.
     async fn refreshed<I: Io>(&self, io: &I) -> Result<Reply, Fail> {
-        let cfg = self.provider.config();
-        if cfg.needs_discovery() {
-            if let Err(e) = self.provider.discover(io).await {
-                // What was held keeps serving; with nothing held and no configured key-set URL there is nothing
-                // to fetch the keys from.
-                if self.provider.discovered().is_none() && cfg.jwks_url.is_none() {
-                    return Err(e);
-                }
-                io.log(
-                    level::WARN,
-                    0,
-                    &format!(
-                        "the discovery document could not be refreshed: {}",
-                        e.text()
-                    ),
-                );
-            }
-        }
-        self.provider.refresh_keys(io).await?;
+        self.provider.refresh(io).await?;
         let mut reply = Reply::new();
-        reply.put_fact(auth::F_NEXT_REFRESH_S, cfg.jwks_ttl_secs())?;
+        reply.put_fact(
+            auth::F_NEXT_REFRESH_S,
+            self.provider.config().jwks_ttl_secs(),
+        )?;
         Ok(reply)
     }
 }
@@ -202,8 +189,7 @@ impl Open for Oidc {
             .secret_path("/client_secret")
             .trust_path("/ca_cert_pem")
             .errors(ERRORS)
-            // Both names until E01 phase 2: the cohort engine reads only D_CRED_HEADER.
-            .item_text(atag::D_CRED_HEADER, AUTHORIZATION_HEADER)
+            // The credential line (D_CARRIER): core strips it upstream whatever the verdict.
             .item_pod_nested(
                 atag::D_CARRIER,
                 &auth::CarrierRec {
@@ -227,7 +213,13 @@ const VF_AUDIENCE_MAX: usize = 512;
 /// fact; a multi-audience token states none). VF_BOUND is never stated: this plugin verifies no sender-constraint
 /// proof (RFC 9449), so it never claims one was verified.
 pub(crate) fn verdict_answer<W: Writer>(out: &mut W, identity: &Identity) -> Result<(), Full> {
-    write_identity(out, identity)?;
+    out.put_text(tag::ID_SUBJECT, &identity.subject)?;
+    for group in &identity.groups {
+        out.put_text(tag::ID_GROUP, group)?;
+    }
+    if let Some(name) = &identity.name {
+        out.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
+    }
     out.put_fact(auth::F_EXPIRES_AT_S, identity.expires_at)?;
     out.put_fact(auth::VF_LIVE_UNTIL, identity.expires_at)?;
     if let Some(audience) = identity
@@ -236,18 +228,6 @@ pub(crate) fn verdict_answer<W: Writer>(out: &mut W, identity: &Identity) -> Res
         .filter(|audience| (1..=VF_AUDIENCE_MAX).contains(&audience.len()))
     {
         out.put_fact_text(auth::VF_AUDIENCE, audience)?;
-    }
-    Ok(())
-}
-
-/// The identity records shared by successful verification and browser login replies.
-fn write_identity<W: Writer>(out: &mut W, identity: &Identity) -> Result<(), Full> {
-    out.put_text(tag::ID_SUBJECT, &identity.subject)?;
-    for group in &identity.groups {
-        out.put_text(tag::ID_GROUP, group)?;
-    }
-    if let Some(name) = &identity.name {
-        out.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
     }
     Ok(())
 }
@@ -270,7 +250,7 @@ fn header_text(value: &[u8]) -> Option<&str> {
 fn bearer_of_text(text: &str) -> Option<&str> {
     let (scheme, token) = text.split_once(' ')?;
     let token = token.trim_start_matches(' ');
-    (scheme.eq_ignore_ascii_case(BEARER_SCHEME) && !token.is_empty()).then_some(token)
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// What the request's `authorization` lines come to.
@@ -302,7 +282,7 @@ fn presented<'r>(req: &'r AuthReq<'_>) -> Presented<'r> {
 }
 
 impl Auth for Oidc {
-    /// Judge the Bearer. The `authorization` line is declared (`D_CRED_HEADER`, `D_CARRIER`), so core strips it upstream whatever
+    /// Judge the Bearer. The `authorization` line is declared (`D_CARRIER`), so core strips it upstream whatever
     /// the verdict and keys its verdict cache on it.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
         let token = match presented(req) {
@@ -326,10 +306,7 @@ impl Auth for Oidc {
         )? {
             Verdict::Identity(identity) => {
                 if identity.unreadable_groups {
-                    h.log(
-                        level::WARN,
-                        "the role claim holds values that are not strings; only string roles are used",
-                    );
+                    h.log(level::WARN, claims::UNREADABLE_GROUPS);
                 }
                 verdict_answer(out, &identity)?;
                 Ok(())

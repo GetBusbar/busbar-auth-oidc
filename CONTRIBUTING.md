@@ -36,10 +36,12 @@ this does not make the two complete dependency graphs or every resolved version 
 
 ## Before you open a pull request
 
+The example uses the Linux runner's `.so` artifact. A macOS runner produces `libbusbar_auth_oidc_plugin.dylib`.
+
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-auth-oidc-plugin --lib
+cargo build --release --locked -p busbar-auth-oidc-plugin --lib --features dropped-in
 BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_oidc_plugin.so" cargo test --release --workspace --locked
 ```
 

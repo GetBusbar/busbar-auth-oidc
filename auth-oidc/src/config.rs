@@ -86,7 +86,7 @@ impl Config {
     pub(crate) fn discovery_url(&self) -> String {
         format!(
             "{}/.well-known/openid-configuration",
-            self.issuer.trim_end_matches('/')
+            self.issuer.strip_suffix('/').unwrap_or(&self.issuer)
         )
     }
 
@@ -102,13 +102,10 @@ impl Config {
         self.trust.map_or(TrustHandle::NONE, TrustHandle)
     }
 
-    /// The egress class of the issuer's own documents (discovery and the key set). With no operator CA the issuer
-    /// is a public destination: open web, the public roots only. An operator CA means the operator pinned a
-    /// destination of their own (a private or internally-rooted IdP): the open-web class trusts the public roots
-    /// only and refuses an added anchor, so these Needs go out in the default class carrying the instance's trust
-    /// anchor, which core makes the only root of the dial (never the public roots beside it). Its private and
-    /// loopback addresses stay the host guard's: reached only when `outbound.block_private_addresses` is false
-    /// (core's PRIVATE_REFUSED_IN holds the default class).
+    /// Discovery and key-set fetches use the open-web egress class with public roots by default.
+    /// An operator CA switches them to the default class with that CA as the sole trust anchor.
+    /// The host guard applies `outbound.block_private_addresses` to private and loopback
+    /// destinations in both classes.
     pub(crate) fn issuer_egress(&self) -> u32 {
         if self.trust.is_some() {
             egress::DEFAULT
@@ -135,6 +132,7 @@ impl Config {
         let mut notes = Vec::new();
         for (key, member) in members.iter() {
             if let Some((_, note)) = RETIRED.iter().find(|(name, _)| *name == key) {
+                optional_u64(value, key)?;
                 notes.push((*note).to_owned());
             } else if !KNOWN.contains(&key) {
                 return Err(config_refusal(format!(
@@ -151,6 +149,12 @@ impl Config {
         if issuer.trim() != issuer {
             return Err(config_refusal(
                 "settings.issuer: must not have surrounding whitespace",
+            ));
+        }
+        // Browser login state stores the issuer's UTF-8 length in a u16.
+        if issuer.len() > usize::from(u16::MAX) {
+            return Err(config_refusal(
+                "settings.issuer: must be at most 65535 bytes in UTF-8",
             ));
         }
         let audience = required(value, "audience")?;
@@ -319,8 +323,9 @@ fn optional_ref(value: &Value, key: &str, tag: &str) -> Result<Option<u32>, Fail
         .filter(|o| o.len() == 1)
         .and_then(|_| member.get(tag))
         .and_then(|n| n.as_u64())
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| *n >= 1);
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .map(u32::from);
     bound.map(Some).ok_or_else(|| {
         config_refusal(format!(
             "settings.{key}: must be a reference core binds ({{\"{tag}\": n}}), not a literal"
@@ -328,7 +333,7 @@ fn optional_ref(value: &Value, key: &str, tag: &str) -> Result<Option<u32>, Fail
     })
 }
 
-/// The `scopes` list: strings, none blank.
+/// The `scopes` list: one RFC 6749 §3.3 scope-token per string.
 fn scopes(value: &Value) -> Result<Vec<String>, Fail> {
     let Some(member) = value.get("scopes") else {
         return Ok(Vec::new());
@@ -338,25 +343,32 @@ fn scopes(value: &Value) -> Result<Vec<String>, Fail> {
     };
     let mut out = Vec::with_capacity(list.len());
     for (at, entry) in list.iter().enumerate() {
-        match entry.as_str() {
-            Some(scope) if !scope.trim().is_empty() => out.push(scope.to_owned()),
-            Some(_) => {
-                return Err(config_refusal(format!(
-                    "settings.scopes[{at}]: a scope must not be blank"
-                )))
-            }
-            None => {
-                return Err(config_refusal(format!(
-                    "settings.scopes[{at}]: must be a string"
-                )))
-            }
+        let Some(scope) = entry.as_str() else {
+            return Err(config_refusal(format!(
+                "settings.scopes[{at}]: must be a string"
+            )));
+        };
+        if scope.is_empty()
+            || !scope
+                .bytes()
+                .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+        {
+            return Err(config_refusal(format!(
+                "settings.scopes[{at}]: must be one OAuth scope token (RFC 6749 §3.3)"
+            )));
         }
+        out.push(scope.to_owned());
     }
     Ok(out)
 }
 
 /// `value` as a URL of the settings key `key`: parsable, http or https, no control characters.
 fn url_of(key: &str, value: &str) -> Result<url::Url, Fail> {
+    if value.trim() != value {
+        return Err(config_refusal(format!(
+            "settings.{key}: must not have surrounding whitespace"
+        )));
+    }
     let parsed = url::Url::parse(value)
         .map_err(|_| config_refusal(format!("settings.{key}: must be a valid URL")))?;
     if value.chars().any(char::is_control) {

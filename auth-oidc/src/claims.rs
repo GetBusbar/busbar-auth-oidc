@@ -10,7 +10,6 @@
 //! it by the `F_EXPIRES_AT_S` this verdict states.
 
 use std::fmt::{self, Write};
-use std::sync::Arc;
 
 use crate::credential_json::{Claims, Text};
 
@@ -74,7 +73,7 @@ pub(crate) struct Identity {
     /// The one audience the token is bound to, when its `aud` names exactly one (a string, or a list of one): the
     /// configured audience, which the `aud` rule proved it is. `None` for a token naming several: which of them a
     /// route wants is core's to judge, so none is stated (E01 VF_AUDIENCE, phase 1).
-    pub audience: Option<Arc<str>>,
+    pub audience: Option<String>,
     /// Whether the role claim held values that are not strings (ignored, and worth a log line).
     pub unreadable_groups: bool,
 }
@@ -88,18 +87,29 @@ pub(crate) enum Rejection {
     Claims(&'static str),
 }
 
+impl Rejection {
+    /// The words for a log line.
+    pub(crate) fn words(&self) -> &'static str {
+        match self {
+            Rejection::Expired => "token has expired",
+            Rejection::Claims(why) => why,
+        }
+    }
+}
+
 /// The pure token VERIFIER: config-derived policy, with the current time passed to each check rather than held.
 pub(crate) struct Verifier {
     issuer: String,
     /// The issuer as the identity id names it (base64url, no padding), encoded once here.
     issuer_namespace: String,
-    audience: Arc<str>,
+    audience: String,
     role_claim: String,
-    /// Whether this verifier judges a browser-login `id_token` (OIDC Core 1.0 §3.1.3.7's authorized-party rules
-    /// against `audience`, the client id) rather than a bearer access token (RFC 9068 §4: `aud` contains the
-    /// resource audience, no `azp` rule).
+    /// Whether to enforce the browser-login ID token requirements (OIDC Core 1.0 §§2 and 3.1.3.7).
     id_token: bool,
 }
+
+pub(crate) const UNREADABLE_GROUPS: &str =
+    "the role claim holds values that are not strings; only string roles are used";
 
 impl Verifier {
     /// The BEARER verifier: `issuer` exactly, an `aud` containing `audience` (RFC 7519 §4.1.3, RFC 9068 §4), groups
@@ -109,14 +119,14 @@ impl Verifier {
         Self {
             issuer_namespace: URL_SAFE_NO_PAD.encode(issuer.as_bytes()),
             issuer: issuer.to_owned(),
-            audience: Arc::from(audience),
+            audience: audience.to_owned(),
             role_claim: role_claim.to_owned(),
             id_token: false,
         }
     }
 
-    /// The browser-login `id_token` verifier: as [`Self::new`] with the OAuth `client_id` as the audience, plus OIDC
-    /// Core 1.0 §3.1.3.7's authorized-party rules against it.
+    /// The browser-login `id_token` verifier requires `iat` and `sub` and trusts only the OAuth `client_id` in
+    /// `aud` and `azp`.
     pub(crate) fn for_id_token(issuer: &str, client_id: &str, role_claim: &str) -> Self {
         Self {
             id_token: true,
@@ -168,24 +178,40 @@ impl Verifier {
                 }
             }
         }
+        if self.id_token && !claims.is_number("iat") {
+            return Err(Rejection::Claims("ID token requires a numeric 'iat' claim"));
+        }
+        let sub = || non_empty_claim(claims.string("sub"));
+        let id_token_sub = if self.id_token {
+            Some(
+                sub()
+                    .filter(|value| value.is_ascii() && value.len() <= 255)
+                    .ok_or(Rejection::Claims(
+                        "ID token requires a nonblank ASCII 'sub' claim of at most 255 characters",
+                    ))?,
+            )
+        } else {
+            None
+        };
         if self.role_claim == DEFAULT_ROLE_CLAIM && is_groups_overage(claims) {
             return Err(Rejection::Claims(
-                "token carries an Entra groups OVERAGE marker (_claim_names/_claim_sources): the user is \
+                "token carries an Entra groups OVERAGE marker (_claim_names.groups or hasgroups): the user is \
                  in too many groups to fit the token, so the 'groups' claim was omitted. busbar does not \
                  call the Graph API to expand it. Switch this app to APP-ROLES and set role_claim: roles \
                  (app-role assignments are bounded and ride in the token), or reduce the user's group \
                  count.",
             ));
         }
+        let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
         let subject = non_empty_claim(claims.string("oid"))
-            .or_else(|| non_empty_claim(claims.string("sub")))
+            .or(id_token_sub)
+            .or_else(sub)
             .ok_or(Rejection::Claims(
                 "token has no non-empty 'oid' or 'sub' claim (both are absent or blank, so no \
                  IMMUTABLE identifier is available); refusing to derive identity from a mutable claim \
                  like preferred_username/upn/email or from an empty subject: this IdP is not OIDC \
                  Core 1.0 compliant (sub is a REQUIRED, non-empty claim)",
             ))?;
-        let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
         let name = ["name", "preferred_username", "upn", "email"]
             .into_iter()
             .find_map(|k| claims.string(k))
@@ -205,18 +231,15 @@ impl Verifier {
             groups,
             expires_at: u64::try_from(exp).unwrap_or(0),
             // The token names exactly one audience and check_audience proved it is the configured one.
-            audience: single_audience.then(|| Arc::clone(&self.audience)),
+            audience: single_audience.then(|| self.audience.clone()),
             unreadable_groups,
         })
     }
 
-    /// The `aud` rule: a string equal to the audience, or a list of strings containing it (and, for an `id_token`,
-    /// no untrusted additional audience without an `azp` naming the trusted client). `Ok(true)` when the `aud`
-    /// names exactly one audience (a string, or a list of one), `Ok(false)` when it names several.
+    /// The `aud` rule: a string equal to the configured audience or a list of strings containing it. An ID token
+    /// can list only the configured client ID. `Ok(true)` for a string or a list of one, `Ok(false)` for a longer list.
     fn check_audience(&self, claims: &impl Claims) -> Result<bool, Rejection> {
-        let trusted = self.audience.as_ref();
-        let azp = self.id_token.then(|| claims.string("azp")).flatten();
-        let azp = azp.as_deref();
+        let trusted = self.audience.as_str();
         let (listed, single) = if let Some(aud) = claims.string("aud") {
             (&*aud == trusted, true)
         } else {
@@ -228,29 +251,29 @@ impl Verifier {
                 trusted_present |= aud == Some(trusted);
                 untrusted_extra |= aud != Some(trusted);
             });
-            let listed = list
-                && strings_only
-                && trusted_present
-                && !(self.id_token && untrusted_extra && azp != Some(trusted));
+            let listed =
+                list && strings_only && trusted_present && !(self.id_token && untrusted_extra);
             (listed, count == 1)
         };
-        let ok = listed && !(self.id_token && claims.has("azp") && azp != Some(trusted));
-        if ok {
-            return Ok(single);
+        if !listed {
+            return Err(Rejection::Claims(if self.id_token {
+                "ID token 'aud' must contain only the configured client ID"
+            } else {
+                "token audience does not contain the configured audience"
+            }));
         }
-        Err(Rejection::Claims(if self.id_token {
-            "token audience does not match the configured client (or lists an untrusted additional \
-             audience without an azp naming the trusted client)"
-        } else {
-            "token audience does not contain the configured audience"
-        }))
+        if self.id_token && claims.has("azp") && claims.string("azp").as_deref() != Some(trusted) {
+            return Err(Rejection::Claims(
+                "ID token 'azp' must match the configured client ID",
+            ));
+        }
+        Ok(single)
     }
 }
 
 /// Detect the Entra groups-overage markers. Present means the token deliberately omitted the groups claim.
 fn is_groups_overage(claims: &impl Claims) -> bool {
-    claims.object_has("_claim_names", "groups")
-        || claims.has("_claim_sources") && !claims.has("groups") && claims.has("_claim_names")
+    claims.object_has("_claim_names", "groups") || claims.is_true("hasgroups")
 }
 
 /// The identity anchor must not be empty or whitespace-only.
@@ -273,4 +296,52 @@ fn string_list(claims: &impl Claims, key: &str) -> (Vec<String>, bool) {
         None => unreadable = true,
     });
     (out, unreadable || !list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_groups_overage;
+    use crate::credential_json::Fields;
+
+    fn assert_groups_overage(metadata: &str, expected: bool) {
+        let value: sonic_rs::Value = sonic_rs::from_str(metadata).expect("test JSON");
+        let mut decoded = vec![0; metadata.len()];
+        let fields = Fields::read_jwt(metadata.as_bytes(), &mut decoded).expect("test JSON");
+        assert_eq!(is_groups_overage(&fields), expected, "borrowed: {metadata}");
+        assert_eq!(is_groups_overage(&value), expected, "Value: {metadata}");
+    }
+
+    #[test]
+    fn only_distributed_groups_are_group_overage() {
+        assert_groups_overage(
+            r#"{"_claim_names":{"address":"source"},"_claim_sources":{"source":{}}}"#,
+            false,
+        );
+        assert_groups_overage(r#"{"_claim_names":{},"_claim_sources":null}"#, false);
+        assert_groups_overage(r#"{"_claim_names":{"groups":"source"}}"#, true);
+        assert_groups_overage(r#"{"_claim_names":{"groups":null}}"#, true);
+    }
+
+    #[test]
+    fn only_boolean_true_hasgroups_is_group_overage() {
+        assert_groups_overage(r#"{"hasgroups": true }"#, true);
+        for metadata in [
+            r#"{"hasgroups":false}"#,
+            r#"{"hasgroups":null}"#,
+            r#"{"hasgroups":"true"}"#,
+            r#"{"hasgroups":1}"#,
+            r#"{"hasgroups":[true]}"#,
+            r#"{"hasgroups":{}}"#,
+        ] {
+            assert_groups_overage(metadata, false);
+        }
+    }
+
+    #[test]
+    fn jwt_group_marker_uses_the_last_top_level_member() {
+        let metadata = br#"{"hasgroups":false,"hasgroups":true}"#;
+        let mut decoded = [0; 64];
+        let fields = Fields::read_jwt(metadata, &mut decoded).expect("test JWT claims");
+        assert!(is_groups_overage(&fields));
+    }
 }

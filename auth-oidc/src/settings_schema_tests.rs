@@ -3,7 +3,7 @@
 
 //! The embedded schema (what core validates the bound settings against before `check` and `open`) and the plugin's
 //! own settings reader agree on representative settings: each document is accepted by both or refused by both.
-//! URL validity is the reader's alone (the schema states no URL format), so no case here turns on it.
+//! The reader also checks URL validity and the issuer UTF-8 byte limit.
 
 use serde_json::{json, Value};
 
@@ -60,14 +60,35 @@ fn the_schema_matches_the_settings_reader() {
         ("jwks_ttl_secs", json!(-1), false),
         ("jwks_ttl_secs", json!("soon"), false),
         ("jwks_min_refetch_secs", json!(60), true),
+        ("jwks_min_refetch_secs", Value::Null, true),
+        ("jwks_min_refetch_secs", json!("invalid"), false),
+        (
+            "authorization_endpoint",
+            json!("https://id.example/a "),
+            false,
+        ),
         ("ca_cert_pem", json!({"$trust": 1}), true),
+        ("ca_cert_pem", json!({"$trust": 65535}), true),
+        ("ca_cert_pem", json!({"$trust": 65536}), false),
         ("ca_cert_pem", json!({"$trust": 0}), false),
         ("ca_cert_pem", json!("-----BEGIN CERTIFICATE-----"), false),
         ("client_secret", json!({"$secret": 2}), true),
+        ("client_secret", json!({"$secret": 65536}), false),
         ("client_secret", json!({"$secret": 2, "extra": 1}), false),
         ("client_secret", json!("hunter2"), false),
         ("scopes", json!(["profile"]), true),
+        (
+            "scopes",
+            json!(["!", "#", "[", "]", "~", "api://read"]),
+            true,
+        ),
+        ("scopes", json!([""]), false),
         ("scopes", json!(["profile", " "]), false),
+        ("scopes", json!(["profile email"]), false),
+        ("scopes", json!(["profile\n"]), false),
+        ("scopes", json!(["profile\""]), false),
+        ("scopes", json!(["profile\\"]), false),
+        ("scopes", json!(["pröfile"]), false),
         ("scopes", json!("profile"), false),
         ("surprise", json!(1), false),
     ] {

@@ -5,8 +5,8 @@
     "plugin": "oidc",
     "slug": "idp-destination-refused",
     "title": "OIDC identity-provider destination refused",
-    "summary": "An OIDC discovery, key-set or token endpoint was refused by the host's destination guard. The operation fails and the diagnostic is raised once per instance for that refusal. It names the host and the endpoint's role, never a URL path, query or credential. Replaces the plugin's own HTTPS policy diagnostic of the same number.",
-    "action": "Check the identity-provider endpoints and the operator destination allowlist. Use HTTPS and allow only the intended identity-provider hosts.",
+    "summary": "An OIDC discovery, key-set or token endpoint was refused by the host's destination guard. The operation fails and the diagnostic is logged once per endpoint role per instance. The log identifies the destination by the endpoint's role and the first refused hostname. Replaces the plugin's own HTTPS policy diagnostic of the same number.",
+    "action": "Check the refused hostname, its resolved addresses and the endpoint URL. Use HTTPS and verify the host is an intended identity provider. Review the outbound private-address policy if an intended provider uses a private address.",
     "since": "1.6.0",
     "retired": false
   }

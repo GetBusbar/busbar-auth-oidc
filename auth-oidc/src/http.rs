@@ -10,9 +10,13 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
+use busbar_plugin_abi::fail::{fact, failed, Fail};
 use busbar_plugin_abi::host::level;
 use busbar_plugin_abi::need::need::NeedErr;
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
+use time::parsing::Parsed;
+use time::{Date, Month, Time, UtcDateTime};
 
 use crate::io::{Answer, Io};
 
@@ -26,8 +30,12 @@ pub mod errors {
     pub const DESTINATION_REFUSED: u16 = 4031;
 }
 
-/// The headers of a discovery or key-set request.
+/// The headers of a discovery request.
 pub(crate) const JSON_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/json")];
+
+/// A JWKS can use its registered media type or ordinary JSON.
+pub(crate) const JWKS_HEADERS: &[(&str, &[u8])] =
+    &[("accept", b"application/jwk-set+json, application/json")];
 
 /// The headers of the token request: a form body, a JSON answer.
 pub(crate) const FORM_HEADERS: &[(&str, &[u8])] = &[
@@ -38,137 +46,179 @@ pub(crate) const FORM_HEADERS: &[(&str, &[u8])] = &[
 /// The largest body any of these requests may answer.
 pub(crate) const MAX_BODY: u64 = 1 << 20;
 
-/// The destination refusals already raised as the declared diagnostic: each is raised once per instance, not once
-/// per request.
+/// The roles of the provider endpoints this plugin calls.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Endpoint {
+    /// OpenID provider metadata.
+    Discovery,
+    /// The provider's JSON Web Key Set.
+    KeySet,
+    /// The token exchange.
+    Token,
+}
+
+impl Endpoint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::KeySet => "key-set",
+            Self::Token => "token",
+        }
+    }
+}
+
+/// Which endpoint roles have already raised a destination refusal in this instance.
 #[derive(Default)]
 pub(crate) struct Reports {
-    raised: Mutex<HashSet<String>>,
+    raised: Mutex<HashSet<Endpoint>>,
 }
 
 impl Reports {
-    /// Whether the refusal `why` is met for the first time by this instance.
-    fn first(&self, why: &str) -> bool {
-        let mut raised = self.raised.lock().unwrap_or_else(PoisonError::into_inner);
-        !raised.contains(why) && raised.insert(why.to_owned())
+    /// Whether this is the first refusal for the endpoint's role.
+    fn first(&self, endpoint: Endpoint) -> bool {
+        self.raised
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(endpoint)
     }
 
-    /// The Fail for a request whose destination was not reached (or that the host refused to reach). A refusal by
-    /// the host's guard is also raised once as the declared diagnostic, naming the host and the endpoint's role.
-    pub(crate) fn unreached<I: Io>(&self, io: &I, e: NeedErr, what: &str, url: &str) -> Fail {
+    /// The Fail for a request whose destination was not reached (or that the host refused to reach). The first
+    /// guard refusal for each endpoint role also raises the declared diagnostic, naming that destination's host.
+    pub(crate) fn unreached<I: Io>(
+        &self,
+        io: &I,
+        e: NeedErr,
+        endpoint: Endpoint,
+        url: &str,
+    ) -> Fail {
         let fail = Fail::from(e);
         if e != NeedErr::Denied {
             return fail;
         }
-        let parsed = url::Url::parse(url).ok();
-        let host = parsed.as_ref().and_then(url::Url::host_str).unwrap_or("?");
-        let line = format!(
-            "the {what} endpoint at host {host} was refused by the host's destination guard"
-        );
-        if self.first(&line) {
+        if self.first(endpoint) {
+            let parsed = url::Url::parse(url).ok();
+            let host = parsed.as_ref().and_then(url::Url::host_str).unwrap_or("?");
+            let name = endpoint.name();
+            let line = format!(
+                "the {name} endpoint at host {host} was refused by the host's destination guard"
+            );
             io.log(level::WARN, errors::DESTINATION_REFUSED, &line);
         }
         fail.with_error(errors::DESTINATION_REFUSED)
     }
 }
 
-/// The Fail for a provider that answered, but not a 2xx. 408, 429 and 5xx are the provider not serving ([`outage`]); a
-/// 4xx is the provider declining the request (REFUSED).
-pub(crate) fn status_fail(what: &str, answer: &Answer, now_s: u64) -> Fail {
-    if answer.status == 408 || answer.status == 429 || answer.status >= 500 {
-        return outage(what, answer, now_s);
-    }
-    Fail::refused_because(
-        refused::R_DENIED,
-        format!(
-            "the {what} endpoint refused the request (status {})",
-            answer.status
-        ),
-    )
-}
-
 /// The provider not serving: FAILED `F_UPSTREAM` with the provider's status as `FACT_BACKEND_STATUS` and its
 /// `Retry-After`, when it sent one, as `FACT_RETRY_AFTER_S` (core clamps and shows it, IF section 8.3 login outcomes).
-pub(crate) fn outage(what: &str, answer: &Answer, now_s: u64) -> Fail {
-    let mut fail = Fail::failed_because(
+pub(crate) fn outage(endpoint: Endpoint, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
+    let name = endpoint.name();
+    let fail = Fail::failed_because(
         failed::F_UPSTREAM,
         format!(
-            "the {what} endpoint is not serving (status {})",
-            answer.status
+            "the {name} endpoint is not serving ({})",
+            named(answer, code)
         ),
     )
     .with_fact(fact::FACT_BACKEND_STATUS, u64::from(answer.status));
+    with_retry_after(fail, answer, now_s)
+}
+
+/// Carry a provider's delay on failed protocol responses as well as failed HTTP status codes.
+pub(crate) fn with_retry_after(mut fail: Fail, answer: &Answer, now_s: u64) -> Fail {
     let retry_after = answer
         .headers
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"));
-    if let Some(secs) = retry_after.and_then(|(_, v)| retry_after_at(v, now_s)) {
+    let clock = i64::try_from(now_s)
+        .ok()
+        .filter(|&s| crate::claims::clock_or_fail_closed(s) != i64::MAX)
+        .map(|_| now_s);
+    if let Some(secs) = retry_after.and_then(|(_, v)| retry_after_at(v, clock)) {
         fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
     }
     fail
 }
 
-/// Whether `code` is a short plain word (an RFC 6749 error code), safe to put in a Fail text or a log line.
-pub(crate) fn plain_word(code: &str) -> bool {
-    !code.is_empty()
-        && code.len() <= 64
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+/// The status and any supplied error code as a Fail text names them.
+fn named(answer: &Answer, code: Option<&str>) -> String {
+    match code {
+        Some(c) => format!("status {}, error {c}", answer.status),
+        None => format!("status {}", answer.status),
+    }
 }
 
 /// A `Retry-After` header (RFC 9110 §10.2.3) as seconds from `now_s`: `delay-seconds` as stated, or the
-/// IMF-fixdate's distance from now.
-pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
-    let text = std::str::from_utf8(value).ok()?.trim();
+/// HTTP date's distance from now, floored at zero.
+pub(crate) fn retry_after_at(value: &[u8], now_s: Option<u64>) -> Option<u64> {
+    let text = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(text.parse().unwrap_or(u64::MAX));
     }
-    http_date(text).map(|at| at.saturating_sub(now_s))
+    let now_s = now_s?;
+    let at = http_date(text, now_s)?;
+    Some(u64::try_from(at).unwrap_or(0).saturating_sub(now_s))
 }
 
-/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds.
-fn http_date(text: &str) -> Option<u64> {
-    let mut parts = text.split_whitespace();
-    parts.next()?; // weekday
-    let day: u64 = parts.next()?.parse().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
+/// The three HTTP date forms in RFC 9110 §5.6.7, as Unix seconds.
+fn http_date(text: &str, now_s: u64) -> Option<i64> {
+    // The fixed widths keep the four-digit year unsigned.
+    let format: &[BorrowedFormatItem<'_>] = match text.as_bytes() {
+        [_, _, _, b',', ..] if text.len() == 29 => format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+        ),
+        [_, _, _, b' ', ..] if text.len() == 24 => format_description!(
+            "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]"
+        ),
+        _ => format_description!(
+            "[weekday repr:long], [day]-[month repr:short]-[year repr:last_two] [hour]:[minute]:[second] GMT"
+        ),
     };
-    let year: u64 = parts.next()?.parse().ok()?;
-    let mut clock = parts.next()?.split(':');
-    let hour: u64 = clock.next()?.parse().ok()?;
-    let minute: u64 = clock.next()?.parse().ok()?;
-    let second: u64 = clock.next()?.parse().ok()?;
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
-    {
+    let mut parsed = Parsed::new();
+    if !parsed.parse_items(text.as_bytes(), format).ok()?.is_empty() {
         return None;
     }
-    Some(days_from_civil(year, month, day)? * 86_400 + hour * 3_600 + minute * 60 + second)
+
+    let month = parsed.month()?;
+    let day = parsed.day()?.get();
+    let (hour, minute, second) = (parsed.hour_24()?, parsed.minute()?, parsed.second()?);
+    let year = match parsed.year() {
+        Some(year) => year,
+        None => rfc850_year(
+            parsed.year_last_two()?,
+            month,
+            day,
+            (hour, minute, second),
+            now_s,
+        ),
+    };
+    if year < 1900 {
+        return None;
+    }
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    if date.weekday() != parsed.weekday()? {
+        return None;
+    }
+
+    let leap_second = second == 60;
+    if leap_second && (hour != 23 || minute != 59 || day != month.length(year)) {
+        return None;
+    }
+    // Map a leap second to the first Unix second of the following day.
+    let time = Time::from_hms(hour, minute, if leap_second { 59 } else { second }).ok()?;
+    Some(UtcDateTime::new(date, time).unix_timestamp() + i64::from(leap_second))
 }
 
-/// Days from 1970-01-01 to the civil date (proleptic Gregorian), `None` before 1970.
-fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
-    let y = if month <= 2 {
-        year.checked_sub(1)?
+fn rfc850_year(last_two: u8, month: Month, day: u8, hms: (u8, u8, u8), now_s: u64) -> i32 {
+    let now = UtcDateTime::from_unix_timestamp(i64::try_from(now_s).unwrap_or(i64::MAX))
+        .unwrap_or(UtcDateTime::MAX);
+    let (this_year, this_month, this_day) = now.to_calendar_date();
+    let cutoff_year = this_year + 50;
+    let latest_year = cutoff_year.min(9999);
+    let year = latest_year - (latest_year - i32::from(last_two)).rem_euclid(100);
+    // RFC 850 uses the past century only when the timestamp is more than 50 years ahead.
+    if year == cutoff_year && (month, day, hms) > (this_month, this_day, now.as_hms()) {
+        year - 100
     } else {
         year
-    };
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146_097 + doe).checked_sub(719_468)
+    }
 }

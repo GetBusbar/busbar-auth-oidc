@@ -48,7 +48,7 @@ pub(crate) struct Parts<'a> {
 /// Decode base64url into a wiped buffer sized once, so no partial copy of a credential is left in a reallocated
 /// block and none survives a late error.
 pub(crate) fn decode_wiped(encoded: &str) -> Result<SecureVec, base64::DecodeSliceError> {
-    let mut bytes = SecureVec::zeroed(base64::decoded_len_estimate(encoded.len()));
+    let mut bytes = SecureVec::zeroed(encoded.len());
     let len = URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes)?;
     bytes.truncate(len);
     Ok(bytes)
@@ -91,7 +91,8 @@ pub(crate) fn split_signed(token: &str) -> Result<Parts<'_>, &'static str> {
 /// The header object out of its decoded bytes.
 fn header(bytes: &[u8]) -> Result<Header, &'static str> {
     let mut decoded = SecureVec::zeroed(bytes.len());
-    let value = Fields::read(bytes, &mut decoded).map_err(|_| "malformed JWT header: not JSON")?;
+    let value =
+        Fields::read_jwt(bytes, &mut decoded).map_err(|_| "malformed JWT header: not JSON")?;
     if !value.is_object() {
         return Err("malformed JWT header: it is not a JSON object (RFC 7515 §4)");
     }
@@ -129,10 +130,8 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
 
 /// Why a key cannot verify a token: what [`verify_signature`] found before any crypto ran. The words are built
 /// only for the one refusal that is logged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// The header names critical extensions (RFC 7515 §4.1.11).
-    Crit,
     /// The key is encryption-only.
     EncryptionOnly,
     /// The key is for another alg than the token's.
@@ -153,7 +152,6 @@ impl Why {
     /// The words a log line gives it (nothing of the token or the key).
     pub(crate) fn words(&self) -> &'static str {
         match self {
-            Why::Crit => "the header names critical extensions this verifier does not implement",
             Why::EncryptionOnly => "the key is for encryption, not signatures",
             Why::KeyAlg => "the key is for another algorithm than the token's",
             Why::KeyOps => "the key's key_ops does not name verify",
@@ -175,8 +173,8 @@ pub(crate) enum Checked {
 }
 
 /// Verify the JWS signature of `parts` against the JWKS key `key`, enforcing that the token's `alg` matches the key
-/// type (RS256 with RSA, ES256 with EC; [`Jwk::unfit`] refuses any other algorithm): the alg-confusion guard. A
-/// host crypto failure is the caller's to `?`.
+/// type (RS256 with RSA, ES256 with EC; [`Jwk::unfit`] refuses any other algorithm). The caller checks for critical
+/// extensions before selecting a key.
 ///
 /// # Errors
 /// The host's crypto failure as a `Fail` (a self-test failure is FAILED, an unsupported algorithm REFUSED).
@@ -185,9 +183,6 @@ pub(crate) fn verify_signature<C: Crypto + ?Sized>(
     parts: &Parts<'_>,
     key: &Jwk,
 ) -> Result<Checked, Fail> {
-    if parts.header.crit {
-        return Ok(Checked::Invalid(Why::Crit));
-    }
     let alg = text(&parts.header.alg);
     if let Some(why) = key.unfit(alg) {
         return Ok(Checked::Invalid(why));
