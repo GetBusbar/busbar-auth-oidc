@@ -21,7 +21,7 @@ use crate::claims::{
 };
 use crate::io::Crypto;
 use crate::jwks::JwkSet;
-use crate::jwt::{self, Checked, ALG_ES256, ALG_RS256};
+use crate::jwt::{self, Checked};
 
 /// What the verification of one token comes to.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         Err(why) => return Ok(rejected(format!("the token is malformed: {why}"))),
     };
     let alg = text(&parts.header.alg);
-    if alg != ALG_RS256 && alg != ALG_ES256 {
+    if !crate::jwks::supports_alg(alg) {
         return Ok(rejected(format!(
             "the token's algorithm '{}' is not RS256 or ES256",
             untrusted(alg)

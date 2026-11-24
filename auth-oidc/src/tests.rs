@@ -899,7 +899,6 @@ fn public_key_sets_refuse_private_entries_even_with_a_usable_sibling() {
 fn a_key_set_accepts_withdrawal_of_all_signing_keys() {
     for body in [
         r#"{"keys":[]}"#,
-        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"other","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
         r#"{"keys":[{"kty":"RSA","kid":"enc","use":"enc","n":"AQAF","e":"AQAB"}]}"#,
     ] {
         let set = JwkSet::parse(body.as_bytes()).unwrap().set;
@@ -2882,4 +2881,32 @@ fn rsa_and_ec_keys_are_still_admitted_beside_unsupported_ones() {
     assert_eq!(parsed.set.keys.len(), 2);
     assert_eq!(parsed.set.select(Some("k1"), ALG_RS256).count(), 1);
     assert_eq!(parsed.set.select(Some("e"), "ES256").count(), 1);
+}
+
+#[test]
+fn the_skipped_key_notice_is_rate_limited_and_names_only_kid_and_kty() {
+    let parsed = parse_fixture_keys(&format!(
+        r#"{{"keys":[{OKP_KEY},{},{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}}]}}"#,
+        akp_key()
+    ))
+    .unwrap();
+    assert_eq!(parsed.unsupported, 2);
+    assert_eq!(
+        parsed.skipped,
+        [
+            (Some("ed".to_owned()), "OKP".to_owned()),
+            (Some("pq".to_owned()), "AKP".to_owned())
+        ]
+    );
+    let line = crate::keys::skip_line(&parsed, 3);
+    assert!(line.contains("\"ed\"") && line.contains("\"AKP\"") && line.contains("3 earlier"));
+    assert!(
+        !line.contains("11qYAYKx") && !line.contains("BwcH"),
+        "{line}"
+    );
+    let limit = crate::keys::SkipLog::default();
+    assert_eq!(limit.admit(1_000), Some(0));
+    assert_eq!(limit.admit(1_001), None);
+    assert_eq!(limit.admit(1_299), None);
+    assert_eq!(limit.admit(1_300), Some(2));
 }

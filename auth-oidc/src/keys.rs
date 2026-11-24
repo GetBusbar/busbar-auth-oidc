@@ -13,6 +13,7 @@
 //! A failed refresh keeps serving the keys already held. A browser login can fetch keys for its own retry.
 //! Only `open` and core's `refresh` publish the keys used by subsequent requests.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use busbar_plugin_abi::fail::{failed, Fail};
@@ -25,7 +26,7 @@ use crate::http::{
     outage, with_retry_after, Endpoint, Reports, JSON_HEADERS, JWKS_HEADERS, MAX_BODY,
 };
 use crate::io::{Call, Io};
-use crate::jwks::JwkSet;
+use crate::jwks::{JwkSet, Parsed, VERIFIABLE};
 
 /// The endpoints the issuer's discovery document names, as far as this plugin reads them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -151,11 +152,69 @@ struct Published {
     found: Option<Arc<Discovered>>,
 }
 
+/// Seconds between two "skipped keys" log lines; a provider that keeps publishing them is counted, not repeated.
+const SKIP_LOG_INTERVAL_S: u64 = 300;
+
+/// Rate limiter for the skipped-key log line.
+#[derive(Default)]
+pub(crate) struct SkipLog {
+    /// Second of the last line written, 0 before the first.
+    last_s: AtomicU64,
+    /// Lines withheld since that one.
+    suppressed: AtomicU64,
+}
+
+impl SkipLog {
+    /// `Some(lines withheld since the last one)` when a line may be written at `now_s`, `None` when it is withheld.
+    pub(crate) fn admit(&self, now_s: u64) -> Option<u64> {
+        let last = self.last_s.load(Ordering::Relaxed);
+        let due = last == 0 || now_s.saturating_sub(last) >= SKIP_LOG_INTERVAL_S;
+        if due
+            && self
+                .last_s
+                .compare_exchange(last, now_s.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Some(self.suppressed.swap(0, Ordering::Relaxed));
+        }
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+/// A provider-supplied name made safe for one log line: no control characters, at most 64 characters.
+fn log_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+/// The log line for skipped keys: `kid` and `kty` only, never key material.
+pub(crate) fn skip_line(parsed: &Parsed, suppressed: u64) -> String {
+    let names: Vec<String> = parsed
+        .skipped
+        .iter()
+        .map(|(kid, kty)| {
+            format!(
+                "kid={:?} kty={:?}",
+                kid.as_deref().map(log_name).unwrap_or_default(),
+                log_name(kty)
+            )
+        })
+        .collect();
+    let accepted: Vec<&str> = VERIFIABLE.iter().map(|(kty, _)| *kty).collect();
+    format!(
+        "the key set carries {} keys of a type this plugin cannot verify (only {} are used) and they were skipped: {}; {suppressed} earlier notices withheld",
+        parsed.unsupported,
+        accepted.join(", "),
+        names.join(", ")
+    )
+}
+
 /// The issuer's configuration, published documents and shared diagnostics.
 pub(crate) struct Provider {
     cfg: Config,
     published: RwLock<Published>,
     reports: Reports,
+    skip_log: SkipLog,
 }
 
 impl Provider {
@@ -164,6 +223,7 @@ impl Provider {
             cfg,
             published: RwLock::default(),
             reports: Reports::default(),
+            skip_log: SkipLog::default(),
         }
     }
 
@@ -409,6 +469,11 @@ impl Provider {
                 io.now_s(),
             )
         })?;
+        if parsed.unsupported > 0 {
+            if let Some(suppressed) = self.skip_log.admit(io.now_s()) {
+                io.log(level::WARN, 0, &skip_line(&parsed, suppressed));
+            }
+        }
         if parsed.malformed > 0 {
             io.log(
                 level::WARN,

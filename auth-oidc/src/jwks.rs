@@ -12,6 +12,28 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::jwt::{Why, ALG_ES256, ALG_RS256};
 
+/// The ONE list of key shapes this plugin can verify: JWK `kty` paired with the JWS `alg` it verifies. Parsing
+/// (which keys are admitted), key fitness and the kidless lone-key slots, and the verifier gate all derive from
+/// it, so they cannot drift. A JWK of any other `kty` (`OKP`, `AKP`, ...) is skipped at parse time.
+pub(crate) const VERIFIABLE: [(&str, &str); 2] = [("RSA", ALG_RS256), ("EC", ALG_ES256)];
+
+/// The `kty` that verifies `alg`, `None` when no admitted key shape does.
+pub(crate) fn kty_for(alg: &str) -> Option<&'static str> {
+    VERIFIABLE.iter().find(|(_, a)| *a == alg).map(|(k, _)| *k)
+}
+
+/// Whether `alg` is one this plugin can verify.
+pub(crate) fn supports_alg(alg: &str) -> bool {
+    kty_for(alg).is_some()
+}
+
+fn supports_kty(kty: &str) -> bool {
+    VERIFIABLE.iter().any(|(k, _)| *k == kty)
+}
+
+/// Most skipped entries one [`Parsed`] remembers by name; the count is exact.
+const SKIPPED_SAMPLE: usize = 8;
+
 /// The decoded key material of one [`Jwk`]. `Unusable` preserves the reason for an unsupported key type or
 /// malformed material, including for a malformed entry retained alongside valid keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,14 +50,14 @@ pub(crate) enum Material {
         /// `0x04 || X || Y`.
         point: Vec<u8>,
     },
-    /// The key type is unsupported or its material cannot be decoded.
+    /// The key material cannot be decoded.
     Unusable(&'static str),
 }
 
 /// One JSON Web Key, the subset this plugin's algorithms need. Unknown members (`x5c`, ...) are ignored.
 #[derive(Debug, Clone)]
 pub(crate) struct Jwk {
-    /// Key type: `RSA` or `EC` verify; any other non-`oct` type (`OKP`, `AKP`, ...) is kept with unusable material.
+    /// Key type: only the types in [`VERIFIABLE`] are admitted.
     pub kty: String,
     /// Key id, matched exactly when the JWT header includes a `kid`.
     pub kid: Option<String>,
@@ -69,13 +91,10 @@ impl Jwk {
         {
             return Some(Why::KeyOps);
         }
-        match alg {
-            ALG_RS256 if self.kty == "RSA" => None,
-            ALG_ES256 if self.kty == "EC" => {
-                (self.crv.as_deref() != Some("P-256")).then_some(Why::Curve)
-            }
-            _ => Some(Why::Kty),
+        if kty_for(alg) != Some(self.kty.as_str()) {
+            return Some(Why::Kty);
         }
+        (alg == ALG_ES256 && self.crv.as_deref() != Some("P-256")).then_some(Why::Curve)
     }
 }
 
@@ -85,23 +104,28 @@ pub(crate) struct JwkSet {
     /// The parsed entries of the document's `keys` array.
     pub keys: Vec<Jwk>,
     by_kid: HashMap<String, Vec<usize>>,
-    lone_rs256: Option<usize>,
-    lone_es256: Option<usize>,
+    /// The single usable signing key per [`VERIFIABLE`] entry, for kidless tokens.
+    lone: [Option<usize>; VERIFIABLE.len()],
 }
 
-/// The keys a JWKS document holds, and how many entries were malformed.
+/// The keys a JWKS document holds, how many entries were malformed, and which were skipped for a key type this
+/// plugin cannot verify.
 #[derive(Debug)]
 pub(crate) struct Parsed {
     /// The set.
     pub set: JwkSet,
     /// Structurally malformed entries, including retained named keys with unusable material.
     pub malformed: usize,
+    /// Entries skipped because their `kty` is not in [`VERIFIABLE`] (never admitted to the set).
+    pub unsupported: usize,
+    /// Up to a few of those, as (`kid`, `kty`): names only, never key material.
+    pub skipped: Vec<(Option<String>, String)>,
 }
 
 impl JwkSet {
-    /// Parse a JWKS document (the body of a `jwks_uri` GET). An empty array or one containing only valid keys
-    /// unsuitable for verification can withdraw the provider's signing keys. A nonempty array containing only
-    /// malformed entries is an error.
+    /// Parse a JWKS document (the body of a `jwks_uri` GET). An empty array, or one whose admitted keys
+    /// cannot sign, withdraws the provider's signing keys. A nonempty array whose entries are all malformed or of
+    /// a key type this plugin cannot verify (not in [`VERIFIABLE`]) is an error.
     ///
     /// # Errors
     /// Text naming why the document is not a key set (never echoing it).
@@ -119,12 +143,24 @@ impl JwkSet {
         };
         let mut set = JwkSet::default();
         let mut seen = 0usize;
+        let mut unsupported = 0usize;
+        let mut skipped = Vec::new();
         for entry in entries.iter() {
             seen += 1;
             // OIDC Discovery §3 requires public key sets. A response containing a
             // private or symmetric key is a provider protocol error even if a sibling is usable.
             if contains_private_key(entry) {
                 return Err("the public key set contains private or symmetric key material");
+            }
+            if let Some(kty) = entry.get("kty").and_then(|k| k.as_str()) {
+                if !kty.is_empty() && kty != "oct" && !supports_kty(kty) {
+                    unsupported += 1;
+                    if skipped.len() < SKIPPED_SAMPLE {
+                        let kid = entry.get("kid").and_then(|k| k.as_str()).map(str::to_owned);
+                        skipped.push((kid, kty.to_owned()));
+                    }
+                    continue;
+                }
             }
             if let Some(key) = jwk(entry) {
                 if let Some(kid) = &key.kid {
@@ -136,21 +172,28 @@ impl JwkSet {
                 set.keys.push(key);
             }
         }
-        let malformed = seen - set.keys.len()
+        let malformed = seen - unsupported - set.keys.len()
             + set
                 .keys
                 .iter()
-                .filter(|key| {
-                    matches!(key.kty.as_str(), "RSA" | "EC")
-                        && matches!(key.material, Material::Unusable(_))
-                })
+                .filter(|key| matches!(key.material, Material::Unusable(_)))
                 .count();
-        if seen > 0 && seen == malformed {
-            return Err("the key set holds only malformed entries");
+        if seen > 0 && seen == malformed + unsupported {
+            return Err(if malformed == 0 {
+                "the key set holds no key of a type this plugin can verify"
+            } else {
+                "the key set holds only malformed or unverifiable entries"
+            });
         }
-        set.lone_rs256 = lone_signing_key(&set.keys, ALG_RS256);
-        set.lone_es256 = lone_signing_key(&set.keys, ALG_ES256);
-        Ok(Parsed { set, malformed })
+        for (slot, (_, alg)) in set.lone.iter_mut().zip(VERIFIABLE) {
+            *slot = lone_signing_key(&set.keys, alg);
+        }
+        Ok(Parsed {
+            set,
+            malformed,
+            unsupported,
+            skipped,
+        })
     }
 
     /// The keys a token naming `kid`, signed with `alg`, is tried against: every key whose `kid` matches (RFC 7517
@@ -166,10 +209,12 @@ impl JwkSet {
             .into_iter()
             .flatten()
             .map(|&index| &self.keys[index]);
-        let lone = match (kid, alg) {
-            (None, ALG_RS256) => self.lone_rs256,
-            (None, ALG_ES256) => self.lone_es256,
-            _ => None,
+        let lone = match kid {
+            None => VERIFIABLE
+                .iter()
+                .position(|(_, a)| *a == alg)
+                .and_then(|slot| self.lone[slot]),
+            Some(_) => None,
         };
         named.chain(lone.map(|index| &self.keys[index]))
     }
@@ -178,11 +223,7 @@ impl JwkSet {
 /// A kidless token needs exactly one compatible signing key, fixed for each published snapshot.
 fn lone_signing_key(keys: &[Jwk], alg: &str) -> Option<usize> {
     let mut usable = keys.iter().enumerate().filter(|(_, key)| {
-        key.unfit(alg).is_none()
-            && matches!(
-                (alg, &key.material),
-                (ALG_RS256, Material::Rsa { .. }) | (ALG_ES256, Material::Ec { .. })
-            )
+        key.unfit(alg).is_none() && !matches!(key.material, Material::Unusable(_))
     });
     let (index, _) = usable.next()?;
     usable.next().is_none().then_some(index)
@@ -229,32 +270,6 @@ fn jwk(entry: &Value) -> Option<Jwk> {
             Some(ops)
         }
     };
-    if kty == "OKP" {
-        let curve = crv.as_deref().filter(|curve| !curve.is_empty())?;
-        let x = URL_SAFE_NO_PAD.decode(entry.get("x")?.as_str()?).ok()?;
-        let size = match curve {
-            "Ed25519" | "X25519" => Some(32),
-            "Ed448" => Some(57),
-            "X448" => Some(56),
-            _ => None,
-        };
-        if x.is_empty() || size.is_some_and(|size| x.len() != size) {
-            return None;
-        }
-    }
-    if kty == "AKP" {
-        let name = alg.as_deref().filter(|name| !name.is_empty())?;
-        let public = URL_SAFE_NO_PAD.decode(entry.get("pub")?.as_str()?).ok()?;
-        let size = match name {
-            "ML-DSA-44" => Some(1312),
-            "ML-DSA-65" => Some(1952),
-            "ML-DSA-87" => Some(2592),
-            _ => None,
-        };
-        if public.is_empty() || size.is_some_and(|size| size != public.len()) {
-            return None;
-        }
-    }
     let mut material = material(entry, &kty, crv.as_deref());
     // The host's RS256 verifier accepts 2048–8192-bit moduli.
     if let Material::Rsa { n, .. } = &material {
