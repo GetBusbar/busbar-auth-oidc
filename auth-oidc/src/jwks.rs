@@ -123,9 +123,10 @@ pub(crate) struct Parsed {
 }
 
 impl JwkSet {
-    /// Parse a JWKS document (the body of a `jwks_uri` GET). An empty array, or one whose admitted keys
-    /// cannot sign, withdraws the provider's signing keys. A nonempty array whose entries are all malformed or of
-    /// a key type this plugin cannot verify (not in [`VERIFIABLE`]) is an error.
+    /// Parse a JWKS document (the body of a `jwks_uri` GET). An empty array, one whose admitted keys cannot
+    /// sign, or one whose keys are all of a type this plugin cannot verify (not in [`VERIFIABLE`], skipped and
+    /// counted in [`Parsed::unsupported`]) withdraws the provider's signing keys. A nonempty array containing only
+    /// malformed entries is an error.
     ///
     /// # Errors
     /// Text naming why the document is not a key set (never echoing it).
@@ -178,12 +179,11 @@ impl JwkSet {
                 .iter()
                 .filter(|key| matches!(key.material, Material::Unusable(_)))
                 .count();
-        if seen > 0 && seen == malformed + unsupported {
-            return Err(if malformed == 0 {
-                "the key set holds no key of a type this plugin can verify"
-            } else {
-                "the key set holds only malformed or unverifiable entries"
-            });
+        // Keys of a type this plugin cannot verify are a provider's well-formed keys, not malformed entries: a set
+        // of only those (a provider that moved to EdDSA and withdrew its RSA keys) withdraws the signing keys held,
+        // so the withdrawn keys stop verifying. Only a set that is nothing but malformed entries is refused.
+        if seen > 0 && seen == malformed {
+            return Err("the key set holds only malformed entries");
         }
         for (slot, (_, alg)) in set.lone.iter_mut().zip(VERIFIABLE) {
             *slot = lone_signing_key(&set.keys, alg);
