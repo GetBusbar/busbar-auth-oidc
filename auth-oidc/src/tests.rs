@@ -2833,3 +2833,53 @@ fn an_audience_longer_than_512_bytes_states_no_vf_audience() {
     assert!(texts.iter().all(|(key, _)| *key != auth::VF_AUDIENCE));
     assert!(facts.contains(&(auth::VF_LIVE_UNTIL, 1_900_000_000)));
 }
+
+// ------------------------------------------------------------------------------- key shapes the plugin can verify
+
+const OKP_KEY: &str =
+    r#"{"kty":"OKP","crv":"Ed25519","kid":"ed","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
+
+fn akp_key() -> String {
+    format!(
+        r#"{{"kty":"AKP","alg":"ML-DSA-44","kid":"pq","pub":"{}"}}"#,
+        b64(&[7u8; 1312])
+    )
+}
+
+#[test]
+fn okp_and_akp_keys_are_not_admitted_to_the_key_set() {
+    let akp = akp_key();
+    let parsed = parse_fixture_keys(&format!(
+        r#"{{"keys":[{OKP_KEY},{akp},{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}}]}}"#
+    ))
+    .unwrap();
+    let kinds: Vec<_> = parsed.set.keys.iter().map(|key| key.kty.as_str()).collect();
+    assert_eq!(kinds, ["RSA"]);
+    assert_eq!(parsed.set.select(Some("ed"), ALG_RS256).count(), 0);
+    assert_eq!(parsed.set.select(Some("pq"), ALG_RS256).count(), 0);
+}
+
+#[test]
+fn a_key_set_of_only_okp_and_akp_keys_is_a_failure_not_a_healthy_empty_set() {
+    let akp = akp_key();
+    for body in [
+        format!(r#"{{"keys":[{OKP_KEY}]}}"#),
+        format!(r#"{{"keys":[{akp}]}}"#),
+        format!(r#"{{"keys":[{OKP_KEY},{akp}]}}"#),
+    ] {
+        assert!(JwkSet::parse(body.as_bytes()).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn rsa_and_ec_keys_are_still_admitted_beside_unsupported_ones() {
+    let (x, y) = (b64(&[1u8; 32]), b64(&[2u8; 32]));
+    let ec = format!(r#"{{"kty":"EC","kid":"e","crv":"P-256","x":"{x}","y":"{y}"}}"#);
+    let parsed = parse_fixture_keys(&format!(
+        r#"{{"keys":[{OKP_KEY},{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}},{ec}]}}"#
+    ))
+    .unwrap();
+    assert_eq!(parsed.set.keys.len(), 2);
+    assert_eq!(parsed.set.select(Some("k1"), ALG_RS256).count(), 1);
+    assert_eq!(parsed.set.select(Some("e"), "ES256").count(), 1);
+}
