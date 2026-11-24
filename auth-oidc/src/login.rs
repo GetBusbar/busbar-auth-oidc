@@ -206,7 +206,7 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         io.log(
             level::WARN,
             0,
-            "no authorization_endpoint is configured and the discovery document names none; browser login refused",
+            "no authorization_endpoint is configured and the discovery document names no usable one; browser login refused",
         );
         return Err(Fail::refused_because(
             refused::R_DENIED,
@@ -543,7 +543,7 @@ fn missing_token_endpoint<I: Io>(io: &I) -> Fail {
     io.log(
         level::WARN,
         0,
-        "no token_endpoint is configured and the discovery document names none; login unavailable",
+        "no token_endpoint is configured and the discovery document names no usable one; login unavailable",
     );
     Fail::failed_because(
         failed::F_UNAVAILABLE,

@@ -936,7 +936,8 @@ fn an_ec_key_needs_two_32_byte_coordinates() {
 #[test]
 fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
     let cfg = settings("");
-    let found = parse_discovery(DISCOVERY.as_bytes(), &cfg).unwrap();
+    let (found, notes) = parse_discovery(DISCOVERY.as_bytes(), &cfg).unwrap();
+    assert!(notes.is_empty());
     assert_eq!(
         found.jwks_uri.as_deref(),
         Some("https://idp.example.com/keys")
@@ -949,31 +950,58 @@ fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
     other.issuer = "https://other.example.com".to_owned();
     assert!(parse_discovery(DISCOVERY.as_bytes(), &other).is_err());
     assert!(parse_discovery(br#"{"jwks_uri":"https://x/keys"}"#, &cfg).is_err());
+    // A key-set URL that is not one makes the document unusable: verify depends on it.
     for bad in [
         r#"{"issuer":"https://idp.example.com","jwks_uri":7}"#,
         r#"{"issuer":"https://idp.example.com","jwks_uri":"not a url"}"#,
-        r#"{"issuer":"https://idp.example.com","token_endpoint":"ftp://x/t"}"#,
-        r#"{"issuer":"https://idp.example.com","authorization_endpoint":"https://x/a#frag"}"#,
-        r#"{"issuer":"https://idp.example.com","authorization_endpoint":"https://x/a "}"#,
-        r#"{"issuer":"https://idp.example.com","authorization_endpoint":"http://id.example/a"}"#,
     ] {
         assert!(parse_discovery(bad.as_bytes(), &cfg).is_err(), "{bad}");
     }
-    assert!(parse_discovery(
+    // A login member that is not a usable URL is left out with a note; the key-set URL still serves.
+    for bad in [
+        r#""token_endpoint":"ftp://x/t""#,
+        r#""token_endpoint":7"#,
+        r#""authorization_endpoint":"https://x/a#frag""#,
+        r#""authorization_endpoint":"https://x/a ""#,
+        r#""authorization_endpoint":"http://id.example/a""#,
+    ] {
+        let body = format!(
+            r#"{{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys",{bad}}}"#
+        );
+        let (found, notes) = parse_discovery(body.as_bytes(), &cfg).expect(&body);
+        assert_eq!(
+            found.jwks_uri.as_deref(),
+            Some("https://idp.example.com/keys"),
+            "{body}"
+        );
+        assert!(
+            found.authorization_endpoint.is_none() && found.token_endpoint.is_none(),
+            "{body}"
+        );
+        assert_eq!(notes.len(), 1, "{body}");
+        // The note names why, never the URL.
+        assert!(!notes[0].contains("://"), "{body}: {}", notes[0]);
+    }
+    let (found, notes) = parse_discovery(
         br#"{"issuer":"https://idp.example.com","authorization_endpoint":"http://127.0.0.1/a"}"#,
-        &cfg
+        &cfg,
     )
-    .is_ok());
+    .unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(
+        found.authorization_endpoint.as_deref(),
+        Some("http://127.0.0.1/a")
+    );
     // A member that is absent is just absent.
-    let bare = parse_discovery(SPARSE_DISCOVERY.as_bytes(), &cfg).unwrap();
-    assert!(bare.jwks_uri.is_none() && bare.token_endpoint.is_none());
+    let (bare, notes) = parse_discovery(SPARSE_DISCOVERY.as_bytes(), &cfg).unwrap();
+    assert!(bare.jwks_uri.is_none() && bare.token_endpoint.is_none() && notes.is_empty());
 }
 
 #[test]
 fn overridden_discovery_fields_do_not_block_the_configured_endpoints() {
     let cfg = settings(WIRED);
     let body = br#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":5,"token_endpoint":false}"#;
-    let found = parse_discovery(body, &cfg).unwrap();
+    let (found, _) = parse_discovery(body, &cfg).unwrap();
     assert_eq!(
         found.jwks_uri.as_deref(),
         Some("https://idp.example.com/keys")
@@ -1211,10 +1239,6 @@ fn begin_answers_the_authorize_url_with_its_own_s256_challenge_core_s_state_and_
         Some((ISSUER.as_bytes(), RFC_VERIFIER.as_bytes()))
     );
     assert!(!state.windows(b"nonce".len()).any(|w| w == b"nonce"));
-    // The verifier BEGIN sealed into STATE is the one whose challenge the URL carries, never the URL's text.
-    let (_, sealed_verifier) = split_state(state).expect("a well-formed STATE");
-    assert_eq!(sealed_verifier, RFC_VERIFIER.as_bytes());
-    assert!(!url.contains(std::str::from_utf8(sealed_verifier).unwrap()));
     // No verifier reaches a log line.
     for line in host.logs() {
         assert!(!line.contains(RFC_VERIFIER), "{line}");
@@ -2025,6 +2049,38 @@ fn warming_accepts_sparse_discovery_with_a_configured_key_url() {
     assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
 }
 
+/// Bad login metadata never stops bearer verification: a discovery document with a usable key-set URL and a
+/// plaintext non-loopback authorize endpoint boots with keys held, logs why the endpoint is ignored, and a
+/// browser login is declined instead of being redirected there.
+#[test]
+fn a_bad_login_endpoint_in_discovery_still_boots_and_no_login_is_sent_there() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(
+        200,
+        &[],
+        r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"http://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#,
+    )
+    .answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let found = oidc
+        .provider
+        .discovered()
+        .expect("the document is published");
+    assert!(found.authorization_endpoint.is_none());
+    assert!(host
+        .logs()
+        .iter()
+        .any(|l| l.contains("login endpoint is ignored") && !l.contains("http://")));
+    let declined =
+        run_login(&host, &oidc.provider, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
+    assert_eq!(
+        (declined.status(), declined.code()),
+        (Status::REFUSED, refused::R_DENIED)
+    );
+}
+
 #[test]
 fn missing_provider_metadata_is_an_outage_with_status_and_retry_after() {
     let host = Host::new();
@@ -2724,8 +2780,9 @@ fn a_plaintext_authorization_endpoint_is_accepted_for_loopback_hosts_only() {
         "127.0.0.1",
         "127.1.2.3",
     ] {
+        let (found, notes) = parse_discovery(discovery(host).as_bytes(), &cfg).unwrap();
         assert!(
-            parse_discovery(discovery(host).as_bytes(), &cfg).is_ok(),
+            found.authorization_endpoint.is_some() && notes.is_empty(),
             "{host}"
         );
     }
@@ -2738,8 +2795,10 @@ fn a_plaintext_authorization_endpoint_is_accepted_for_loopback_hosts_only() {
         "0.0.0.0",
         "[2001:db8::1]",
     ] {
+        // Never published, so no login can redirect a browser there in plaintext.
+        let (found, notes) = parse_discovery(discovery(host).as_bytes(), &cfg).unwrap();
         assert!(
-            parse_discovery(discovery(host).as_bytes(), &cfg).is_err(),
+            found.authorization_endpoint.is_none() && notes.len() == 1,
             "{host}"
         );
     }

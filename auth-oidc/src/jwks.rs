@@ -35,7 +35,7 @@ pub(crate) enum Material {
 /// One JSON Web Key, the subset this plugin's algorithms need. Unknown members (`x5c`, ...) are ignored.
 #[derive(Debug, Clone)]
 pub(crate) struct Jwk {
-    /// Key type: `RSA` or `EC`.
+    /// Key type: `RSA` or `EC` verify; any other non-`oct` type (`OKP`, `AKP`, ...) is kept with unusable material.
     pub kty: String,
     /// Key id, matched exactly when the JWT header includes a `kid`.
     pub kid: Option<String>,

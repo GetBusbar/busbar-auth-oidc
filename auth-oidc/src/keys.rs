@@ -38,12 +38,20 @@ pub(crate) struct Discovered {
     pub token_endpoint: Option<String>,
 }
 
-/// Read a discovery document requested from `issuer`.
+/// Read a discovery document requested from `issuer`, and one note per login endpoint member it ignores.
+///
+/// Only the key-set URL can make the document unusable: `verify` depends on it. A browser-login member
+/// (`authorization_endpoint`, `token_endpoint`) that is not a usable URL is left out with a note, as if the document
+/// named none, so a provider whose login metadata is bad still serves bearer verification and no login is sent to
+/// it.
 ///
 /// # Errors
 /// Text naming why the document is not usable (never echoing it): not a JSON object, an `issuer` that is not the
-/// issuer asked, an endpoint member that is not a URL string.
-pub(crate) fn parse_discovery(body: &[u8], cfg: &Config) -> Result<Discovered, String> {
+/// issuer asked, a `jwks_uri` that is not a URL string.
+pub(crate) fn parse_discovery(
+    body: &[u8],
+    cfg: &Config,
+) -> Result<(Discovered, Vec<String>), String> {
     let value: Value = sonic_rs::from_slice(body)
         .map_err(|_| String::from("the discovery document is not a JSON document"))?;
     if !value.is_object() {
@@ -73,14 +81,24 @@ pub(crate) fn parse_discovery(body: &[u8], cfg: &Config) -> Result<Discovered, S
             },
         }
     };
-    Ok(Discovered {
+    let mut notes = Vec::new();
+    let mut login_member = |name: &str, configured: Option<&str>| {
+        member(name, configured).unwrap_or_else(|why| {
+            notes.push(why);
+            None
+        })
+    };
+    let authorization_endpoint = login_member(
+        "authorization_endpoint",
+        cfg.authorization_endpoint.as_deref(),
+    );
+    let token_endpoint = login_member("token_endpoint", cfg.token_endpoint.as_deref());
+    let found = Discovered {
         jwks_uri: member("jwks_uri", cfg.jwks_url.as_deref())?,
-        authorization_endpoint: member(
-            "authorization_endpoint",
-            cfg.authorization_endpoint.as_deref(),
-        )?,
-        token_endpoint: member("token_endpoint", cfg.token_endpoint.as_deref())?,
-    })
+        authorization_endpoint,
+        token_endpoint,
+    };
+    Ok((found, notes))
 }
 
 /// Validate the HTTP(S) endpoint and apply HTTPS outside loopback to the browser redirect.
@@ -209,13 +227,20 @@ impl Provider {
     async fn fetch_discovery<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
         let url = self.cfg.discovery_url();
         let answer = self.get(io, &url, Endpoint::Discovery).await?;
-        let found = parse_discovery(&answer.body, &self.cfg).map_err(|why| {
+        let (found, notes) = parse_discovery(&answer.body, &self.cfg).map_err(|why| {
             with_retry_after(
                 Fail::failed_because(failed::F_PROTOCOL, why),
                 &answer,
                 io.now_s(),
             )
         })?;
+        for note in notes {
+            io.log(
+                level::WARN,
+                0,
+                &format!("the discovery document's login endpoint is ignored: {note}"),
+            );
+        }
         required_key_source(self.key_source(Some(&found)))
             .map_err(|fail| with_retry_after(fail, &answer, io.now_s()))?;
         Ok(Arc::new(found))

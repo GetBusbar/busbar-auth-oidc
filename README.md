@@ -144,7 +144,7 @@ even when `azp` matches the configured `client_id`. An audience array may repeat
 `check` declares the server-side FETCH URLs known from settings. It includes the discovery URL
 when any endpoint is omitted, plus `jwks_url` and `token_endpoint` when configured, each
 with the TLS mode indicated by its scheme. The authorization endpoint is sent to the browser
-as a redirect. A discovered authorization URL requires HTTPS outside loopback. The host checks URLs learned from discovery when the plugin fetches them.
+as a redirect. A discovered authorization URL requires HTTPS outside loopback. A discovered login endpoint that is not a usable URL (for example not http(s), or a plaintext authorization URL outside loopback) is ignored with a warning, as if the document named none; among endpoint members, only an unusable `jwks_uri` makes the document unusable. The host checks URLs learned from discovery when the plugin fetches them.
 
 Discovery and key-set fetches use the open-web egress class with public roots. When
 `ca_cert_pem` is configured, they use the default class with that CA as their sole trust
@@ -216,7 +216,7 @@ macros); the one dev-dependency is `busbar-plugin-test`, the safe test host. Bot
 dependencies pinned to one busbar commit**: the `rev` in every `Cargo.toml` must equal field 1 of
 `.busbar-ref` (busbar-release's heal keeps them in step). No sibling checkout of busbar is needed
 to build or test. The rest is what the plugin needs to do its job: `base64` (the JWT segments),
-`sonic-rs` (settings, claims, JWKS), `url` (the configured URLs), `percent-encoding` (the
+`sonic-rs` with `serde` (settings, claims, JWKS), `url` (the configured URLs), `time` (Retry-After dates), `percent-encoding` (the
 authorize URL and the callback query). Credential buffers use `busbar-plugin-abi`'s shared
 `SecureVec`, including fetched bodies/header values and the encoded token-exchange form.
 There is no HTTP client, TLS stack, socket

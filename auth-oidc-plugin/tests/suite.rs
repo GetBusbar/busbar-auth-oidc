@@ -95,6 +95,15 @@ fn bearer_tokens_are_judged_against_the_providers_keys() {
     let forged = [line("authorization", &values[5])];
     let opaque = [line("authorization", "Bearer not-a-jwt")];
     let basic = [line("authorization", "Basic dXNlcjpwYXNz")];
+    // Two Bearer lines are refused, never guessed at; a bare `Bearer` word beside one is no second Bearer.
+    let two = [
+        line("authorization", &values[0]),
+        line("authorization", &values[3]),
+    ];
+    let bare_beside = [
+        line("authorization", &values[0]),
+        line("authorization", "Bearer"),
+    ];
     let cases = [
         case(&good, Expect::Subject(GOOD_SUBJECT)),
         case(&wrong_aud, Expect::Rejected(BAD_CREDENTIAL)),
@@ -105,6 +114,8 @@ fn bearer_tokens_are_judged_against_the_providers_keys() {
         case(&opaque, Expect::NotMine),
         case(&basic, Expect::NotMine),
         case(&[], Expect::NotMine),
+        case(&two, Expect::Rejected(BAD_CREDENTIAL)),
+        case(&bare_beside, Expect::Subject(GOOD_SUBJECT)),
     ];
     suites::auth(&PLUGIN, SETTINGS, needs(), &cases);
 }

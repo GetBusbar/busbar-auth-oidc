@@ -44,8 +44,8 @@ pub(crate) fn clock_or_fail_closed(t: i64) -> i64 {
     }
 }
 
-/// A FAR-END string (a JWKS key's `kty`, a discovery document's `issuer`) or an ATTACKER one (a token's `alg`,
-/// `kid`, `iss`) as a log line repeats it: escaped and capped at [`UNTRUSTED_MAX`] characters, then `…` (U+2026).
+/// A FAR-END string (a discovery document's `issuer`) or an ATTACKER one (a token's `alg`,
+/// `iss`) as a log line repeats it: escaped and capped at [`UNTRUSTED_MAX`] characters, then `…` (U+2026).
 pub(crate) fn untrusted(s: &str) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| {
         let mut chars = s.chars();
