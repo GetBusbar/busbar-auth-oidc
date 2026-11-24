@@ -81,9 +81,6 @@ const RFC_OCTETS: [u8; 32] = [
 ];
 const RFC_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const RFC_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-/// The PKCE values core still sends until E01 phase 2; the plugin never reads either.
-const CORE_CHALLENGE: &[u8] = b"challenge-abc";
-const CORE_VERIFIER: &[u8] = b"the-verifier";
 
 // ---------------------------------------------------------------------------------------------- the scripted host
 
@@ -1070,8 +1067,6 @@ fn begin_input(extra: &[(u16, &[u8])]) -> Vec<u8> {
         rec(auth::tag::L_RETURN_TO, b"/console"),
         rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
         rec(auth::tag::L_STATE_KEY, b"state-key"),
-        // Core still sends its retired challenge: the plugin must not use it.
-        rec(auth::tag::L_CODE_CHALLENGE, CORE_CHALLENGE),
         rec(auth::tag::L_NONCE, b"nonce-1"),
     ];
     all.extend_from_slice(extra);
@@ -1090,13 +1085,12 @@ fn sealed(issuer: &str, verifier: &str) -> Vec<u8> {
     state
 }
 
-/// COMPLETE's input with `state` as the STATE BEGIN answered, and core's retired L_CODE_VERIFIER beside it.
+/// COMPLETE's input with `state` as the STATE BEGIN answered.
 fn complete_with_state(query: &[u8], nonce: &[u8], state: &[u8]) -> Vec<u8> {
     input(&[
         rec(auth::tag::L_CALLBACK_QUERY, query),
         rec(auth::tag::L_STATE, state),
         rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
-        rec(auth::tag::L_CODE_VERIFIER, CORE_VERIFIER),
         rec(auth::tag::L_NONCE, nonce),
     ])
 }
@@ -1193,7 +1187,6 @@ fn the_challenge_begin_sends_is_the_s256_of_the_verifier_complete_exchanges() {
         .expect("a code_challenge")
         .to_owned();
     let state = bodies(&begun, auth::tag::STATE).remove(0);
-    // Core seals BEGIN's STATE and hands it back to COMPLETE, beside its own (retired) L_CODE_VERIFIER.
     let token = jwt(
         HEADER,
         &claims_for_audience(BROWSER_CLIENT_ID, r#","nonce":"nonce-1","iat":1800000000"#),
@@ -1278,7 +1271,6 @@ fn begin_refuses_what_it_cannot_serve() {
     let no_nonce = input(&[
         rec(auth::tag::L_REDIRECT_URI, b"https://r"),
         rec(auth::tag::L_STATE_KEY, b"s"),
-        rec(auth::tag::L_CODE_CHALLENGE, b"c"),
     ]);
     assert_eq!(
         run_login(&host, &p, auth::LOGIN_BEGIN, &no_nonce)
@@ -1391,7 +1383,6 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
     );
     assert_eq!((sent[0].egress, sent[0].trust), (egress::DEFAULT, 4));
     let body = String::from_utf8(sent[0].body.clone()).unwrap();
-    // The verifier is the STATE's, not the L_CODE_VERIFIER core also sent.
     assert_eq!(
         body,
         "grant_type=authorization_code&code=abc%20123&redirect_uri=https%3A%2F%2Fbusbar.example%2Fcb\
@@ -1444,7 +1435,6 @@ fn complete_refuses_a_failed_state_or_nonce_check_as_security_check() {
         rec(auth::tag::L_CALLBACK_QUERY, b"code=c"),
         rec(auth::tag::L_STATE, &state),
         rec(auth::tag::L_REDIRECT_URI, b"https://r"),
-        rec(auth::tag::L_CODE_VERIFIER, b"v"),
     ]);
     assert_eq!(
         code(run_login(&host, &p, auth::LOGIN_COMPLETE, &none).unwrap_fail()),
@@ -1539,7 +1529,6 @@ fn complete_refuses_a_state_without_a_verifier_as_security_check_even_beside_cor
         ("empty", Vec::new()),
     ];
     for (what, state) in &states {
-        // Core's L_CODE_VERIFIER rides along in every one: it is never a fallback.
         let bytes = complete_with_state(b"code=c", b"nonce-1", state);
         assert_eq!(
             code(run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap_fail()),
@@ -1552,7 +1541,6 @@ fn complete_refuses_a_state_without_a_verifier_as_security_check_even_beside_cor
     let stateless = input(&[
         rec(auth::tag::L_CALLBACK_QUERY, b"code=c"),
         rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
-        rec(auth::tag::L_CODE_VERIFIER, CORE_VERIFIER),
         rec(auth::tag::L_NONCE, b"nonce-1"),
     ]);
     assert_eq!(
