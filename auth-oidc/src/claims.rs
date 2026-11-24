@@ -88,16 +88,6 @@ pub(crate) enum Rejection {
     Claims(&'static str),
 }
 
-impl Rejection {
-    /// The words for a log line.
-    pub(crate) fn words(&self) -> &'static str {
-        match self {
-            Rejection::Expired => "token has expired",
-            Rejection::Claims(why) => why,
-        }
-    }
-}
-
 /// The pure token VERIFIER: config-derived policy, with the current time passed to each check rather than held.
 pub(crate) struct Verifier {
     issuer: String,
@@ -187,7 +177,6 @@ impl Verifier {
                  count.",
             ));
         }
-        let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
         let subject = non_empty_claim(claims.string("oid"))
             .or_else(|| non_empty_claim(claims.string("sub")))
             .ok_or(Rejection::Claims(
@@ -196,6 +185,7 @@ impl Verifier {
                  like preferred_username/upn/email or from an empty subject: this IdP is not OIDC \
                  Core 1.0 compliant (sub is a REQUIRED, non-empty claim)",
             ))?;
+        let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
         let name = ["name", "preferred_username", "upn", "email"]
             .into_iter()
             .find_map(|k| claims.string(k))

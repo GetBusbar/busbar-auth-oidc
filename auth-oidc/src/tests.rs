@@ -925,7 +925,7 @@ fn begin_appends_to_an_authorize_endpoint_that_already_has_a_query() {
         "n",
     );
     assert!(url.starts_with("https://x/a?tenant=t&response_type=code&client_id=c"));
-    assert_eq!(scope_value(&[], &[" ", "a", "a"]), "openid a");
+    assert_eq!(scope_value(&[], "  a a"), "openid a");
 }
 
 #[test]

@@ -10,6 +10,12 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::jwt::{Why, ALG_ES256, ALG_RS256};
 
+/// JOSE names and coordinate width used in both eligibility and material decoding.
+const KEY_TYPE_RSA: &str = "RSA";
+const KEY_TYPE_EC: &str = "EC";
+const CURVE_P256: &str = "P-256";
+const P256_COORDINATE_BYTES: usize = 32;
+
 /// The decoded, verify-ready key material of one [`Jwk`]. `Unusable` carries the reason a per-request decode
 /// would raise, so one odd key in a set never poisons the parse of the whole set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,15 +95,13 @@ impl JwkSet {
             return Err("the key set has no `keys` array");
         };
         let mut set = JwkSet::default();
-        let mut seen = 0usize;
         for entry in entries.iter() {
-            seen += 1;
             if let Some(key) = jwk(entry) {
                 set.keys.push(key);
             }
         }
-        let skipped = seen - set.keys.len();
-        if set.keys.is_empty() && seen > 0 {
+        let skipped = entries.len() - set.keys.len();
+        if set.keys.is_empty() && skipped > 0 {
             return Err("the key set holds no usable key");
         }
         Ok(Parsed { set, skipped })
@@ -158,8 +162,8 @@ fn jwk(entry: &Value) -> Option<Jwk> {
             return Some(Why::KeyOps);
         }
         match candidate {
-            ALG_RS256 if kty == "RSA" => None,
-            ALG_ES256 if kty == "EC" => (crv != Some("P-256")).then_some(Why::Curve),
+            ALG_RS256 if kty == KEY_TYPE_RSA => None,
+            ALG_ES256 if kty == KEY_TYPE_EC => (crv != Some(CURVE_P256)).then_some(Why::Curve),
             _ => Some(Why::Kty),
         }
     };
@@ -189,7 +193,7 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
             .map_err(|_| "a key member is not base64url")
     };
     match kty {
-        "RSA" => {
+        KEY_TYPE_RSA => {
             let n = match field("n", "an RSA key has no modulus") {
                 Ok(n) => n,
                 Err(why) => return Material::Unusable(why),
@@ -200,7 +204,7 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
             };
             Material::Rsa { n, e }
         }
-        "EC" => {
+        KEY_TYPE_EC => {
             let mut point = match field("x", "an EC key has no x coordinate") {
                 Ok(x) => x,
                 Err(why) => return Material::Unusable(why),
@@ -210,7 +214,9 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
                 Err(why) => return Material::Unusable(why),
             };
             // RFC 7518 sections 6.2.1.2 and 6.2.1.3: each P-256 coordinate is exactly 32 octets.
-            if crv == Some("P-256") && (point.len() != 32 || y.len() != 32) {
+            if crv == Some(CURVE_P256)
+                && (point.len() != P256_COORDINATE_BYTES || y.len() != P256_COORDINATE_BYTES)
+            {
                 return Material::Unusable("a P-256 coordinate is not 32 bytes");
             }
             point.insert(0, 0x04);

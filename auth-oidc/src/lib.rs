@@ -227,13 +227,7 @@ const VF_AUDIENCE_MAX: usize = 512;
 /// fact; a multi-audience token states none). VF_BOUND is never stated: this plugin verifies no sender-constraint
 /// proof (RFC 9449), so it never claims one was verified.
 pub(crate) fn verdict_answer<W: Writer>(out: &mut W, identity: &Identity) -> Result<(), Full> {
-    out.put_text(tag::ID_SUBJECT, &identity.subject)?;
-    for group in &identity.groups {
-        out.put_text(tag::ID_GROUP, group)?;
-    }
-    if let Some(name) = &identity.name {
-        out.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
-    }
+    write_identity(out, identity)?;
     out.put_fact(auth::F_EXPIRES_AT_S, identity.expires_at)?;
     out.put_fact(auth::VF_LIVE_UNTIL, identity.expires_at)?;
     if let Some(audience) = identity
@@ -242,6 +236,18 @@ pub(crate) fn verdict_answer<W: Writer>(out: &mut W, identity: &Identity) -> Res
         .filter(|audience| (1..=VF_AUDIENCE_MAX).contains(&audience.len()))
     {
         out.put_fact_text(auth::VF_AUDIENCE, audience)?;
+    }
+    Ok(())
+}
+
+/// The identity records shared by successful verification and browser login replies.
+fn write_identity<W: Writer>(out: &mut W, identity: &Identity) -> Result<(), Full> {
+    out.put_text(tag::ID_SUBJECT, &identity.subject)?;
+    for group in &identity.groups {
+        out.put_text(tag::ID_GROUP, group)?;
+    }
+    if let Some(name) = &identity.name {
+        out.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
     }
     Ok(())
 }
@@ -264,7 +270,7 @@ fn header_text(value: &[u8]) -> Option<&str> {
 fn bearer_of_text(text: &str) -> Option<&str> {
     let (scheme, token) = text.split_once(' ')?;
     let token = token.trim_start_matches(' ');
-    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+    (scheme.eq_ignore_ascii_case(BEARER_SCHEME) && !token.is_empty()).then_some(token)
 }
 
 /// What the request's `authorization` lines come to.

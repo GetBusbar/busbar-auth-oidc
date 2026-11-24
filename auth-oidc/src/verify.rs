@@ -134,9 +134,8 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             code: auth::EXPIRED,
             why: String::from("the token has expired"),
         }),
-        Err(other) => Ok(rejected(format!(
-            "the token's claims do not validate: {}",
-            other.words()
+        Err(Rejection::Claims(why)) => Ok(rejected(format!(
+            "the token's claims do not validate: {why}"
         ))),
     }
 }

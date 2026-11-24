@@ -12,13 +12,14 @@
 //! The discovery document's own `issuer` must equal the issuer it was requested from (RFC 8414 §3.3), so a
 //! poisoned response cannot repoint `jwks_uri`. A failed refresh keeps serving the keys already held.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::host::level;
 use sonic_rs::{JsonValueTrait, Value};
 
-use crate::claims::untrusted;
+use crate::claims::{untrusted, Verifier};
 use crate::config::Config;
 use crate::http::{status_fail, Reports, JSON_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
@@ -98,6 +99,7 @@ fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
 /// successful refresh; a read clones an `Arc`, so no lock is held across a verify.
 pub(crate) struct Provider {
     cfg: Config,
+    login_verifier: OnceLock<Verifier>,
     keys: RwLock<Option<Arc<JwkSet>>>,
     found: RwLock<Option<Arc<Discovered>>>,
     reports: Reports,
@@ -107,6 +109,7 @@ impl Provider {
     pub(crate) fn new(cfg: Config) -> Self {
         Provider {
             cfg,
+            login_verifier: OnceLock::new(),
             keys: RwLock::new(None),
             found: RwLock::new(None),
             reports: Reports::default(),
@@ -116,6 +119,17 @@ impl Provider {
     /// The settings this instance was opened with.
     pub(crate) fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// The browser-login policy for these immutable settings, shared across completed logins.
+    pub(crate) fn login_verifier(&self) -> &Verifier {
+        self.login_verifier.get_or_init(|| {
+            Verifier::for_id_token(
+                &self.cfg.issuer,
+                self.cfg.client_id(),
+                self.cfg.role_claim(),
+            )
+        })
     }
 
     /// The key set held, `None` until one has been fetched.
@@ -165,16 +179,21 @@ impl Provider {
     ///
     /// # Errors
     /// The discovery `Fail`, or FAILED `F_PROTOCOL` when the document names none.
-    pub(crate) async fn jwks_url<I: Io>(&self, io: &I) -> Result<String, Fail> {
+    pub(crate) async fn jwks_url<I: Io>(&self, io: &I) -> Result<Cow<'_, str>, Fail> {
         if let Some(url) = &self.cfg.jwks_url {
-            return Ok(url.clone());
+            return Ok(Cow::Borrowed(url));
         }
-        self.endpoints(io).await?.jwks_uri.clone().ok_or_else(|| {
-            Fail::failed_because(
-                failed::F_PROTOCOL,
-                "the discovery document has no 'jwks_uri'; set jwks_url explicitly",
-            )
-        })
+        self.endpoints(io)
+            .await?
+            .jwks_uri
+            .clone()
+            .map(Cow::Owned)
+            .ok_or_else(|| {
+                Fail::failed_because(
+                    failed::F_PROTOCOL,
+                    "the discovery document has no 'jwks_uri'; set jwks_url explicitly",
+                )
+            })
     }
 
     /// The IdP authorize endpoint: configured, else discovered; `None` when neither names one.
@@ -184,22 +203,32 @@ impl Provider {
     pub(crate) async fn authorization_endpoint<I: Io>(
         &self,
         io: &I,
-    ) -> Result<Option<String>, Fail> {
+    ) -> Result<Option<Cow<'_, str>>, Fail> {
         if let Some(url) = &self.cfg.authorization_endpoint {
-            return Ok(Some(url.clone()));
+            return Ok(Some(Cow::Borrowed(url)));
         }
-        Ok(self.endpoints(io).await?.authorization_endpoint.clone())
+        Ok(self
+            .endpoints(io)
+            .await?
+            .authorization_endpoint
+            .clone()
+            .map(Cow::Owned))
     }
 
     /// The IdP token endpoint: configured, else discovered; `None` when neither names one.
     ///
     /// # Errors
     /// The discovery `Fail`.
-    pub(crate) async fn token_endpoint<I: Io>(&self, io: &I) -> Result<Option<String>, Fail> {
+    pub(crate) async fn token_endpoint<I: Io>(&self, io: &I) -> Result<Option<Cow<'_, str>>, Fail> {
         if let Some(url) = &self.cfg.token_endpoint {
-            return Ok(Some(url.clone()));
+            return Ok(Some(Cow::Borrowed(url)));
         }
-        Ok(self.endpoints(io).await?.token_endpoint.clone())
+        Ok(self
+            .endpoints(io)
+            .await?
+            .token_endpoint
+            .clone()
+            .map(Cow::Owned))
     }
 
     /// Fetch the key set and hold it. What was held stays on any failure.
@@ -249,7 +278,7 @@ impl Provider {
             .await
             .map_err(|e| self.reports.unreached(io, e, what, url))?;
         if !(200..300).contains(&answer.status) {
-            return Err(status_fail(what, &answer, None, io.now_s()));
+            return Err(status_fail(what, &answer, io.now_s()));
         }
         Ok(answer)
     }

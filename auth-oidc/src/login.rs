@@ -32,10 +32,9 @@ use busbar_plugin_abi::auth::{self, tag as atag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{ct_eq, level, Hash};
 use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
+use busbar_plugin_abi::records::{Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 
-use crate::claims::Verifier;
 use crate::form::{query_value, Form};
 use crate::http::{outage, plain_word, FORM_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
@@ -193,18 +192,14 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         ));
     };
     let cfg = provider.config();
-    let extra: Vec<&str> = input
-        .scope
-        .as_deref()
-        .map(|s| s.split_whitespace().collect())
-        .unwrap_or_default();
+    let extra = input.scope.as_deref().unwrap_or_default();
     let (verifier, challenge) = pkce_pair(io)?;
     let state = state_of(&cfg.issuer, &verifier)?;
     drop(verifier);
     let url = authorize_url(
         &endpoint,
         cfg.client_id(),
-        &scope_value(&cfg.scopes, &extra),
+        &scope_value(&cfg.scopes, extra),
         redirect_uri,
         state_key,
         &challenge,
@@ -431,11 +426,11 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(security("the id_token does not carry this login's nonce"));
     }
-    let verifier = Verifier::for_id_token(&cfg.issuer, cfg.client_id(), cfg.role_claim());
+    let verifier = provider.login_verifier();
     let mut verdict = judge(
         io,
         provider.keys().as_deref(),
-        &verifier,
+        verifier,
         id_token_text,
         io.now_s(),
     )?;
@@ -445,7 +440,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         verdict = judge(
             io,
             provider.keys().as_deref(),
-            &verifier,
+            verifier,
             id_token_text,
             io.now_s(),
         )?;
@@ -453,13 +448,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     match verdict {
         Verdict::Identity(identity) => {
             let mut reply = Reply::new();
-            reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
-            for group in &identity.groups {
-                reply.put_text(tag::ID_GROUP, group)?;
-            }
-            if let Some(name) = &identity.name {
-                reply.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
-            }
+            crate::write_identity(&mut reply, &identity)?;
             Ok(reply)
         }
         Verdict::NotMine(why) => {
@@ -530,7 +519,7 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
             answer.status
         ),
     );
-    outage("token", answer, None, io.now_s())
+    outage("token", answer, io.now_s())
 }
 
 /// The RFC 6749 §5.2 error a token-endpoint `body` carries: the allow-listed code; `None` for any other string, or
@@ -597,12 +586,12 @@ pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> bool {
 
 /// The space-delimited `scope` value: always `openid` first, then the configured scopes and the login's `extra`
 /// ones, deduped (each entry as given). A blank entry is left out: a scope-token is never empty (RFC 6749 §3.3).
-pub(crate) fn scope_value(configured: &[String], extra: &[&str]) -> String {
+pub(crate) fn scope_value(configured: &[String], extra: &str) -> String {
     let mut scopes: Vec<&str> = vec!["openid"];
     for s in configured
         .iter()
         .map(String::as_str)
-        .chain(extra.iter().copied())
+        .chain(extra.split_whitespace())
     {
         if !s.trim().is_empty() && !scopes.contains(&s) {
             scopes.push(s);

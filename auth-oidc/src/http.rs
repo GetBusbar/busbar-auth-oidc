@@ -48,10 +48,8 @@ pub(crate) struct Reports {
 impl Reports {
     /// Whether the refusal `why` is met for the first time by this instance.
     fn first(&self, why: &str) -> bool {
-        self.raised
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(why.to_owned())
+        let mut raised = self.raised.lock().unwrap_or_else(PoisonError::into_inner);
+        !raised.contains(why) && raised.insert(why.to_owned())
     }
 
     /// The Fail for a request whose destination was not reached (or that the host refused to reach). A refusal by
@@ -61,10 +59,8 @@ impl Reports {
         if e != NeedErr::Denied {
             return fail;
         }
-        let host = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .unwrap_or_else(|| String::from("?"));
+        let parsed = url::Url::parse(url).ok();
+        let host = parsed.as_ref().and_then(url::Url::host_str).unwrap_or("?");
         let line = format!(
             "the {what} endpoint at host {host} was refused by the host's destination guard"
         );
@@ -77,27 +73,27 @@ impl Reports {
 
 /// The Fail for a provider that answered, but not a 2xx. 408, 429 and 5xx are the provider not serving ([`outage`]); a
 /// 4xx is the provider declining the request (REFUSED).
-pub(crate) fn status_fail(what: &str, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
+pub(crate) fn status_fail(what: &str, answer: &Answer, now_s: u64) -> Fail {
     if answer.status == 408 || answer.status == 429 || answer.status >= 500 {
-        return outage(what, answer, code, now_s);
+        return outage(what, answer, now_s);
     }
     Fail::refused_because(
         refused::R_DENIED,
         format!(
-            "the {what} endpoint refused the request ({})",
-            named(answer, code)
+            "the {what} endpoint refused the request (status {})",
+            answer.status
         ),
     )
 }
 
 /// The provider not serving: FAILED `F_UPSTREAM` with the provider's status as `FACT_BACKEND_STATUS` and its
 /// `Retry-After`, when it sent one, as `FACT_RETRY_AFTER_S` (core clamps and shows it, IF section 8.3 login outcomes).
-pub(crate) fn outage(what: &str, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
+pub(crate) fn outage(what: &str, answer: &Answer, now_s: u64) -> Fail {
     let mut fail = Fail::failed_because(
         failed::F_UPSTREAM,
         format!(
-            "the {what} endpoint is not serving ({})",
-            named(answer, code)
+            "the {what} endpoint is not serving (status {})",
+            answer.status
         ),
     )
     .with_fact(fact::FACT_BACKEND_STATUS, u64::from(answer.status));
@@ -109,14 +105,6 @@ pub(crate) fn outage(what: &str, answer: &Answer, code: Option<&str>, now_s: u64
         fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, secs);
     }
     fail
-}
-
-/// The status (and the error code, when it is a plain word) as a Fail text names them.
-fn named(answer: &Answer, code: Option<&str>) -> String {
-    match code {
-        Some(c) => format!("status {}, error {c}", answer.status),
-        None => format!("status {}", answer.status),
-    }
 }
 
 /// Whether `code` is a short plain word (an RFC 6749 error code), safe to put in a Fail text or a log line.
@@ -141,7 +129,7 @@ pub(crate) fn retry_after_at(value: &[u8], now_s: u64) -> Option<u64> {
 /// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as epoch seconds.
 fn http_date(text: &str) -> Option<u64> {
     let mut parts = text.split_whitespace();
-    let _weekday = parts.next()?;
+    parts.next()?; // weekday
     let day: u64 = parts.next()?.parse().ok()?;
     let month = match parts.next()? {
         "Jan" => 1,
