@@ -899,6 +899,7 @@ fn public_key_sets_refuse_private_entries_even_with_a_usable_sibling() {
 fn a_key_set_accepts_withdrawal_of_all_signing_keys() {
     for body in [
         r#"{"keys":[]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"other","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
         r#"{"keys":[{"kty":"RSA","kid":"enc","use":"enc","n":"AQAF","e":"AQAB"}]}"#,
     ] {
         let set = JwkSet::parse(body.as_bytes()).unwrap().set;
@@ -2859,14 +2860,18 @@ fn okp_and_akp_keys_are_not_admitted_to_the_key_set() {
 }
 
 #[test]
-fn a_key_set_of_only_okp_and_akp_keys_is_a_failure_not_a_healthy_empty_set() {
+fn a_key_set_of_only_okp_and_akp_keys_withdraws_the_signing_keys() {
     let akp = akp_key();
     for body in [
         format!(r#"{{"keys":[{OKP_KEY}]}}"#),
         format!(r#"{{"keys":[{akp}]}}"#),
         format!(r#"{{"keys":[{OKP_KEY},{akp}]}}"#),
     ] {
-        assert!(JwkSet::parse(body.as_bytes()).is_err(), "{body}");
+        let parsed = JwkSet::parse(body.as_bytes());
+        assert!(parsed.is_ok(), "{body}");
+        let parsed = parsed.unwrap();
+        assert!(parsed.set.keys.is_empty(), "{body}");
+        assert!(parsed.unsupported > 0, "{body}");
     }
 }
 
@@ -2909,4 +2914,35 @@ fn the_skipped_key_notice_is_rate_limited_and_names_only_kid_and_kty() {
     assert_eq!(limit.admit(1_001), None);
     assert_eq!(limit.admit(1_299), None);
     assert_eq!(limit.admit(1_300), Some(2));
+}
+
+#[test]
+fn a_provider_that_moves_to_eddsa_and_withdraws_its_rsa_keys_stops_verifying_with_them() {
+    let oidc = plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
+    ));
+    oidc.provider.hold_keys(keys());
+    let verdict = |oidc: &Oidc| {
+        let held = oidc.provider.keys();
+        judge(
+            &Host::new(),
+            held.as_deref(),
+            &bearer(),
+            &good_token(""),
+            NOW,
+        )
+        .unwrap()
+    };
+    assert!(matches!(verdict(&oidc), Verdict::Identity(_)));
+    let host = Host::new();
+    host.answer(200, &[], &format!(r#"{{"keys":[{OKP_KEY}]}}"#));
+    assert!(
+        block_on(oidc.refreshed(&host)).is_ok(),
+        "an OKP-only key set is a withdrawal, not a failed refresh"
+    );
+    assert!(oidc
+        .provider
+        .keys()
+        .is_some_and(|held| held.keys.is_empty()));
+    assert_eq!(verdict(&oidc), Verdict::KeysStale);
 }
