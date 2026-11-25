@@ -23,9 +23,12 @@ a bearer JWT against an OpenID Connect identity provider's JWKS: signature
 verification (RS256 and ES256, through the host's crypto: the plugin links no
 crypto library), issuer/audience/expiry/not-before checks, and a
 claim-to-group mapping, then hands busbar a verified identity it can bind to
-virtual keys and roles. On busbar 1.6.0 this plugin is used for bearer-token verification only: 1.6.0 does
-not offer a hosted browser sign-in. The crate still contains the authorization-code (PKCE) login code, but
-1.6.0 does not expose it as a sign-in flow.
+virtual keys and roles. On busbar 1.6.0 it verifies bearer tokens, and it also serves hosted browser sign-in
+by redirect (authorization code with PKCE) at `/auth/token` when its provider has a `browser_login` block
+(see `browser_login` in [docs/configuration.md](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md)).
+Hosted sign-in needs top-level `public_url` (absolute `https`, or `http` on a loopback host) and
+`auth.signing_key`, and the provider's settings must name an `authorization_endpoint` (an `issuer` alone
+does not qualify).
 
 It is a `cdylib` exporting one symbol, `busbar_plugin`, over busbar's MIN-3
 plugin interface (`busbar-plugin-abi`), and is loaded in-process by busbar as a
