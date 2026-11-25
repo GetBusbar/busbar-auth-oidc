@@ -2082,9 +2082,7 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
     );
     assert!(sent
         .iter()
-        .all(|s| s.method == "GET"
-            && s.egress == egress::OPERATOR_INFRASTRUCTURE
-            && s.trust == 0));
+        .all(|s| s.method == "GET" && s.egress == egress::OPERATOR_INFRASTRUCTURE && s.trust == 0));
 }
 
 #[test]
@@ -2183,9 +2181,9 @@ fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
     assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
     let sent = host.sent();
     assert_eq!(sent.len(), 2);
-    assert!(sent.iter().all(|s| s.method == "GET"
-        && s.egress == egress::OPERATOR_INFRASTRUCTURE
-        && s.trust == 7));
+    assert!(sent
+        .iter()
+        .all(|s| s.method == "GET" && s.egress == egress::OPERATOR_INFRASTRUCTURE && s.trust == 7));
     let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
     let host = Host::new();
     host.answer(200, &[], OFF_ORIGIN_DISCOVERY);
@@ -2273,7 +2271,9 @@ fn a_private_key_set_is_reached_only_at_an_origin_the_operator_wrote() {
 
     let oidc = plugin(r#","jwks_url":"https://10.0.0.7:8443/keys""#);
     let declared = oidc.provider.config().operator_fetches();
-    assert!(declared.iter().any(|url| url == "https://10.0.0.7:8443/keys"));
+    assert!(declared
+        .iter()
+        .any(|url| url == "https://10.0.0.7:8443/keys"));
     let host = Host {
         guard: Some(declared),
         ..Host::new()
@@ -2285,7 +2285,10 @@ fn a_private_key_set_is_reached_only_at_an_origin_the_operator_wrote() {
     let sent = host.sent();
     assert_eq!(
         (sent[1].url.as_str(), sent[1].egress),
-        ("https://10.0.0.7:8443/keys", egress::OPERATOR_INFRASTRUCTURE)
+        (
+            "https://10.0.0.7:8443/keys",
+            egress::OPERATOR_INFRASTRUCTURE
+        )
     );
 }
 

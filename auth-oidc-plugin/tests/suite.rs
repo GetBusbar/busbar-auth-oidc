@@ -256,7 +256,8 @@ fn declared_by_check(settings: &str) -> Vec<(String, u32)> {
 }
 
 /// `check` declares the discovery document while an endpoint is left to it, the key set and the token endpoint when
-/// named, in the egress class the settings call for: open web, or the default class once an operator CA is set.
+/// named, each an origin the operator wrote at a declared `fetch` position, so each in the operator-infrastructure
+/// class (G4-PRIVATE-IDP), with or without an operator CA; core admits each only because the operator wrote it.
 #[test]
 fn check_declares_the_fetches_the_settings_call_for() {
     let discovery = "https://idp.example.com/.well-known/openid-configuration".to_owned();
@@ -265,22 +266,22 @@ fn check_declares_the_fetches_the_settings_call_for() {
         "https://idp.example.com/token".to_owned(),
     );
     let head = r#""issuer":"https://idp.example.com","audience":"api://busbar""#;
-    // An omitted endpoint: the discovery document alone, on the open web.
+    // An omitted endpoint: the discovery document alone.
     assert_eq!(
         declared_by_check(&format!("{{{head}}}")),
-        [(discovery.clone(), egress::OPEN_WEB)]
+        [(discovery.clone(), egress::OPERATOR_INFRASTRUCTURE)]
     );
-    // Everything named: no discovery; the key set on the open web, the token call in the default class.
+    // Everything named: no discovery; the key set and the token call.
     assert_eq!(
         declared_by_check(&format!(
             r#"{{{head},"jwks_url":"{jwks}","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"{token}"}}"#
         )),
         [
-            (jwks.clone(), egress::OPEN_WEB),
-            (token.clone(), egress::DEFAULT)
+            (jwks.clone(), egress::OPERATOR_INFRASTRUCTURE),
+            (token.clone(), egress::OPERATOR_INFRASTRUCTURE)
         ]
     );
-    // An operator CA takes the issuer's documents out of the open-web class.
+    // An operator CA changes the trust, not the declared class.
     let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     assert_eq!(
         declared_by_check(&format!(
@@ -288,9 +289,9 @@ fn check_declares_the_fetches_the_settings_call_for() {
             pem.replace('\n', "\\n")
         )),
         [
-            (discovery, egress::DEFAULT),
-            (jwks, egress::DEFAULT),
-            (token, egress::DEFAULT)
+            (discovery, egress::OPERATOR_INFRASTRUCTURE),
+            (jwks, egress::OPERATOR_INFRASTRUCTURE),
+            (token, egress::OPERATOR_INFRASTRUCTURE)
         ]
     );
 }

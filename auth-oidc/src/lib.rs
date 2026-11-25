@@ -192,7 +192,10 @@ impl Open for Oidc {
             .endpoint_path(endpoint_purpose::FETCH, "/issuer")
             .endpoint_path(endpoint_purpose::FETCH, "/jwks_url")
             .endpoint_path(endpoint_purpose::FETCH, "/token_endpoint")
-            .endpoint_path(endpoint_purpose::BROWSER_REDIRECT, "/authorization_endpoint")
+            .endpoint_path(
+                endpoint_purpose::BROWSER_REDIRECT,
+                "/authorization_endpoint",
+            )
             .errors(ERRORS)
             // The credential line (D_CARRIER): core strips it upstream whatever the verdict.
             .item_pod_nested(

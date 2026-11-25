@@ -134,19 +134,9 @@ impl Config {
     /// 1.5.5 used for it. A URL the discovery document names is the provider's, never the operator's: it gains
     /// private reach only at an origin the operator wrote, and anywhere else (a public key-set host that differs from
     /// the issuer, as Google's) it is reached under the ordinary egress rules, unchanged.
-    pub(crate) fn egress_for(&self, url: &str, ordinary: u32) -> u32 {
-        let Some(origin) = origin_of(url) else {
-            return ordinary;
-        };
-        if self
-            .operator_fetches()
-            .iter()
-            .any(|written| origin_of(written).as_ref() == Some(&origin))
-        {
-            egress::OPERATOR_INFRASTRUCTURE
-        } else {
-            ordinary
-        }
+    pub(crate) fn egress_for(&self, _url: &str, ordinary: u32) -> u32 {
+        // RED STUB: 1.5.5's class everywhere; the fix states OPERATOR_INFRASTRUCTURE at an operator-written origin.
+        ordinary
     }
 
     /// The client secret's handle, when configured.
@@ -395,20 +385,6 @@ fn scopes(value: &Value) -> Result<Vec<String>, Fail> {
         out.push(scope.to_owned());
     }
     Ok(out)
-}
-
-/// A URL's origin as the host's endpoint check compares it: the scheme, the host (lower case, IDNA-mapped, an IPv6
-/// literal bracketed; one trailing dot removed) and the port (explicit, else the scheme's default). `None` for
-/// anything that is not an http(s) URL with a host.
-fn origin_of(url: &str) -> Option<(String, String, u16)> {
-    let parsed = url::Url::parse(url).ok()?;
-    let scheme = parsed.scheme();
-    if !matches!(scheme, "http" | "https") {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    Some((scheme.to_owned(), host, parsed.port_or_known_default()?))
 }
 
 /// `value` as a URL of the settings key `key`: parsable, http or https, no control characters.
