@@ -146,10 +146,17 @@ when any endpoint is omitted, plus `jwks_url` and `token_endpoint` when configur
 with the TLS mode indicated by its scheme. The authorization endpoint is sent to the browser
 as a redirect. A discovered authorization URL requires HTTPS outside loopback. A discovered login endpoint that is not a usable URL (for example not http(s), or a plaintext authorization URL outside loopback) is ignored with a warning, as if the document named none; among endpoint members, only an unusable `jwks_uri` makes the document unusable. The host checks URLs learned from discovery when the plugin fetches them.
 
-Discovery and key-set fetches use the open-web egress class with public roots. When
+`issuer`, `jwks_url` and `token_endpoint` are declared `fetch` endpoint positions. A fetch to
+an origin (scheme, host and port) the operator wrote there (the discovery document at the
+issuer's origin, the configured key set and token endpoint, and any discovered URL at one of
+those origins) uses the operator-infrastructure class, which `check` declares; core admits it
+only because the operator wrote that host and port, and it may reach a private identity
+provider. Any other origin (one only the discovery document names, such as a key set served
+on another host than the issuer) keeps the ordinary class: discovery and key-set fetches use
+the open-web egress class with public roots. When
 `ca_cert_pem` is configured, they use the default class with that CA as their sole trust
 anchor. The token exchange uses the default class. The host's destination guard enforces
-scheme and address rules for these fetches. It blocks private and loopback dials in both
+scheme and address rules for these fetches. It blocks private and loopback dials in those
 classes by default. Setting the global `outbound.block_private_addresses` to `false`
 lifts that default block. Busbar 1.6 removed `advanced.allow_destinations`. A guard
 refusal fails the fetch with diagnostic `BUSBAR-oidc-4031` (`docs/diagnostics.json`),
