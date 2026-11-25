@@ -141,6 +141,25 @@ impl Oidc {
         Ok(())
     }
 
+    /// INTERFACE-MOVE row 26: when the operator gave no `authorization_endpoint` (the issuer alone), the endpoint
+    /// the discovery document named at open, stated once as the open answer's last record (AUTHORIZATION_ENDPOINT);
+    /// core pins its origin for the generation as the one origin a browser login may be sent to. Nothing when the
+    /// setting is present (core reads it at its browser-redirect position) or discovery named none. Never re-stated
+    /// at refresh: a reload opens, discovers and states again.
+    fn state_authorization<W: Writer>(&self, w: &mut W) -> Result<(), Full> {
+        if self.provider.config().authorization_endpoint.is_some() {
+            return Ok(());
+        }
+        match self
+            .provider
+            .discovered()
+            .and_then(|found| found.authorization_endpoint.clone())
+        {
+            Some(url) => w.put_text(atag::AUTHORIZATION_ENDPOINT, &url),
+            None => Ok(()),
+        }
+    }
+
     /// The `refresh` body over any host.
     async fn refreshed<I: Io>(&self, io: &I) -> Result<Reply, Fail> {
         self.provider.refresh(io).await?;
@@ -165,10 +184,11 @@ impl Open for Oidc {
     }
 
     fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        match &self.settled {
-            Some(bag) => settled::config(w, bag.as_bytes()),
-            None => Ok(()),
+        if let Some(bag) = &self.settled {
+            settled::config(w, bag.as_bytes())?;
         }
+        // Last: core reads the settled bag up to it.
+        self.state_authorization(w)
     }
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
@@ -192,6 +212,8 @@ impl Open for Oidc {
             .endpoint_path(endpoint_purpose::FETCH, "/issuer")
             .endpoint_path(endpoint_purpose::FETCH, "/jwks_url")
             .endpoint_path(endpoint_purpose::FETCH, "/token_endpoint")
+            // The operator's authorization endpoint names the origin a browser login is sent to; with none there,
+            // `settled` states the discovered one (row 26).
             .endpoint_path(
                 endpoint_purpose::BROWSER_REDIRECT,
                 "/authorization_endpoint",
