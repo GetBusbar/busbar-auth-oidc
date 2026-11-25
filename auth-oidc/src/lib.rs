@@ -66,7 +66,7 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::{egress, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, tag, Full, Out, Reply, Writer};
+use busbar_plugin_abi::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
 use busbar_plugin_abi::Auth;
 
 use crate::claims::{Identity, Verifier};
@@ -143,8 +143,17 @@ impl Oidc {
     /// setting is present (core reads it at its browser-redirect position) or discovery named none. Never re-stated
     /// at refresh: a reload opens, discovers and states again.
     fn state_authorization<W: Writer>(&self, w: &mut W) -> Result<(), Full> {
-        let _ = w;
-        Ok(())
+        if self.provider.config().authorization_endpoint.is_some() {
+            return Ok(());
+        }
+        match self
+            .provider
+            .discovered()
+            .and_then(|found| found.authorization_endpoint.clone())
+        {
+            Some(url) => w.put_text(atag::AUTHORIZATION_ENDPOINT, &url),
+            None => Ok(()),
+        }
     }
 
     /// The `refresh` body over any host.
@@ -199,6 +208,12 @@ impl Open for Oidc {
             .schema(SETTINGS_SCHEMA)
             .secret_path("/client_secret")
             .trust_path("/ca_cert_pem")
+            // INTERFACE-MOVE row 17: the operator's authorization endpoint names the origin a browser login is sent
+            // to; with none there, `settled` states the discovered one (row 26).
+            .endpoint_path(
+                endpoint_purpose::BROWSER_REDIRECT,
+                "/authorization_endpoint",
+            )
             .errors(ERRORS)
             // The credential line (D_CARRIER): core strips it upstream whatever the verdict.
             .item_pod_nested(
