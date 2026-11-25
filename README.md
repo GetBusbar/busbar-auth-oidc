@@ -1,7 +1,7 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-auth-oidc
 
-The OIDC auth plugin verifies bearer tokens. Define a provider with module oidc and its verification settings under identity-providers, then add the provider's name to auth.chain.
+The OIDC auth plugin verifies bearer tokens. Define a provider with module oidc and its verification settings under identity-providers, then add the provider's name to auth.chain. With a browser_login block and an https public_url it also serves hosted redirect sign-in at /auth/token.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
