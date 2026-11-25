@@ -2833,3 +2833,64 @@ fn an_audience_longer_than_512_bytes_states_no_vf_audience() {
     assert!(texts.iter().all(|(key, _)| *key != auth::VF_AUDIENCE));
     assert!(facts.contains(&(auth::VF_LIVE_UNTIL, 1_900_000_000)));
 }
+
+// ------------------------------------------------------------- the stated authorization endpoint (move row 26)
+
+/// What the open answer states after its settled bag: every AUTHORIZATION_ENDPOINT record, in order.
+fn stated_authorization(oidc: &Oidc) -> Vec<String> {
+    let mut reply = busbar_plugin_abi::records::Reply::new();
+    oidc.state_authorization(&mut reply).unwrap();
+    texts(&reply, auth::tag::AUTHORIZATION_ENDPOINT)
+}
+
+/// INTERFACE-MOVE row 26: the operator gave the issuer alone; the endpoint discovery named at open is stated once.
+#[test]
+fn an_issuer_only_instance_states_its_discovered_authorization_endpoint_once() {
+    let oidc = plugin("");
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(
+        stated_authorization(&oidc),
+        ["https://idp.example.com/authorize"]
+    );
+    // The statement is the open's: nothing fetches anything to make it.
+    assert_eq!(host.sent().len(), 2, "discovery and the key set, as before");
+}
+
+/// The operator's `authorization_endpoint` is core's to read at its browser-redirect position: the plugin states
+/// nothing beside it, whatever discovery names.
+#[test]
+fn a_configured_authorization_endpoint_is_not_stated() {
+    let oidc = plugin(r#","authorization_endpoint":"https://idp.example.com/authorize""#);
+    let host = Host::new();
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(stated_authorization(&oidc).is_empty());
+
+    let wired = plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
+    ));
+    let host = Host::new();
+    host.answer(200, &[], JWKS);
+    block_on(wired.warm(&host)).unwrap();
+    assert!(stated_authorization(&wired).is_empty());
+}
+
+/// Discovery that names no authorization endpoint, or that could not be fetched at open, leaves nothing to state:
+/// core then serves no browser login for the instance (refused at bind), and bearer verification is unchanged.
+#[test]
+fn nothing_is_stated_when_discovery_named_no_authorization_endpoint() {
+    let oidc = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
+    let host = Host::new();
+    host.answer(200, &[], SPARSE_DISCOVERY)
+        .answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(stated_authorization(&oidc).is_empty());
+
+    let unreached = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
+    let host = Host::new();
+    host.unreachable(NeedErr::Unavailable);
+    block_on(unreached.warm(&host)).expect("a configured key URL survives an unreachable provider");
+    assert!(stated_authorization(&unreached).is_empty());
+}
