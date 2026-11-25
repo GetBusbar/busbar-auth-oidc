@@ -294,3 +294,35 @@ fn check_declares_the_fetches_the_settings_call_for() {
         ]
     );
 }
+
+/// INTERFACE-MOVE row 26 (designer 2A-move R7), through the real `Open::settled` and the production loader: an
+/// issuer-only open over an older settings shape answers its converted bag (CONFIG) and then the discovered
+/// authorization endpoint. Core admits the statement only as the answer's last record (anything after it is a
+/// fault), so the open, the settled bag and the pinned origin arriving together show the order.
+#[test]
+fn an_issuer_only_open_states_its_authorization_endpoint_as_the_last_record() {
+    use busbar_plugin_test::suites::harness::Harness;
+    const ISSUER_ONLY_OLDER: &[u8] =
+        br#"{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_min_refetch_secs":60}"#;
+    let harness = Harness::admit(&PLUGIN, needs()).expect("the image admits");
+    let registry = harness.registry();
+    let prepared = registry
+        .reserve(&harness.spec("oidc", ISSUER_ONLY_OLDER))
+        .expect("reserved");
+    let opening = harness
+        .block_on(registry.open_auth_reserved_with_metadata(
+            prepared,
+            &harness.needs_arc(),
+            &harness.refs_arc(),
+        ))
+        .expect("the issuer-only open opens");
+    assert_eq!(
+        opening.authorization.stated.as_deref(),
+        Some("https://idp.example.com"),
+        "the discovered endpoint's origin is pinned"
+    );
+    assert!(
+        harness.settled("oidc").is_some(),
+        "the converted bag was answered before the statement"
+    );
+}
