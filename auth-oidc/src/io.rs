@@ -10,7 +10,7 @@
 
 use core::future::Future;
 
-use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt, Key, Sig};
+use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
 use busbar_plugin_abi::need::need::{self, NeedErr};
 use busbar_plugin_abi::need::SecretHandle;
 use busbar_plugin_abi::secure::SecureVec;
@@ -38,7 +38,7 @@ pub(crate) trait Io: Crypto + Sync {
     fn now_s(&self) -> u64;
     /// Fill `buf` from the host's DRBG (`HostExt::random_into`). An error is the module failing, never zero bytes.
     fn random_into(&self, buf: &mut [u8]) -> Result<(), CryptoErr>;
-    /// The `hash` digest of `data` (`HostExt::digest`), in a wiped holder.
+    /// The `hash` digest of `data` (`HostExt::digest_into`), in a wiped holder.
     fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec, CryptoErr>;
     /// The value behind a secret handle (the SECRET Need).
     fn secret(
@@ -76,9 +76,10 @@ impl Io for HostIo<'_> {
     }
 
     fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec, CryptoErr> {
-        self.0
-            .digest(hash, data)
-            .map(|digest| SecureVec::from(digest.as_slice()))
+        // DIGEST-INTO: the host writes the digest in place; only the wiped holder leaves this frame.
+        let mut d = Digest::empty();
+        self.0.digest_into(hash, data, &mut d)?;
+        Ok(SecureVec::from(d.as_slice()))
     }
 
     async fn secret(&self, handle: SecretHandle) -> Result<SecureVec, NeedErr> {

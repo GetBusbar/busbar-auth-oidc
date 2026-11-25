@@ -487,9 +487,10 @@ impl Provider {
         Ok(parsed.set)
     }
 
-    /// One GET of a document the issuer serves: discovery or the key set, in the issuer class (`Config::issuer_egress`:
-    /// OPEN_WEB with the public roots only, or DEFAULT carrying the operator CA, its only root, when the settings
-    /// name one). Any non-2xx response means the provider failed to serve the document.
+    /// One GET of a document the issuer serves: discovery or the key set. At an origin the operator wrote it states
+    /// OPERATOR_INFRASTRUCTURE (`Config::egress_for`, declared at `check`); elsewhere the issuer class
+    /// (`Config::issuer_egress`: OPEN_WEB with the public roots only, or DEFAULT carrying the operator CA, its only
+    /// root, when the settings name one). Any non-2xx response means the provider failed to serve the document.
     async fn get<I: Io>(
         &self,
         io: &I,
@@ -508,7 +509,7 @@ impl Provider {
             max_body: MAX_BODY,
             trust: self.cfg.trust(),
             cert: None,
-            egress: self.cfg.issuer_egress(),
+            egress: self.cfg.egress_for(url, self.cfg.issuer_egress()),
         };
         let answer = io
             .call(&call)

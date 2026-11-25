@@ -102,15 +102,50 @@ impl Config {
         self.trust.map_or(TrustHandle::NONE, TrustHandle)
     }
 
-    /// Discovery and key-set fetches use the open-web egress class with public roots by default.
-    /// An operator CA switches them to the default class with that CA as the sole trust anchor.
-    /// The host guard applies `outbound.block_private_addresses` to private and loopback
-    /// destinations in both classes.
+    /// The ORDINARY class of a discovery or key-set fetch whose origin the operator did not write ([`Config::egress_for`]):
+    /// the open-web class with public roots by default; an operator CA switches it to the default class with that CA
+    /// as the sole trust anchor. The host guard applies `outbound.block_private_addresses` to private and loopback
+    /// destinations in both classes, as on 1.5.5.
     pub(crate) fn issuer_egress(&self) -> u32 {
         if self.trust.is_some() {
             egress::DEFAULT
         } else {
             egress::OPEN_WEB
+        }
+    }
+
+    /// The URLs `check` declares as FETCH endpoints, each in the operator-infrastructure class: the discovery
+    /// document (the issuer's origin) while an endpoint is left to it, and the key set and the token endpoint when
+    /// named. Each is a value the operator wrote at a declared `fetch` position (`/issuer`, `/jwks_url`,
+    /// `/token_endpoint`), so core admits it (BUSBAR-3164 otherwise) and lends it private reach.
+    pub(crate) fn operator_fetches(&self) -> Vec<String> {
+        let mut urls = Vec::with_capacity(3);
+        if self.needs_discovery() {
+            urls.push(self.discovery_url());
+        }
+        urls.extend(self.jwks_url.iter().cloned());
+        urls.extend(self.token_endpoint.iter().cloned());
+        urls
+    }
+
+    /// The egress class of one request to `url` (G4-PRIVATE-IDP): the operator-infrastructure class when `url`'s
+    /// scheme, host and port equal those of one of [`Config::operator_fetches`] (an origin the operator wrote,
+    /// declared at `check`: core admits it only as declared and lends it private reach), else `ordinary`, the class
+    /// 1.5.5 used for it. A URL the discovery document names is the provider's, never the operator's: it gains
+    /// private reach only at an origin the operator wrote, and anywhere else (a public key-set host that differs from
+    /// the issuer, as Google's) it is reached under the ordinary egress rules, unchanged.
+    pub(crate) fn egress_for(&self, url: &str, ordinary: u32) -> u32 {
+        let Some(origin) = origin_of(url) else {
+            return ordinary;
+        };
+        if self
+            .operator_fetches()
+            .iter()
+            .any(|written| origin_of(written).as_ref() == Some(&origin))
+        {
+            egress::OPERATOR_INFRASTRUCTURE
+        } else {
+            ordinary
         }
     }
 
@@ -360,6 +395,20 @@ fn scopes(value: &Value) -> Result<Vec<String>, Fail> {
         out.push(scope.to_owned());
     }
     Ok(out)
+}
+
+/// A URL's origin as the host's endpoint check compares it: the scheme, the host (lower case, IDNA-mapped, an IPv6
+/// literal bracketed; one trailing dot removed) and the port (explicit, else the scheme's default). `None` for
+/// anything that is not an http(s) URL with a host.
+fn origin_of(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    Some((scheme.to_owned(), host, parsed.port_or_known_default()?))
 }
 
 /// `value` as a URL of the settings key `key`: parsable, http or https, no control characters.

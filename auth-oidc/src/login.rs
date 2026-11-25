@@ -443,7 +443,8 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         max_body: MAX_BODY,
         trust: cfg.trust(),
         cert: None,
-        egress: egress::DEFAULT,
+        // G4-PRIVATE-IDP: the operator-infrastructure class at an origin the operator wrote, else 1.5.5's DEFAULT.
+        egress: cfg.egress_for(&token_url, egress::DEFAULT),
     };
     let answer = io.call(&call).await.map_err(|e| {
         provider

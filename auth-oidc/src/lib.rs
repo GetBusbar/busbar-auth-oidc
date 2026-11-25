@@ -25,12 +25,16 @@
 //!
 //! **Core owns the rest** (IF §12.2, §12.28, §17 P r21 to r23): the verdict cache (this plugin holds none, and has no
 //! `verdicts` module), the redaction of secrets, the single-flight and rate limit of a refresh, the retry and the
-//! page a login outage shows. Discovery and the key set go out as FETCH Needs, egress OPEN_WEB (public roots only), or
-//! egress DEFAULT when an operator CA is set (the open-web class refuses an added anchor; core trusts that CA
-//! alone). The token call uses FETCH with egress DEFAULT. The host supplies HTTP and cryptography and enforces
-//! destination policy (TRANSPORT-SECURITY-POLICY §5). Through `Endpoints`, `check` declares the discovery URL when
-//! needed and the JWKS and token URLs when configured. The authorization URL goes to the browser as a redirect,
-//! and the host checks URLs learned from discovery at fetch time.
+//! page a login outage shows. Discovery, the key set and the token call go out as FETCH Needs. A request to an origin
+//! the operator wrote (`issuer`, `jwks_url`, `token_endpoint`: the D_ENDPOINT_PATH `fetch` positions) states egress
+//! OPERATOR_INFRASTRUCTURE, which `check` declares, so it may reach a private identity provider. Any other origin
+//! (one only the discovery document names) keeps 1.5.5's class: OPEN_WEB for discovery and the key set (public roots
+//! only), or DEFAULT when an operator CA is set (the open-web class refuses an added anchor; core trusts that CA
+//! alone), and DEFAULT for the token call; there the host's private-address refusal applies. The host supplies HTTP
+//! and cryptography and enforces destination policy (TRANSPORT-SECURITY-POLICY §5). Through `Endpoints`, `check`
+//! declares the discovery URL when needed and the JWKS and token URLs when configured. The authorization URL goes
+//! to the browser as a redirect (D_ENDPOINT_PATH `browser-redirect`), and the host checks URLs learned from
+//! discovery at fetch time.
 //!
 //! ## `open` is the migration
 //!
@@ -66,7 +70,7 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::{egress, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, tag, Full, Out, Reply, Writer};
+use busbar_plugin_abi::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
 use busbar_plugin_abi::Auth;
 
 use crate::claims::{Identity, Verifier};
@@ -169,15 +173,10 @@ impl Open for Oidc {
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settled = migrate::settle(config)?;
-        let cfg = &settled.config;
-        if cfg.needs_discovery() {
-            ends.fetch(&cfg.discovery_url(), cfg.issuer_egress());
-        }
-        if let Some(url) = &cfg.jwks_url {
-            ends.fetch(url, cfg.issuer_egress());
-        }
-        if let Some(url) = &cfg.token_endpoint {
-            ends.fetch(url, egress::DEFAULT);
+        // G4-PRIVATE-IDP: every URL the operator wrote that this instance dials is declared in the
+        // operator-infrastructure class, the one core admits only at an origin written at a declared `fetch` position.
+        for url in settled.config.operator_fetches() {
+            ends.fetch(&url, egress::OPERATOR_INFRASTRUCTURE);
         }
         Ok(())
     }
@@ -188,6 +187,12 @@ impl Open for Oidc {
             .schema(SETTINGS_SCHEMA)
             .secret_path("/client_secret")
             .trust_path("/ca_cert_pem")
+            // INTERFACE-MOVE row 17 (row 13 folded in): the settings whose operator-written value names a host this
+            // instance dials (the issuer's discovery document, the key set, the token endpoint) or sends a browser to.
+            .endpoint_path(endpoint_purpose::FETCH, "/issuer")
+            .endpoint_path(endpoint_purpose::FETCH, "/jwks_url")
+            .endpoint_path(endpoint_purpose::FETCH, "/token_endpoint")
+            .endpoint_path(endpoint_purpose::BROWSER_REDIRECT, "/authorization_endpoint")
             .errors(ERRORS)
             // The credential line (D_CARRIER): core strips it upstream whatever the verdict.
             .item_pod_nested(

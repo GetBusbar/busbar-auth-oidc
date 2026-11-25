@@ -73,6 +73,10 @@ const MALFORMED_JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"incomplete"},{"kty"
 const DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
 const UPDATED_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/current-keys","authorization_endpoint":"https://idp.example.com/current-authorize"}"#;
 const SPARSE_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com"}"#;
+/// A public provider whose key set is served on another host than the issuer (as Google's).
+const OFF_ORIGIN_DISCOVERY: &str =
+    r#"{"issuer":"https://idp.example.com","jwks_uri":"https://keys.idp-cdn.example/certs"}"#;
+const OFF_ORIGIN_JWKS: &str = "https://keys.idp-cdn.example/certs";
 /// RFC 7636 Appendix B: the 32 octets the scripted DRBG answers, their base64url-no-pad verifier, and that
 /// verifier's S256 challenge.
 const RFC_OCTETS: [u8; 32] = [
@@ -112,6 +116,9 @@ struct Host {
     only_rsa_n: Option<Vec<u8>>,
     /// Every signature check the host was asked for: the algorithm and the key it was handed.
     checks: Mutex<Vec<(Sig, SeenKey)>>,
+    /// When set, core's destination rules for a FETCH (G4-PRIVATE-IDP), over the URLs `check` declared in the
+    /// operator-infrastructure class: see [`Host::guard_refuses`].
+    guard: Option<Vec<String>>,
 }
 
 /// The key a scripted signature check was handed, owned.
@@ -137,6 +144,24 @@ impl Host {
             digested: Mutex::new(Vec::new()),
             only_rsa_n: None,
             checks: Mutex::new(Vec::new()),
+            guard: None,
+        }
+    }
+
+    /// Whether core refuses `call` before any answer (`guard` set). An operator-infrastructure FETCH is admitted only
+    /// at the origin of a URL `check` declared in that class (busbar-kernel plugin_config/binder.rs `admit_network`:
+    /// the frozen CHECK endpoint, itself admitted only when the operator wrote its host and port at a declared
+    /// `fetch` position, plugin-loader instance/operator_hosts.rs). In the other classes this plugin states
+    /// (DEFAULT, OPEN_WEB) a private address is refused and a public one is not (busbar-core-connector guard.rs
+    /// `PRIVATE_REFUSED_IN`, `judge_address`).
+    fn guard_refuses(&self, call: &Call<'_>) -> bool {
+        let Some(declared) = &self.guard else {
+            return false;
+        };
+        if call.egress == egress::OPERATOR_INFRASTRUCTURE {
+            !declared.iter().any(|url| origin(url) == origin(call.url))
+        } else {
+            private_address(call.url)
         }
     }
 
@@ -288,6 +313,9 @@ impl Io for Host {
                 egress: call.egress,
                 trust: call.trust.0,
             });
+        if self.guard_refuses(call) {
+            return Err(NeedErr::Denied);
+        }
         if self.pause_calls {
             yield_once().await;
         }
@@ -303,6 +331,31 @@ impl Io for Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((level, error, msg.to_owned()));
+    }
+}
+
+/// A URL's (scheme, host, port), the port its scheme's default when it states none.
+fn origin(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    Some((
+        parsed.scheme().to_owned(),
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.port_or_known_default()?,
+    ))
+}
+
+/// Whether `url` names a private, loopback or link-local address literal (the scripted host resolves no name).
+fn private_address(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => {
+            let head = ip.segments()[0];
+            ip.is_loopback() || head & 0xfe00 == 0xfc00 || head & 0xffc0 == 0xfe80
+        }
+        _ => false,
     }
 }
 
@@ -1418,7 +1471,8 @@ fn begin_discovers_the_authorize_endpoint_once_and_holds_it() {
         sent[0].url,
         "https://idp.example.com/.well-known/openid-configuration"
     );
-    assert_eq!(sent[0].egress, egress::OPEN_WEB);
+    // G4-PRIVATE-IDP: the discovery document is served at the issuer's origin, the one the operator wrote.
+    assert_eq!(sent[0].egress, egress::OPERATOR_INFRASTRUCTURE);
 }
 
 fn id_token(extra: &str, signature: &[u8]) -> String {
@@ -1464,7 +1518,11 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
         (sent[0].method.as_str(), sent[0].url.as_str()),
         ("POST", "https://idp.example.com/token")
     );
-    assert_eq!((sent[0].egress, sent[0].trust), (egress::DEFAULT, 4));
+    // G4-PRIVATE-IDP: the token endpoint the operator wrote goes out in the class `check` declared it in.
+    assert_eq!(
+        (sent[0].egress, sent[0].trust),
+        (egress::OPERATOR_INFRASTRUCTURE, 4)
+    );
     let body = String::from_utf8(sent[0].body.clone()).unwrap();
     assert_eq!(
         body,
@@ -2007,7 +2065,8 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
         (fail.status(), fail.code()),
         (Status::FAILED, failed::F_UNAVAILABLE)
     );
-    // Served: discovery names the key set, the key set is fetched and held, in that order, both OPEN_WEB.
+    // Served: discovery names the key set, the key set is fetched and held, in that order, both at the issuer's
+    // origin the operator wrote, so both OPERATOR_INFRASTRUCTURE (G4-PRIVATE-IDP).
     let host = Host::new();
     host.answer(200, &[], DISCOVERY);
     host.answer(200, &[], JWKS);
@@ -2023,7 +2082,9 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
     );
     assert!(sent
         .iter()
-        .all(|s| s.method == "GET" && s.egress == egress::OPEN_WEB && s.trust == 0));
+        .all(|s| s.method == "GET"
+            && s.egress == egress::OPERATOR_INFRASTRUCTURE
+            && s.trust == 0));
 }
 
 #[test]
@@ -2112,6 +2173,8 @@ fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
     // and denies a Need adding an anchor, so an operator CA must never ride OPEN_WEB: discovery and the key set go
     // out in the default class carrying the CA, which core makes the dial's only root (busbar-core-connector
     // tls::store a_need_carrying_its_own_ca_trusts_that_ca_alone); without a CA they stay open web, trust 0.
+    // G4-PRIVATE-IDP: at the issuer's own origin (the operator's) both go out OPERATOR_INFRASTRUCTURE, which takes
+    // an added anchor; a key set the document names on another origin rides the default class, never OPEN_WEB.
     let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
     let host = Host::new();
     host.answer(200, &[], DISCOVERY);
@@ -2120,9 +2183,20 @@ fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
     assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
     let sent = host.sent();
     assert_eq!(sent.len(), 2);
-    assert!(sent
-        .iter()
-        .all(|s| s.method == "GET" && s.egress == egress::DEFAULT && s.trust == 7));
+    assert!(sent.iter().all(|s| s.method == "GET"
+        && s.egress == egress::OPERATOR_INFRASTRUCTURE
+        && s.trust == 7));
+    let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
+    let host = Host::new();
+    host.answer(200, &[], OFF_ORIGIN_DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    let sent = host.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        (sent[1].url.as_str(), sent[1].egress, sent[1].trust),
+        (OFF_ORIGIN_JWKS, egress::DEFAULT, 7)
+    );
     let with_ca = migrate::settle(
         format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","ca_cert_pem":{{"$trust":7}}}}"#)
             .as_bytes(),
@@ -2133,6 +2207,86 @@ fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
         migrate::settle(format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"}}"#).as_bytes())
             .unwrap();
     assert_eq!(without.config.issuer_egress(), egress::OPEN_WEB);
+}
+
+/// G4-PRIVATE-IDP (a): operator-named reach only adds. A public provider whose key set is served on another host than
+/// the issuer (as Google's) keeps 1.5.5's reach: the discovered key set goes out in the ordinary open-web class,
+/// which core lets reach a public address, and is fetched and held. Only the issuer's own origin is the operator's.
+#[test]
+fn a_discovered_public_key_set_on_another_host_is_fetched_under_the_ordinary_rules() {
+    let oidc = plugin("");
+    let host = Host {
+        guard: Some(oidc.provider.config().operator_fetches()),
+        ..Host::new()
+    };
+    host.answer(200, &[], OFF_ORIGIN_DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(
+        sent.iter()
+            .map(|s| (s.url.as_str(), s.egress))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "https://idp.example.com/.well-known/openid-configuration",
+                egress::OPERATOR_INFRASTRUCTURE
+            ),
+            (OFF_ORIGIN_JWKS, egress::OPEN_WEB),
+        ]
+    );
+    assert_eq!(
+        oidc.provider
+            .config()
+            .egress_for(OFF_ORIGIN_JWKS, egress::OPEN_WEB),
+        egress::OPEN_WEB
+    );
+}
+
+/// G4-PRIVATE-IDP (b): a discovered endpoint is the provider's, never the operator's. A key set the discovery
+/// document places at a private address the operator did not write goes out in the ordinary class, where core
+/// refuses a private address: it is not fetched and the refusal is the declared diagnostic. The same address written
+/// at `/jwks_url` is the operator's: `check` declares it in the operator-infrastructure class, the key set goes out
+/// in it and is fetched.
+#[test]
+fn a_private_key_set_is_reached_only_at_an_origin_the_operator_wrote() {
+    const PRIVATE_DISCOVERY: &str =
+        r#"{"issuer":"https://idp.example.com","jwks_uri":"https://10.0.0.7:8443/keys"}"#;
+    let oidc = plugin("");
+    let host = Host {
+        guard: Some(oidc.provider.config().operator_fetches()),
+        ..Host::new()
+    };
+    host.answer(200, &[], PRIVATE_DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert!(oidc.provider.keys().is_none(), "refused: no key set held");
+    let sent = host.sent();
+    assert_eq!(
+        (sent[1].url.as_str(), sent[1].egress),
+        ("https://10.0.0.7:8443/keys", egress::OPEN_WEB)
+    );
+    assert!(host.logs().iter().any(|line| line.contains(
+        "the key-set endpoint at host 10.0.0.7 was refused by the host's destination guard"
+    )));
+
+    let oidc = plugin(r#","jwks_url":"https://10.0.0.7:8443/keys""#);
+    let declared = oidc.provider.config().operator_fetches();
+    assert!(declared.iter().any(|url| url == "https://10.0.0.7:8443/keys"));
+    let host = Host {
+        guard: Some(declared),
+        ..Host::new()
+    };
+    host.answer(200, &[], SPARSE_DISCOVERY);
+    host.answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
+    let sent = host.sent();
+    assert_eq!(
+        (sent[1].url.as_str(), sent[1].egress),
+        ("https://10.0.0.7:8443/keys", egress::OPERATOR_INFRASTRUCTURE)
+    );
 }
 
 #[test]
