@@ -914,12 +914,24 @@ fn a_key_set_rejects_duplicate_members_and_incomplete_octet_pair_keys() {
         r#"{"keys":[],"keys":[]}"#,
         r#"{"keys":[{"kty":"RSA","kty":"RSA","n":"$modulus","e":"Aw"}]}"#,
         r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Aw","key_ops":["verify","verify"]}]}"#,
-        r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
         r#"{"keys":[{"kty":"oct"}]}"#,
+    ] {
+        assert!(parse_fixture_keys(body).is_err());
+    }
+    // OKP and AKP are key types this plugin cannot verify (not in VERIFIABLE): an entry of one, complete or
+    // not, is skipped and counted, and a set of only those withdraws the signing keys rather than failing.
+    for body in [
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
         r#"{"keys":[{"kty":"AKP"}]}"#,
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"Aw"}]}"#,
     ] {
-        assert!(parse_fixture_keys(body).is_err());
+        let parsed =
+            parse_fixture_keys(body).expect("an unverifiable key type is skipped, not refused");
+        assert_eq!(
+            (parsed.unsupported, parsed.set.keys.len()),
+            (1, 0),
+            "{body}"
+        );
     }
 }
 
