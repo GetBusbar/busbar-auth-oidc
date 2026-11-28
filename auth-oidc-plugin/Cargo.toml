@@ -30,3 +30,6 @@ dropped-in = []
 busbar-auth-oidc = { path = "../auth-oidc" }
 # `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
 busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+busbar-plugin-test = { workspace = true }

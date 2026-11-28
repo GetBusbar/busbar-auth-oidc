@@ -722,6 +722,6 @@ pub(crate) fn authorize_url(
 #[path = "tests/login_json_contract.rs"]
 mod json_contract;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "tests/login_json_custody.rs"]
-pub(crate) mod json_custody;
+mod json_custody;
