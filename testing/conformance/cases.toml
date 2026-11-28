@@ -4,6 +4,14 @@ kind = "auth"
 [image]
 former_names = ["oidc", "busbar-auth-oidc-plugin"]
 
+# R131: no unsafe or raw back door in any test-reachable file of the repository (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
+# The image states its credential carriers as D_CARRIER only, never the retired D_CRED_HEADER (0x0180).
+[describe]
+absent_items = [0x0180]
+
 # The tokens are real RS256 JWTs signed by a throwaway key whose public half is the JWKS served below; the private
 # key was never kept. Every token's exp is 1_900_000_000 (1_700_000_000 for the expired one) against now_s 1_800_000_000.
 # Subjects are oidc-v2: + base64url(issuer) + : + the subject. The provider's documents are served once per open the
@@ -298,3 +306,72 @@ settings = { issuer = "https://idp.example.com", audience = "a", surprise = 1 }
 expect = "config"
 code = "R_CONFIG"
 
+
+# ---- check declares the fetches the settings call for, each an operator-infrastructure origin (was check_declares_the_fetches_the_settings_call_for) ----
+
+[[open]]
+name = "check declares the discovery document alone while an endpoint is left to it"
+settings = '{"issuer":"https://idp.example.com","audience":"api://busbar"}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://idp.example.com/.well-known/openid-configuration", flags = 0x20001 }] }
+
+[[open]]
+name = "check declares the key set and the token call when everything is named"
+settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://idp.example.com/keys", flags = 0x20001 }, { op = "fetch", dest = "https://idp.example.com/token", flags = 0x20001 }] }
+
+[[open]]
+name = "check declares the same classes with an operator CA"
+settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","ca_cert_pem":"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n","jwks_url":"https://idp.example.com/keys","token_endpoint":"https://idp.example.com/token"}'
+call = "check"
+expect = "ok"
+observe = { seen = [], endpoints = [{ op = "fetch", dest = "https://idp.example.com/.well-known/openid-configuration", flags = 0x20001 }, { op = "fetch", dest = "https://idp.example.com/keys", flags = 0x20001 }, { op = "fetch", dest = "https://idp.example.com/token", flags = 0x20001 }] }
+
+# ---- D_CARRIER: the instance's credential headers are exactly the carrier fields (was the_image_states_its_carriers_as_d_carrier_only; the scheme/proof columns are not observable) ----
+[[open]]
+name = "the credential header is authorization, once"
+settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys"}'
+call = "open"
+expect = "ok"
+port = { cred_headers = ["authorization"] }
+[open.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+]
+
+# ---- cancelling a pending token exchange wipes the credential form (was cancelling_a_pending_exchange_releases_the_borrowed_form) ----
+[[login]]
+name = "a cancelled token exchange wipes the client secret"
+settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","client_secret":{"name":"idp"},"authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}'
+observe = { wipe = true }
+[login.needs]
+secrets = [{ pointer = "/client_secret", value = "{canary}" }]
+park = { method = "POST", url = "https://idp.example.com/token" }
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { present = ["state"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = "cancelled"

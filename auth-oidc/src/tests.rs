@@ -3,7 +3,7 @@
 
 //! Unit tests over a scripted host: the claims rules, the JWKS and discovery readers, the settings shapes, the
 //! verify path (with a fake signature check, since the real one is the host's), the login and the refresh. The
-//! host-driven cases (describe, open, the real signature check) are `auth-oidc-plugin/tests/suite.rs`.
+//! host-driven cases (describe, open, the real signature check) are `testing/conformance/cases.toml`.
 //!
 //! The scripted [`Host`] answers each request from a queue, records what was sent (the method, URL, body, egress
 //! class and trust handle) and every log line, and accepts a signature iff it is [`GOOD_SIG`]. Its requests can
