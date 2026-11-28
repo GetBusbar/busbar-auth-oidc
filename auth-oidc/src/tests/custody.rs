@@ -4,6 +4,7 @@
 use busbar_plugin_sdk::secure::SecureVec;
 
 use super::*;
+use crate::login::json_custody::{clean, scan, CANARY, OFFSET, PAYLOAD_LEN, WATCH};
 
 #[test]
 fn fetched_fields_and_decoded_tokens_keep_the_shared_guard() {
@@ -23,7 +24,7 @@ fn fetched_fields_and_decoded_tokens_keep_the_shared_guard() {
     assert_eq!(header.as_slice(), b"response-credential");
     let token = guarded(crate::jwt::decode_wiped("c2VjcmV0").unwrap());
     assert_eq!(token.as_slice(), b"secret");
-    assert!(crate::jwt::decode_wiped("c2VjcmV0!").is_err());
+    assert!(crate::jwt::decode_wiped("c2VjcmV0!").is_none());
 }
 
 #[test]
@@ -105,7 +106,8 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
             assert!(fields
                 .filter_map(|field| field.strip_prefix(b"code_verifier="))
                 .any(|value| value == RFC_VERIFIER.as_bytes()));
-            assert!(payload.is_empty());
+            assert_eq!(payload.len(), PAYLOAD_LEN);
+            assert!(&payload[OFFSET..OFFSET + CANARY.len()] == CANARY);
             self.entered.store(true, Ordering::SeqCst);
             std::future::poll_fn(|_| {
                 std::hint::black_box(call.body);
@@ -117,26 +119,36 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
             self.inner.log(level, error, msg);
         }
     }
-    let secret = SecureVec::from(SECRET_SUFFIX);
-    let host = PendingHost {
-        inner: Host::new(),
-        secret: Mutex::new(Some(secret)),
-        entered: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
-    };
-    let p = provider(&format!(r#", "client_secret":{{"$secret":5}}{WIRED}"#));
-    let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER);
-    let step = login::Step::parse(auth::LOGIN_COMPLETE, &bytes).unwrap();
-    let mut future = Box::pin(login::login(&host, &p, step));
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(future.as_mut().poll(&mut context).is_pending());
-    assert!(future.as_mut().poll(&mut context).is_pending());
-    assert!(host.entered.load(Ordering::SeqCst));
-    assert!(!host.cancelled.load(Ordering::SeqCst));
-    // The host moved the source secret into login and dropped the comparison buffer before yielding.
-    drop(future);
-    assert!(host.cancelled.load(Ordering::SeqCst));
-    assert!(host.inner.logs().is_empty());
+    let _scan = scan();
+    let freed = WATCH.armed(CANARY, || {
+        let mut secret = SecureVec::zeroed(PAYLOAD_LEN + SECRET_SUFFIX.len());
+        secret[..PAYLOAD_LEN].fill(b'.');
+        secret[OFFSET..OFFSET + CANARY.len()].copy_from_slice(CANARY);
+        secret[PAYLOAD_LEN..].copy_from_slice(SECRET_SUFFIX);
+        let host = PendingHost {
+            inner: Host::new(),
+            secret: Mutex::new(Some(secret)),
+            entered: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        };
+        let p = provider(&format!(r#", "client_secret":{{"$secret":5}}{WIRED}"#));
+        let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER);
+        let step = login::Step::parse(auth::LOGIN_COMPLETE, &bytes).unwrap();
+        let mut future = Box::pin(login::login(&host, &p, step));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        assert!(host.entered.load(Ordering::SeqCst));
+        assert!(!host.cancelled.load(Ordering::SeqCst));
+        // The host moved the source secret into login and dropped the comparison buffer before yielding.
+        drop(future);
+        assert!(host.cancelled.load(Ordering::SeqCst));
+        assert!(host.inner.logs().is_empty());
+    });
+    clean(
+        &freed,
+        "cancelling the token exchange wipes the credential form",
+    );
 }
 
 #[test]

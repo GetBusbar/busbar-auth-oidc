@@ -8,7 +8,6 @@
 //! The decoded payload and signature are wiped when they drop: with the header they re-encode to the token.
 
 use crate::credential_json::{self, text, Claims, Fields, Text};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Key, Sig};
 use busbar_plugin_sdk::secure::SecureVec;
@@ -47,11 +46,12 @@ pub(crate) struct Parts<'a> {
 
 /// Decode base64url into a wiped buffer sized once, so no partial copy of a credential is left in a reallocated
 /// block and none survives a late error.
-pub(crate) fn decode_wiped(encoded: &str) -> Result<SecureVec, base64::DecodeSliceError> {
-    let mut bytes = SecureVec::zeroed(encoded.len());
-    let len = URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes)?;
-    bytes.truncate(len);
-    Ok(bytes)
+pub(crate) fn decode_wiped(encoded: &str) -> Option<SecureVec> {
+    // JWS segments are unpadded (RFC 7515 section 2); the sdk codec also reads a padded one, so refuse padding here.
+    if encoded.contains('=') {
+        return None;
+    }
+    busbar_plugin_sdk::codec::base64url_decode(encoded.as_bytes())
 }
 
 /// The decoded PAYLOAD of what reads as a compact JWS (exactly three dot-separated segments, the second base64url),
@@ -60,7 +60,7 @@ pub(crate) fn decode_wiped(encoded: &str) -> Result<SecureVec, base64::DecodeSli
 pub(crate) fn payload(token: &str) -> Option<SecureVec> {
     let mut it = token.split('.');
     match (it.next(), it.next(), it.next(), it.next()) {
-        (Some(_), Some(p), Some(_), None) => decode_wiped(p).ok(),
+        (Some(_), Some(p), Some(_), None) => decode_wiped(p),
         _ => None,
     }
 }
@@ -76,9 +76,9 @@ pub(crate) fn split_signed(token: &str) -> Result<Parts<'_>, &'static str> {
         (Some(h), Some(_), Some(s), None) => (h, s),
         _ => return Err("malformed JWT: expected three dot-separated segments"),
     };
-    let header_bytes = decode_wiped(h).map_err(|_| "malformed JWT: header is not base64url")?;
+    let header_bytes = decode_wiped(h).ok_or("malformed JWT: header is not base64url")?;
     let header = header(&header_bytes)?;
-    let signature = decode_wiped(s).map_err(|_| "malformed JWT: signature is not base64url")?;
+    let signature = decode_wiped(s).ok_or("malformed JWT: signature is not base64url")?;
     // The signing input ends where the signature segment starts: `s` is the last segment.
     let signing_input = &token[..token.len() - s.len() - 1];
     Ok(Parts {

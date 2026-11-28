@@ -8,8 +8,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: auth` plugin
-# (crate `busbar-auth-oidc-plugin`). Its one busbar dependency is busbar-plugin-sdk.
-# It has no busbar dev-dependency. All Git dependencies on
+# (crate `busbar-auth-oidc-plugin`). Its one busbar dependency is busbar-plugin-sdk (the plugin SDK); it has no busbar dev-dependency. All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -63,9 +62,8 @@ large_futures = "deny"
 test-only-features = []
 
 [workspace.dependencies]
-# MIN-3 closure (fleet/deps.toml [min3-closure]): busbar-plugin-sdk is the only busbar dependency.
-# No busbar dev-dependency. Pinned to core dev (the `.busbar-ref` revision).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0-rc.2" }
+# busbar-plugin-sdk is the only busbar dependency (no busbar dev-dependency), taken by git rev; heal re-renders the rev.
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "40f90cb131fdc3574b8abb6079d24f86a0baa147", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -164,15 +162,11 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 sonic-number = "=0.1.3"
 ulid = "1"
 
-[patch.'https://github.com/GetBusbar/busbar']
-# The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18", version = "=1.6.0" }
-
 # The plugin parses its settings with sonic-rs directly, and the exact-number hand-off it reads
 # (`sonic_rs::is_number_token`) exists only in core's fork. A [patch] takes effect only at the consuming workspace
 # root, so this row is core's [patch.crates-io] row at the pin in `.busbar-ref`.
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 9407440ff0ebce8233c64241cf0f4b31c4c52f67 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar a4891fe540ebb1e7ab2341083ae4629b65644eea Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }

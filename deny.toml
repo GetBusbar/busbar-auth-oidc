@@ -6,7 +6,7 @@
 # else in this file is this repository's own; CI runs `cargo deny check` on it.
 [graph]
 all-features = false
-# MIN-3 (IF §15.0): the dev-only safe test host (busbar-plugin-test) and its closure are not judged.
+# MIN-3 (IF §15.0): dev-only dependencies are not judged.
 exclude-dev = true
 
 [advisories]

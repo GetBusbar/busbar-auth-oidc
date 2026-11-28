@@ -89,7 +89,7 @@ This repo is a same-repo, 2-crate Cargo workspace: `auth-oidc/` (the
 `busbar-auth-oidc` library: the real OIDC logic, which emits the plugin's `PLUGIN`
 header) and `auth-oidc-plugin/` (the `busbar-auth-oidc-plugin` cdylib adapter).
 
-`auth-oidc-plugin/src/lib.rs` is `busbar_plugin_abi::export!(busbar_auth_oidc::PLUGIN)`
+`auth-oidc-plugin/src/lib.rs` is `busbar_plugin_sdk::export!(busbar_auth_oidc::PLUGIN)`
 and nothing else; the one `unsafe` token a plugin crate cannot avoid is inside that
 macro. The logic crate is `#![forbid(unsafe_code)]` and exports no symbol, so a custom
 build can link it statically instead of loading the image.
@@ -289,9 +289,11 @@ for the full `identity-providers:` / `auth.chain` config reference.
 
 CI runs `auth-oidc/`'s unit tests (`auth-oidc/src/tests.rs`: the claims rules, the JWKS and
 discovery readers, the settings shapes, the verify path, the login and the refresh, over a scripted
-host with no network I/O) and the image-level cases in `testing/conformance/cases.toml`, which CI runs against the built image with `busbar-plugin-conformance`: the generic cases (describe, open, close, the entry guard), real RS256 tokens judged against a JWKS served as scripted fetches, and the settings migration table.
+host with no network I/O) and the kind conformance cases `testing/conformance/cases.toml`, run by `busbar-plugin-conformance --kind auth`
+against the built image: the generic auth suite plus real RS256 tokens judged against a JWKS the case scripts, and the
+settings conversion. The wipe proofs (`auth-oidc/src/tests/login_json_custody.rs`) run on the sdk's allocation watch.
 
-The login (the authorization-code exchange, the nonce binding, the outage outcomes) has no conformance
+The login (the authorization-code exchange, the nonce binding, the outage outcomes) has no conformance case
 case type; it is held by the unit tests above. The full-boot install flow belongs to the QA tier.
 
 ## License

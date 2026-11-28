@@ -273,3 +273,28 @@ fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
   { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
 ]
+# ---- open: settings the plugin accepts and refuses ----
+
+[[open]]
+name = "a bearer verifier opens against its key set"
+settings = { issuer = "https://idp.example.com", audience = "api://busbar", jwks_url = "https://idp.example.com/keys" }
+expect = "ok"
+
+[open.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+]
+
+[[open]]
+name = "an unknown setting is refused"
+settings = { issuer = "https://idp.example.com", audience = "a", surprise = 1 }
+expect = "config"
+code = "R_CONFIG"
+

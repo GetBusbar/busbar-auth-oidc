@@ -23,7 +23,7 @@ crate-type = ["rlib"]
 # token endpoint's answer (`sonic-rs` with `serde`, AGREED 223), and retry dates (`time`). Credential custody uses the ABI's
 # secure facade.
 [dependencies]
-busbar-plugin-sdk = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["codec"] }
 base64 = { workspace = true }
 percent-encoding = { workspace = true }
 sonic-rs = { workspace = true }
@@ -32,9 +32,8 @@ time = { workspace = true, features = ["macros", "parsing"] }
 url = { workspace = true }
 
 [dev-dependencies]
+# The sdk's allocation watch (`ffi::test_watch`): the wipe proofs in src/tests.
+busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
 # Dev-only: the schema test validates the embedded schema against representative documents.
 jsonschema = { workspace = true }
 serde_json = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-tikv-jemallocator = { workspace = true }

@@ -287,7 +287,7 @@ pub(crate) fn pkce_pair<I: Io>(io: &I) -> Result<(SecureVec, String), Fail> {
             "the host's digest failed",
         ));
     };
-    let challenge = URL_SAFE_NO_PAD.encode(digest.as_slice());
+    let challenge = busbar_plugin_sdk::codec::base64url_encode(digest.as_slice());
     Ok((verifier, challenge))
 }
 
@@ -721,3 +721,7 @@ pub(crate) fn authorize_url(
 #[cfg(test)]
 #[path = "tests/login_json_contract.rs"]
 mod json_contract;
+
+#[cfg(test)]
+#[path = "tests/login_json_custody.rs"]
+pub(crate) mod json_custody;
