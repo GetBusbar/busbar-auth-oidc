@@ -6,7 +6,7 @@
 //!
 //! The two secret-bearing positions arrive as core's references (IF §12.7): `ca_cert_pem` (an operator CA, a
 //! D_TRUST_PATH) as `{"$trust": n}` and `client_secret` (the confidential client's secret, a D_SECRET_PATH, which
-//! core fills from `browser_login.client_secret`) as `{"$secret": n}`. The plugin reads `n`, never the value behind
+//! core fills from the provider's `client_secret` setting) as `{"$secret": n}`. The plugin reads `n`, never the value behind
 //! it: the CA goes out as the `trust` of each Need that needs it and the secret is read through the SECRET Need at
 //! the one login step that sends it.
 //!
