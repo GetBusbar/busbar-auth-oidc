@@ -289,7 +289,7 @@ for the full `identity-providers:` / `auth.chain` config reference.
 
 CI runs `auth-oidc/`'s unit tests (`auth-oidc/src/tests.rs`: the claims rules, the JWKS and
 discovery readers, the settings shapes, the verify path, the login and the refresh, over a scripted
-host with no network I/O)  the image-level cases in `testing/conformance/cases.toml`, which CI runs against the built image with `busbar-plugin-conformance`: the generic cases (describe, open, close, the entry guard), real RS256 tokens judged against a JWKS served as scripted fetches, and the settings migration table.
+host with no network I/O) and the image-level cases in `testing/conformance/cases.toml`, which CI runs against the built image with `busbar-plugin-conformance`: the generic cases (describe, open, close, the entry guard), real RS256 tokens judged against a JWKS served as scripted fetches, and the settings migration table.
 
 The login (the authorization-code exchange, the nonce binding, the outage outcomes) has no conformance
 case type; it is held by the unit tests above. The full-boot install flow belongs to the QA tier.
