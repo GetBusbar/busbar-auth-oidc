@@ -12,9 +12,9 @@
 use std::borrow::Cow;
 
 use crate::credential_json::{text, Claims, Fields};
-use busbar_plugin_abi::auth;
-use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::auth;
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::claims::{
     clock_or_fail_closed, untrusted, Identity, Rejection, Verifier, CLOCK_UNREADABLE,

@@ -7,4 +7,4 @@
 //! holds no other code.
 
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_auth_oidc::PLUGIN);
+busbar_plugin_sdk::export!(busbar_auth_oidc::PLUGIN);

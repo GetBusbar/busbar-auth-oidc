@@ -65,13 +65,13 @@ mod settings_schema_tests;
 #[cfg(test)]
 mod tests;
 
-use busbar_plugin_abi::auth::{self, tag as atag, AuthReq};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::{egress, ChainBytes};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
-use busbar_plugin_abi::Auth;
+use busbar_plugin_sdk::auth::{self, tag as atag, AuthReq};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{level, Host, HostExt};
+use busbar_plugin_sdk::need::{egress, ChainBytes};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{endpoint_purpose, settled, tag, Full, Out, Reply, Writer};
+use busbar_plugin_sdk::Auth;
 
 use crate::claims::{Identity, Verifier};
 use crate::io::{HostIo, Io};
@@ -234,7 +234,7 @@ impl Open for Oidc {
     }
 }
 
-/// The longest VF_AUDIENCE text a verify answer may state (busbar-plugin-abi auth `VF_AUDIENCE`: at most 512 bytes).
+/// The longest VF_AUDIENCE text a verify answer may state (busbar-plugin-sdk auth `VF_AUDIENCE`: at most 512 bytes).
 const VF_AUDIENCE_MAX: usize = 512;
 
 /// The OK answer of a verify for a verified identity: ID_SUBJECT, ID_GROUP*, ID_CLAIM(name)?, F_EXPIRES_AT_S, and
@@ -374,4 +374,4 @@ impl Auth for Oidc {
     }
 }
 
-busbar_plugin_abi::plugin!(Auth, Oidc, former_names: "oidc,busbar-auth-oidc-plugin");
+busbar_plugin_sdk::plugin!(Auth, Oidc, former_names: "oidc,busbar-auth-oidc-plugin");

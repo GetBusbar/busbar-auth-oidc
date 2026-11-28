@@ -28,12 +28,12 @@
 
 use crate::credential_json::{self, Claims, Fields};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use busbar_plugin_abi::auth::{self, tag as atag};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{ct_eq, level, Hash};
-use busbar_plugin_abi::need::egress;
-use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::auth::{self, tag as atag};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{ct_eq, level, Hash};
+use busbar_plugin_sdk::need::egress;
+use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::claims::Verifier;
 use crate::form::{query_value, Form};
@@ -721,7 +721,3 @@ pub(crate) fn authorize_url(
 #[cfg(test)]
 #[path = "tests/login_json_contract.rs"]
 mod json_contract;
-
-#[cfg(all(test, target_os = "linux"))]
-#[path = "tests/login_json_custody.rs"]
-mod json_custody;

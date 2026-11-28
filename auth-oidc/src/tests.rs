@@ -15,14 +15,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use busbar_plugin_abi::auth;
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Hash, Key, Sig};
-use busbar_plugin_abi::need::need::NeedErr;
-use busbar_plugin_abi::need::{egress, SecretHandle};
-use busbar_plugin_abi::records::{tag, FactRec, Records, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::types::{Bytes, Pair, Slice, Status, Str};
+use busbar_plugin_sdk::auth;
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::host::{CryptoErr, Hash, Key, Sig};
+use busbar_plugin_sdk::need::need::NeedErr;
+use busbar_plugin_sdk::need::{egress, SecretHandle};
+use busbar_plugin_sdk::records::{tag, FactRec, Records, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Status, Str};
 use sonic_rs::Value;
 
 use crate::claims::{clock_or_fail_closed, Rejection, Verifier, CLOCK_SANITY_FLOOR_UNIX};
@@ -1200,7 +1200,7 @@ fn rec(record: u16, body: &[u8]) -> (u16, &[u8]) {
 }
 
 fn input(records: &[(u16, &[u8])]) -> Vec<u8> {
-    let mut reply = busbar_plugin_abi::records::Reply::new();
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
     for (record, body) in records {
         reply.put(*record, body).expect("room");
     }
@@ -1246,7 +1246,7 @@ fn complete_input(query: &[u8], nonce: &[u8], issuer: &str) -> Vec<u8> {
 }
 
 /// The raw bodies of the `wanted` records.
-fn bodies(reply: &busbar_plugin_abi::records::Reply, wanted: u16) -> Vec<Vec<u8>> {
+fn bodies(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<Vec<u8>> {
     Records::new(reply.as_bytes())
         .filter_map(Result::ok)
         .filter(|r| r.tag == wanted)
@@ -1259,12 +1259,12 @@ fn run_login(
     p: &Provider,
     step: u32,
     bytes: &[u8],
-) -> Result<busbar_plugin_abi::records::Reply, Fail> {
+) -> Result<busbar_plugin_sdk::records::Reply, Fail> {
     let step = login::Step::parse(step, bytes)?;
     block_on(login::login(host, p, step))
 }
 
-fn texts(reply: &busbar_plugin_abi::records::Reply, wanted: u16) -> Vec<String> {
+fn texts(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<String> {
     Records::new(reply.as_bytes())
         .filter_map(Result::ok)
         .filter(|r| r.tag == wanted)
@@ -2005,7 +2005,7 @@ fn the_configured_role_claim_becomes_identity_groups() {
     else {
         panic!("expected an identity");
     };
-    let mut reply = busbar_plugin_abi::records::Reply::new();
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
     crate::verdict_answer(&mut reply, &identity).unwrap();
     assert_eq!(texts(&reply, tag::ID_GROUP), ["admin"]);
 }
@@ -2471,14 +2471,14 @@ mod credential_json_contract;
 type VerdictFacts = (Vec<(u32, u64)>, Vec<(u32, String)>);
 
 /// The FACT and FACT_TEXT records of a verify answer: (key, value) and (key, text).
-fn verdict_facts(reply: &busbar_plugin_abi::records::Reply) -> VerdictFacts {
+fn verdict_facts(reply: &busbar_plugin_sdk::records::Reply) -> VerdictFacts {
     let (mut facts, mut texts) = (Vec::new(), Vec::new());
     for rec in Records::new(reply.as_bytes()).filter_map(Result::ok) {
         if rec.tag == tag::FACT {
-            let f: busbar_plugin_abi::records::FactRec = rec.pod().expect("a FACT");
+            let f: busbar_plugin_sdk::records::FactRec = rec.pod().expect("a FACT");
             facts.push((f.key, f.value));
         } else if rec.tag == tag::FACT_TEXT {
-            let (head, text): (busbar_plugin_abi::records::FactTextRec, &[u8]) =
+            let (head, text): (busbar_plugin_sdk::records::FactTextRec, &[u8]) =
                 rec.pod_tail().expect("a FACT_TEXT");
             texts.push((head.key, String::from_utf8_lossy(text).into_owned()));
         }
@@ -2487,7 +2487,7 @@ fn verdict_facts(reply: &busbar_plugin_abi::records::Reply) -> VerdictFacts {
 }
 
 /// The verify answer for a bearer whose `aud` is `aud` (JSON), as the plugin writes it.
-fn answered_for(aud: &str) -> busbar_plugin_abi::records::Reply {
+fn answered_for(aud: &str) -> busbar_plugin_sdk::records::Reply {
     let identity = bearer()
         .validate(
             &value(&format!(
@@ -2496,7 +2496,7 @@ fn answered_for(aud: &str) -> busbar_plugin_abi::records::Reply {
             1,
         )
         .expect("a valid bearer");
-    let mut reply = busbar_plugin_abi::records::Reply::new();
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
     crate::verdict_answer(&mut reply, &identity).expect("the answer fits");
     reply
 }
@@ -2977,7 +2977,7 @@ fn a_plaintext_authorization_endpoint_is_accepted_for_loopback_hosts_only() {
 
 // ------------------------------------------------------------------------------------- VF_AUDIENCE's length cap
 
-fn answered_for_audience_of_len(len: usize) -> busbar_plugin_abi::records::Reply {
+fn answered_for_audience_of_len(len: usize) -> busbar_plugin_sdk::records::Reply {
     let audience = "a".repeat(len);
     let identity = Verifier::new(ISSUER, &audience, "groups")
         .validate(
@@ -2988,7 +2988,7 @@ fn answered_for_audience_of_len(len: usize) -> busbar_plugin_abi::records::Reply
         )
         .expect("a valid bearer");
     assert_eq!(identity.audience.as_deref().map(str::len), Some(len));
-    let mut reply = busbar_plugin_abi::records::Reply::new();
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
     crate::verdict_answer(&mut reply, &identity).expect("the answer fits");
     reply
 }
@@ -3120,7 +3120,7 @@ fn a_provider_that_moves_to_eddsa_and_withdraws_its_rsa_keys_stops_verifying_wit
 
 /// What the open answer states after its settled bag: every AUTHORIZATION_ENDPOINT record, in order.
 fn stated_authorization(oidc: &Oidc) -> Vec<String> {
-    let mut reply = busbar_plugin_abi::records::Reply::new();
+    let mut reply = busbar_plugin_sdk::records::Reply::new();
     oidc.state_authorization(&mut reply).unwrap();
     texts(&reply, auth::tag::AUTHORIZATION_ENDPOINT)
 }

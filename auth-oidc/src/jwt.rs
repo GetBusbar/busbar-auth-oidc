@@ -9,9 +9,9 @@
 
 use crate::credential_json::{self, text, Claims, Fields, Text};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Key, Sig};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Key, Sig};
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::io::Crypto;
 use crate::jwks::{Jwk, Material};

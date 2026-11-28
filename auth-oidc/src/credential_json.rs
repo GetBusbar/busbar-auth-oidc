@@ -7,7 +7,7 @@
 use std::fmt;
 use std::ops::Deref;
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::{de, Deserialize};
 use sonic_rs::{
     from_slice_borrowed, from_slice_borrowed_native, BorrowedError, BorrowedRaw, JsonType,

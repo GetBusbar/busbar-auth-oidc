@@ -10,10 +10,10 @@
 
 use core::future::Future;
 
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
-use busbar_plugin_abi::need::need::{self, NeedErr};
-use busbar_plugin_abi::need::SecretHandle;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt, Key, Sig};
+use busbar_plugin_sdk::need::need::{self, NeedErr};
+use busbar_plugin_sdk::need::SecretHandle;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The host's signature check, the one thing the synchronous `verify` needs of it.
 pub(crate) trait Crypto {
@@ -30,7 +30,7 @@ pub(crate) trait Crypto {
 // One request this plugin sends (discovery and the JWKS, GET; the login's token exchange, POST) and the provider's
 // answer: the FETCH Need's own shapes. The answer's header names are lowercase (the host's) and its body is
 // zeroized on drop: a token endpoint's body holds the id, access and refresh tokens.
-pub(crate) use busbar_plugin_abi::need::need::{Fetch as Call, Fetched as Answer};
+pub(crate) use busbar_plugin_sdk::need::need::{Fetch as Call, Fetched as Answer};
 
 /// The host as discovery, the key refresh and the login see it.
 pub(crate) trait Io: Crypto + Sync {
