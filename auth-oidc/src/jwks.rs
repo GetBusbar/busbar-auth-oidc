@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use busbar_plugin_sdk::secure::SecureVec;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::jwt::{Why, ALG_ES256, ALG_RS256};
