@@ -64,7 +64,7 @@ test-only-features = ["golden"]
 
 [workspace.dependencies]
 # busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by git rev; heal re-renders the rev.
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "82ed41b791c35c6fb390fd336c44a407e1d2d5fb", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "68d5057c2b2686a2b055da92ecf7c0c946ff150e", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
