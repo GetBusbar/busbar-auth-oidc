@@ -105,6 +105,7 @@ dependencies = [
 name = "busbar-auth-oidc-plugin"
 version = "1.6.0"
 dependencies = [
+ "base64",
  "busbar-auth-oidc",
  "busbar-plugin-sdk",
 ]
