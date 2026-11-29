@@ -22,7 +22,7 @@ use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::need::{egress, SecretHandle};
 use busbar_plugin_sdk::records::{tag, Full, Records, Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::typed::auth::{Deny, Header};
+use busbar_plugin_sdk::typed::auth::{Deny, Header, LoginRecord, Step as TypedStep};
 use busbar_plugin_sdk::types::Status;
 use sonic_rs::Value;
 
@@ -1255,39 +1255,44 @@ fn bodies(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<Vec<u8>
         .collect()
 }
 
-/// The login inputs of `step` from core's L_* records, as the SDK's `LoginIn` reads them (the first record of a
-/// tag; a text that is not UTF-8 is absent), into the plugin's own step. A username and password is not served.
-fn parse_step(step: u32, bytes: &[u8]) -> Result<login::Step, Fail> {
-    let find = move |want: u16| {
-        Records::new(bytes)
-            .map_while(Result::ok)
-            .find(|r| r.tag == want)
-            .map(|r| r.body)
-    };
-    let text = |want: u16| {
-        find(want)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(str::to_owned)
-    };
-    let connect = text(auth::tag::L_CONNECT).is_some();
-    match step {
-        auth::LOGIN_BEGIN => Ok(login::Step::Begin(login::Begin {
-            connect,
-            redirect_uri: text(auth::tag::L_REDIRECT_URI),
-            state_key: text(auth::tag::L_STATE_KEY),
-            nonce: text(auth::tag::L_NONCE),
-            scope: text(auth::tag::L_SCOPE),
-        })),
-        auth::LOGIN_COMPLETE => Ok(login::Step::Complete(login::Complete {
-            connect,
-            callback_query: text(auth::tag::L_CALLBACK_QUERY)
-                .map(|q| SecureVec::from(q.as_bytes())),
-            state: find(auth::tag::L_STATE).map(SecureVec::from),
-            redirect_uri: text(auth::tag::L_REDIRECT_URI),
-            nonce: text(auth::tag::L_NONCE),
-        })),
-        _ => Err(login::not_served()),
+/// The login records of `bytes` as the SDK's `LoginIn::records` walks them: every record in order, duplicates
+/// included, `Malformed` once where the framing breaks (the walk ends there).
+fn login_records(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
+    let mut out = Vec::new();
+    for rec in Records::new(bytes) {
+        let Ok(rec) = rec else {
+            out.push(LoginRecord::Malformed);
+            break;
+        };
+        let body = rec.body;
+        out.push(match rec.tag {
+            auth::tag::L_RETURN_TO => LoginRecord::ReturnTo(body),
+            auth::tag::L_REDIRECT_URI => LoginRecord::RedirectUri(body),
+            auth::tag::L_STATE_KEY => LoginRecord::StateKey(body),
+            auth::tag::L_NONCE => LoginRecord::Nonce(body),
+            auth::tag::L_CALLBACK_QUERY => LoginRecord::CallbackQuery(body),
+            auth::tag::L_STATE => LoginRecord::State(body),
+            auth::tag::L_USERNAME => LoginRecord::Username(body),
+            auth::tag::L_PASSWORD => LoginRecord::Password(body),
+            auth::tag::L_CONNECT => LoginRecord::Connect(body),
+            auth::tag::L_SCOPE => LoginRecord::Scope(body),
+            _ => LoginRecord::Other,
+        });
     }
+    out
+}
+
+/// The plugin's own step from core's L_* records, through the plugin's `Step::from_records` over the records the
+/// SDK's `LoginIn::records` walks (tests cannot construct a `LoginIn`). A step core does not define is refused
+/// R_UNSUPPORTED before the records are read, as the SDK's adapter does.
+fn parse_step(step: u32, bytes: &[u8]) -> Result<login::Step, Fail> {
+    let step = match step {
+        auth::LOGIN_BEGIN => TypedStep::Begin,
+        auth::LOGIN_COMPLETE => TypedStep::Complete,
+        auth::LOGIN_CREDENTIAL => TypedStep::Credential,
+        _ => return Err(Fail::unsupported()),
+    };
+    login::Step::from_records(step, login_records(bytes))
 }
 
 /// A login outcome as the answer records the plugin's `login` writes: REDIRECT and STATE, or ID_SUBJECT, ID_GROUP*
@@ -1525,6 +1530,109 @@ fn begin_refuses_what_it_cannot_serve() {
     assert_eq!(
         (declined.status(), declined.code()),
         (Status::REFUSED, refused::R_DENIED)
+    );
+}
+
+/// The login input is judged as the legacy record walk judged it: records that do not frame, or a text record
+/// (L_REDIRECT_URI, L_STATE_KEY, L_NONCE, L_SCOPE, L_CALLBACK_QUERY) that is not UTF-8, are REFUSED R_INVALID with
+/// no text, whatever the step and before the step is judged; L_STATE is raw bytes, L_CONNECT is present whatever
+/// its body, the records a login does not read are never judged, and a record sent twice keeps the last.
+#[test]
+fn login_input_refuses_malformed_records_and_non_text_as_the_legacy_walk_did() {
+    let refused_invalid = |step: u32, bytes: &[u8], what: &str| {
+        let fail = parse_step(step, bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: refused"));
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (Status::REFUSED, refused::R_INVALID, ""),
+            "{what}"
+        );
+    };
+    let steps = [
+        auth::LOGIN_BEGIN,
+        auth::LOGIN_COMPLETE,
+        auth::LOGIN_CREDENTIAL,
+    ];
+    // A request whose framing breaks after well-formed records.
+    let mut truncated = begin_input(&[]);
+    truncated.extend_from_slice(&[1, 0, 0]);
+    for step in steps {
+        refused_invalid(step, &truncated, "a truncated record");
+    }
+    // Each text record that is not UTF-8, in either step and before a username-and-password step is declined.
+    for record in [
+        auth::tag::L_REDIRECT_URI,
+        auth::tag::L_STATE_KEY,
+        auth::tag::L_NONCE,
+        auth::tag::L_SCOPE,
+        auth::tag::L_CALLBACK_QUERY,
+    ] {
+        let bytes = begin_input(&[rec(record, b"\xff")]);
+        for step in steps {
+            refused_invalid(step, &bytes, &format!("record {record} in step {step}"));
+        }
+    }
+    // A step core does not define is the SDK adapter's refusal, before any record is read.
+    assert_eq!(
+        parse_step(0xdead, &truncated).err().map(|f| f.code()),
+        Some(refused::R_UNSUPPORTED)
+    );
+
+    // Raw L_STATE, a non-text L_CONNECT body and the unread records are taken as they come; the last of a
+    // duplicated record wins.
+    let unread = [
+        rec(auth::tag::L_RETURN_TO, b"\xff"),
+        rec(auth::tag::L_USERNAME, b"\xff"),
+        rec(auth::tag::L_PASSWORD, b"\xff"),
+        rec(0x7fff, b"\xff"),
+        rec(auth::tag::L_NONCE, b"nonce-2"),
+        rec(auth::tag::L_SCOPE, b"a"),
+        rec(auth::tag::L_SCOPE, b"b"),
+    ];
+    let Ok(login::Step::Begin(begin)) = parse_step(auth::LOGIN_BEGIN, &begin_input(&unread)) else {
+        panic!("a BEGIN");
+    };
+    assert!(!begin.connect);
+    assert_eq!(begin.nonce.as_deref(), Some("nonce-2"));
+    assert_eq!(begin.scope.as_deref(), Some("b"));
+    assert_eq!(begin.state_key.as_deref(), Some("state-key"));
+    assert_eq!(
+        begin.redirect_uri.as_deref(),
+        Some("https://busbar.example/cb")
+    );
+    let connect = begin_input(&[rec(auth::tag::L_CONNECT, b"\xff")]);
+    let Ok(login::Step::Begin(begin)) = parse_step(auth::LOGIN_BEGIN, &connect) else {
+        panic!("a BEGIN");
+    };
+    assert!(begin.connect);
+
+    let complete = input(&[
+        rec(auth::tag::L_STATE, b"\xff\x00first"),
+        rec(auth::tag::L_CALLBACK_QUERY, b"code=1"),
+        rec(auth::tag::L_STATE, b"\xfe\x00last"),
+        rec(auth::tag::L_CALLBACK_QUERY, b"code=2"),
+        rec(auth::tag::L_CONNECT, b"\xff"),
+        rec(auth::tag::L_REDIRECT_URI, b"https://busbar.example/cb"),
+        rec(auth::tag::L_NONCE, b"nonce-1"),
+        rec(auth::tag::L_NONCE, b"nonce-2"),
+    ]);
+    let Ok(login::Step::Complete(complete)) = parse_step(auth::LOGIN_COMPLETE, &complete) else {
+        panic!("a COMPLETE");
+    };
+    assert!(complete.connect);
+    assert_eq!(
+        complete.state.as_ref().map(SecureVec::as_slice),
+        Some(&b"\xfe\x00last"[..])
+    );
+    assert_eq!(
+        complete.callback_query.as_ref().map(SecureVec::as_slice),
+        Some(&b"code=2"[..])
+    );
+    assert_eq!(complete.nonce.as_deref(), Some("nonce-2"));
+    assert_eq!(
+        complete.redirect_uri.as_deref(),
+        Some("https://busbar.example/cb")
     );
 }
 

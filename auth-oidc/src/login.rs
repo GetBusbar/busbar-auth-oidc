@@ -32,7 +32,7 @@ use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{ct_eq, level, Hash};
 use busbar_plugin_sdk::need::egress;
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::typed::auth::{self, Deny, LoginIn};
+use busbar_plugin_sdk::typed::auth::{self, Deny, LoginIn, LoginRecord};
 
 use crate::claims::{Identity, Verifier};
 use crate::form::{query_value, Form};
@@ -108,33 +108,82 @@ pub(crate) enum Step {
 }
 
 impl Step {
-    /// The inputs of `step` as core sent them. A step other than BEGIN and COMPLETE (a username and password) is
-    /// not served. L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) are never read: the PKCE pair is
-    /// this plugin's own, never core's.
+    /// The inputs of `step` as core sent them, read through `LoginIn::records`. A step other than BEGIN and
+    /// COMPLETE (a username and password) is not served. L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase
+    /// 2) are never read: the PKCE pair is this plugin's own, never core's.
     ///
     /// # Errors
-    /// `R_UNSUPPORTED` for another step.
+    /// `R_UNSUPPORTED` for another step, `R_INVALID` for records that do not frame or are not text.
     pub(crate) fn of(step: auth::Step, i: LoginIn<'_>) -> Result<Step, Fail> {
-        let owned = |text: Option<&str>| text.map(str::to_owned);
-        let connect = i.connect().is_some();
+        Step::from_records(step, i.records())
+    }
+
+    /// The inputs of `step` from core's L_* records in order, as the legacy record walk read them: every record is
+    /// judged before the step is, so a request that does not frame (`Malformed`) or an L_REDIRECT_URI,
+    /// L_STATE_KEY, L_NONCE, L_SCOPE or L_CALLBACK_QUERY that is not UTF-8 is `R_INVALID` whatever the step.
+    /// L_STATE is raw bytes and L_CONNECT is present whatever its body; a record read twice keeps the last.
+    /// L_RETURN_TO, L_USERNAME, L_PASSWORD and records a login does not name are not read.
+    ///
+    /// # Errors
+    /// `R_INVALID` for records that do not frame or are not text, then `R_UNSUPPORTED` for another step.
+    pub(crate) fn from_records<'a>(
+        step: auth::Step,
+        records: impl IntoIterator<Item = LoginRecord<'a>>,
+    ) -> Result<Step, Fail> {
+        let mut connect = false;
+        let mut redirect_uri = None;
+        let mut state_key = None;
+        let mut nonce = None;
+        let mut scope = None;
+        let mut callback_query = None;
+        let mut state = None;
+        for rec in records {
+            match rec {
+                LoginRecord::Connect(_) => connect = true,
+                LoginRecord::RedirectUri(body) => redirect_uri = Some(text(body)?.to_owned()),
+                LoginRecord::StateKey(body) => state_key = Some(text(body)?.to_owned()),
+                LoginRecord::Nonce(body) => nonce = Some(text(body)?.to_owned()),
+                LoginRecord::Scope(body) => scope = Some(text(body)?.to_owned()),
+                LoginRecord::CallbackQuery(body) => {
+                    callback_query = Some(SecureVec::from(text(body)?.as_bytes()))
+                }
+                LoginRecord::State(body) => state = Some(SecureVec::from(body)),
+                LoginRecord::Malformed => return Err(not_records()),
+                LoginRecord::ReturnTo(_)
+                | LoginRecord::Username(_)
+                | LoginRecord::Password(_)
+                | LoginRecord::Other => {}
+            }
+        }
         match step {
             auth::Step::Begin => Ok(Step::Begin(Begin {
                 connect,
-                redirect_uri: owned(i.redirect_uri()),
-                state_key: owned(i.state_key()),
-                nonce: owned(i.nonce()),
-                scope: owned(i.scope()),
+                redirect_uri,
+                state_key,
+                nonce,
+                scope,
             })),
             auth::Step::Complete => Ok(Step::Complete(Complete {
                 connect,
-                callback_query: i.callback_query().map(|q| SecureVec::from(q.as_bytes())),
-                state: i.state().map(SecureVec::from),
-                redirect_uri: owned(i.redirect_uri()),
-                nonce: owned(i.nonce()),
+                callback_query,
+                state,
+                redirect_uri,
+                nonce,
             })),
             auth::Step::Credential => Err(not_served()),
         }
     }
+}
+
+/// The refusal of login records that do not frame or a text record that is not UTF-8: REFUSED R_INVALID with no
+/// text, what the legacy walk's `RecErr` answered.
+fn not_records() -> Fail {
+    Fail::refused(refused::R_INVALID)
+}
+
+/// A text record's body, or `not_records`.
+fn text(body: &[u8]) -> Result<&str, Fail> {
+    core::str::from_utf8(body).map_err(|_| not_records())
 }
 
 /// The refusal of a step this plugin does not serve (a username and password).
