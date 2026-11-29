@@ -20,12 +20,13 @@ use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, Hash, Key, Sig};
 use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::need::{egress, SecretHandle};
-use busbar_plugin_sdk::records::{tag, FactRec, Records, Writer};
+use busbar_plugin_sdk::records::{tag, Full, Records, Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Status, Str};
+use busbar_plugin_sdk::typed::auth::{Deny, Header};
+use busbar_plugin_sdk::types::Status;
 use sonic_rs::Value;
 
-use crate::claims::{clock_or_fail_closed, Rejection, Verifier, CLOCK_SANITY_FLOOR_UNIX};
+use crate::claims::{clock_or_fail_closed, Identity, Rejection, Verifier, CLOCK_SANITY_FLOOR_UNIX};
 use crate::config::Config;
 use crate::http::{errors, retry_after_at};
 use crate::io::{Answer, Call, Crypto, Io};
@@ -441,7 +442,7 @@ fn judged(token: &str) -> Result<Verdict, Fail> {
     judge(&Host::new(), Some(&keys()), &bearer(), token, NOW)
 }
 
-fn rejected_code(verdict: Result<Verdict, Fail>) -> u32 {
+fn rejected_code(verdict: Result<Verdict, Fail>) -> Deny {
     match verdict.expect("a verdict") {
         Verdict::Rejected { code, .. } => code,
         other => panic!("expected a rejection, got {other:?}"),
@@ -722,7 +723,7 @@ fn a_token_that_is_not_ours_is_not_mine() {
 #[test]
 fn a_bad_signature_a_wrong_alg_and_a_malformed_token_are_bad_credentials() {
     let forged = jwt(HEADER, &claims(""), b"forged");
-    assert_eq!(rejected_code(judged(&forged)), auth::BAD_CREDENTIAL);
+    assert_eq!(rejected_code(judged(&forged)), Deny::BadCredential);
     for header in [
         r#"{"alg":"none","kid":"k1"}"#,
         r#"{"alg":"HS256","kid":"k1"}"#,
@@ -734,7 +735,7 @@ fn a_bad_signature_a_wrong_alg_and_a_malformed_token_are_bad_credentials() {
         let token = jwt(header, &claims(""), GOOD_SIG);
         assert_eq!(
             rejected_code(judged(&token)),
-            auth::BAD_CREDENTIAL,
+            Deny::BadCredential,
             "{header}"
         );
     }
@@ -744,7 +745,7 @@ fn a_bad_signature_a_wrong_alg_and_a_malformed_token_are_bad_credentials() {
             b64(HEADER.as_bytes()),
             b64(claims("").as_bytes())
         ))),
-        auth::BAD_CREDENTIAL
+        Deny::BadCredential
     );
 }
 
@@ -755,13 +756,13 @@ fn an_expired_token_is_refused_expired_and_a_wrong_claim_is_a_bad_credential() {
         &claims("").replace("1900000000", "1700000000"),
         GOOD_SIG,
     );
-    assert_eq!(rejected_code(judged(&expired)), auth::EXPIRED);
+    assert_eq!(rejected_code(judged(&expired)), Deny::Expired);
     let wrong_aud = jwt(
         HEADER,
         &claims("").replace(AUDIENCE, "api://elsewhere"),
         GOOD_SIG,
     );
-    assert_eq!(rejected_code(judged(&wrong_aud)), auth::BAD_CREDENTIAL);
+    assert_eq!(rejected_code(judged(&wrong_aud)), Deny::BadCredential);
 }
 
 #[test]
@@ -787,7 +788,7 @@ fn an_unsupported_jose_header_is_rejected_before_key_selection() {
                 matches!(
                     outcome,
                     Verdict::Rejected {
-                        code: auth::BAD_CREDENTIAL,
+                        code: Deny::BadCredential,
                         ..
                     }
                 ),
@@ -822,7 +823,7 @@ fn a_key_that_cannot_sign_never_verifies() {
             .unwrap()
             .set;
         let outcome = judge(&Host::new(), Some(&set), &bearer(), &good_token(""), NOW);
-        assert_eq!(rejected_code(outcome), auth::BAD_CREDENTIAL, "{key}");
+        assert_eq!(rejected_code(outcome), Deny::BadCredential, "{key}");
     }
 }
 
@@ -1254,14 +1255,87 @@ fn bodies(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<Vec<u8>
         .collect()
 }
 
-fn run_login(
-    host: &Host,
-    p: &Provider,
-    step: u32,
-    bytes: &[u8],
-) -> Result<busbar_plugin_sdk::records::Reply, Fail> {
-    let step = login::Step::parse(step, bytes)?;
-    block_on(login::login(host, p, step))
+/// The login inputs of `step` from core's L_* records, as the SDK's `LoginIn` reads them (the first record of a
+/// tag; a text that is not UTF-8 is absent), into the plugin's own step. A username and password is not served.
+fn parse_step(step: u32, bytes: &[u8]) -> Result<login::Step, Fail> {
+    let find = move |want: u16| {
+        Records::new(bytes)
+            .map_while(Result::ok)
+            .find(|r| r.tag == want)
+            .map(|r| r.body)
+    };
+    let text = |want: u16| {
+        find(want)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_owned)
+    };
+    let connect = text(auth::tag::L_CONNECT).is_some();
+    match step {
+        auth::LOGIN_BEGIN => Ok(login::Step::Begin(login::Begin {
+            connect,
+            redirect_uri: text(auth::tag::L_REDIRECT_URI),
+            state_key: text(auth::tag::L_STATE_KEY),
+            nonce: text(auth::tag::L_NONCE),
+            scope: text(auth::tag::L_SCOPE),
+        })),
+        auth::LOGIN_COMPLETE => Ok(login::Step::Complete(login::Complete {
+            connect,
+            callback_query: text(auth::tag::L_CALLBACK_QUERY)
+                .map(|q| SecureVec::from(q.as_bytes())),
+            state: find(auth::tag::L_STATE).map(SecureVec::from),
+            redirect_uri: text(auth::tag::L_REDIRECT_URI),
+            nonce: text(auth::tag::L_NONCE),
+        })),
+        _ => Err(login::not_served()),
+    }
+}
+
+/// A login outcome as the answer records the plugin's `login` writes: REDIRECT and STATE, or ID_SUBJECT, ID_GROUP*
+/// and ID_CLAIM(name)?.
+fn login_answer(outcome: login::Outcome) -> Reply {
+    let mut reply = Reply::new();
+    match outcome {
+        login::Outcome::Redirect { url, state } => {
+            reply.put_text(auth::tag::REDIRECT, &url).expect("room");
+            reply.put(auth::tag::STATE, &state).expect("room");
+        }
+        login::Outcome::Admit(identity) => {
+            reply
+                .put_text(tag::ID_SUBJECT, &identity.subject)
+                .expect("room");
+            identity_records(&mut reply, &identity).expect("room");
+        }
+    }
+    reply
+}
+
+/// ID_GROUP* and ID_CLAIM(name)? of an admitted identity.
+fn identity_records(reply: &mut Reply, identity: &Identity) -> Result<(), Full> {
+    for group in &identity.groups {
+        reply.put_text(tag::ID_GROUP, group)?;
+    }
+    if let Some(name) = &identity.name {
+        reply.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The records of the plugin's verify answer for `identity` (its `verdict_answer`, after the subject the sink
+/// writes): the groups and name, F_EXPIRES_AT_S, VF_LIVE_UNTIL and the plugin's `stated_audience`.
+fn verdict_answer(reply: &mut Reply, identity: &Identity) -> Result<(), Full> {
+    reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
+    identity_records(reply, identity)?;
+    reply.put_fact(auth::F_EXPIRES_AT_S, identity.expires_at)?;
+    reply.put_fact(auth::VF_LIVE_UNTIL, identity.expires_at)?;
+    match crate::stated_audience(identity) {
+        Some(audience) => reply.put_fact_text(auth::VF_AUDIENCE, audience),
+        None => Ok(()),
+    }
+}
+
+fn run_login(host: &Host, p: &Provider, step: u32, bytes: &[u8]) -> Result<Reply, Fail> {
+    let step = parse_step(step, bytes)?;
+    block_on(login::login(host, p, step)).map(login_answer)
 }
 
 fn texts(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<String> {
@@ -1435,7 +1509,7 @@ fn begin_refuses_what_it_cannot_serve() {
         refused::R_UNSUPPORTED
     );
     assert_eq!(
-        login::Step::parse(auth::LOGIN_CREDENTIAL, &begin_input(&[]))
+        parse_step(auth::LOGIN_CREDENTIAL, &begin_input(&[]))
             .err()
             .map(|f| f.code()),
         Some(refused::R_UNSUPPORTED)
@@ -1620,7 +1694,7 @@ fn a_token_endpoint_republished_while_the_secret_is_pending_receives_the_exchang
     };
     host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
     let bytes = complete_input(b"code=c", b"nonce-1", ISSUER);
-    let step = login::Step::parse(auth::LOGIN_COMPLETE, &bytes).unwrap();
+    let step = parse_step(auth::LOGIN_COMPLETE, &bytes).unwrap();
     let mut login = std::pin::pin!(login::login(&host, &p, step));
     assert!(login
         .as_mut()
@@ -2006,7 +2080,7 @@ fn the_configured_role_claim_becomes_identity_groups() {
         panic!("expected an identity");
     };
     let mut reply = busbar_plugin_sdk::records::Reply::new();
-    crate::verdict_answer(&mut reply, &identity).unwrap();
+    verdict_answer(&mut reply, &identity).unwrap();
     assert_eq!(texts(&reply, tag::ID_GROUP), ["admin"]);
 }
 
@@ -2033,7 +2107,7 @@ fn a_browser_client_setting_leaves_the_bearer_audience_in_effect() {
             &browser_token,
             NOW
         )),
-        auth::BAD_CREDENTIAL
+        Deny::BadCredential
     );
 }
 
@@ -2330,13 +2404,8 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_held_set_o
     );
     let host = Host::new();
     host.answer(200, &[], JWKS);
-    let reply = block_on(oidc.refreshed(&host)).unwrap();
-    let mut records = Records::new(reply.as_bytes());
-    let fact = records.next().unwrap().unwrap();
-    assert_eq!(fact.tag, tag::FACT);
-    let fact: FactRec = fact.pod().expect("a refresh scheduling fact");
-    assert_eq!((fact.key, fact.value), (auth::F_NEXT_REFRESH_S, 900));
-    assert!(records.next().is_none());
+    // The next refresh (F_NEXT_REFRESH_S) is the configured key-set lifetime.
+    assert_eq!(block_on(oidc.refreshed(&host)).unwrap(), 900);
     let assert_k1_held = || {
         let keys = oidc.provider.keys().expect("the key set is held");
         let [key] = keys.keys.as_slice() else {
@@ -2497,7 +2566,7 @@ fn answered_for(aud: &str) -> busbar_plugin_sdk::records::Reply {
         )
         .expect("a valid bearer");
     let mut reply = busbar_plugin_sdk::records::Reply::new();
-    crate::verdict_answer(&mut reply, &identity).expect("the answer fits");
+    verdict_answer(&mut reply, &identity).expect("the answer fits");
     reply
 }
 
@@ -2552,33 +2621,12 @@ fn the_identity_names_its_one_audience_only_for_a_single_audience_token() {
 
 // ------------------------------------------------------------------------------------------ the Bearer header
 
-fn req_over<'a>(headers: &'a [Pair<'a>]) -> auth::AuthReq<'a> {
-    auth::AuthReq {
-        flags: 0,
-        _r: 0,
-        method: Str::new("GET"),
-        path: Str::new("/x"),
-        query: Str::new(""),
-        authority: Str::new("gateway.example"),
-        headers: Slice::new(headers),
-        peer: Str::new("203.0.113.9:4000"),
-        tls_peer_cert: Bytes::EMPTY,
-        body: Bytes::EMPTY,
-        issued: Bytes::EMPTY,
-        now_s: NOW,
-    }
-}
-
 fn assert_presented(lines: &[(&str, &str)], expected: crate::Presented<'_>) {
-    let pairs: Vec<Pair<'_>> = lines
-        .iter()
-        .map(|(name, value)| Pair {
-            name: Str::new(name),
-            value: Bytes::new(value.as_bytes()),
-        })
-        .collect();
-    let req = req_over(&pairs);
-    assert_eq!(crate::presented(&req), expected, "{lines:?}");
+    let headers = lines.iter().map(|&(name, value)| Header {
+        name,
+        value: value.as_bytes(),
+    });
+    assert_eq!(crate::presented(headers), expected, "{lines:?}");
 }
 
 #[test]
@@ -2929,7 +2977,7 @@ fn keys_sharing_a_kid_are_each_tried_in_order_until_one_verifies() {
         ..Host::new()
     };
     let verdict = judge(&host, Some(&set(first, &second)), &bearer(), &token, NOW);
-    assert_eq!(rejected_code(verdict), auth::BAD_CREDENTIAL);
+    assert_eq!(rejected_code(verdict), Deny::BadCredential);
     assert_eq!(host.checks(), [asked(&n1), asked(&n2)]);
 }
 
@@ -2989,7 +3037,7 @@ fn answered_for_audience_of_len(len: usize) -> busbar_plugin_sdk::records::Reply
         .expect("a valid bearer");
     assert_eq!(identity.audience.as_deref().map(str::len), Some(len));
     let mut reply = busbar_plugin_sdk::records::Reply::new();
-    crate::verdict_answer(&mut reply, &identity).expect("the answer fits");
+    verdict_answer(&mut reply, &identity).expect("the answer fits");
     reply
 }
 
@@ -3118,11 +3166,10 @@ fn a_provider_that_moves_to_eddsa_and_withdraws_its_rsa_keys_stops_verifying_wit
 
 // ------------------------------------------------------------- the stated authorization endpoint (move row 26)
 
-/// What the open answer states after its settled bag: every AUTHORIZATION_ENDPOINT record, in order.
+/// What the open answer states after its settled bag (the AUTHORIZATION_ENDPOINT `opened` keeps, once the instance
+/// warmed).
 fn stated_authorization(oidc: &Oidc) -> Vec<String> {
-    let mut reply = busbar_plugin_sdk::records::Reply::new();
-    oidc.state_authorization(&mut reply).unwrap();
-    texts(&reply, auth::tag::AUTHORIZATION_ENDPOINT)
+    oidc.discovered_authorization().into_iter().collect()
 }
 
 /// INTERFACE-MOVE row 26: the operator gave the issuer alone; the endpoint discovery named at open is stated once.

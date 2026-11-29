@@ -126,7 +126,7 @@ fn cancelling_a_pending_exchange_releases_the_borrowed_form() {
     };
     let p = provider(&format!(r#", "client_secret":{{"$secret":5}}{WIRED}"#));
     let bytes = complete_input(b"code=abc", b"nonce-1", ISSUER);
-    let step = login::Step::parse(auth::LOGIN_COMPLETE, &bytes).unwrap();
+    let step = parse_step(auth::LOGIN_COMPLETE, &bytes).unwrap();
     let mut future = Box::pin(login::login(&host, &p, step));
     let mut context = Context::from_waker(Waker::noop());
     assert!(future.as_mut().poll(&mut context).is_pending());

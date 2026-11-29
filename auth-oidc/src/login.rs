@@ -28,14 +28,13 @@
 
 use crate::credential_json::{self, Claims, Fields};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use busbar_plugin_sdk::auth::{self, tag as atag};
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{ct_eq, level, Hash};
 use busbar_plugin_sdk::need::egress;
-use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::{self, Deny, LoginIn};
 
-use crate::claims::Verifier;
+use crate::claims::{Identity, Verifier};
 use crate::form::{query_value, Form};
 use crate::http::{outage, with_retry_after, Endpoint, FORM_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
@@ -81,24 +80,23 @@ pub(crate) const VERIFIER_LEN: usize = 43;
 const STATE_ISSUER_LEN: usize = 2;
 
 /// BEGIN's inputs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Begin {
-    connect: bool,
-    redirect_uri: Option<String>,
-    state_key: Option<String>,
-    nonce: Option<String>,
-    scope: Option<String>,
+    pub(crate) connect: bool,
+    pub(crate) redirect_uri: Option<String>,
+    pub(crate) state_key: Option<String>,
+    pub(crate) nonce: Option<String>,
+    pub(crate) scope: Option<String>,
 }
 
 /// COMPLETE's inputs.
-#[derive(Default)]
 pub(crate) struct Complete {
-    connect: bool,
-    callback_query: Option<SecureVec>,
+    pub(crate) connect: bool,
+    pub(crate) callback_query: Option<SecureVec>,
     /// The STATE BEGIN answered (it holds the verifier), in a wiped holder.
-    state: Option<SecureVec>,
-    redirect_uri: Option<String>,
-    nonce: Option<String>,
+    pub(crate) state: Option<SecureVec>,
+    pub(crate) redirect_uri: Option<String>,
+    pub(crate) nonce: Option<String>,
 }
 
 /// One login step's input.
@@ -110,50 +108,54 @@ pub(crate) enum Step {
 }
 
 impl Step {
-    /// The L_* records of `step`. A step other than BEGIN and COMPLETE (a username and password) is not served.
+    /// The inputs of `step` as core sent them. A step other than BEGIN and COMPLETE (a username and password) is
+    /// not served. L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) are never read: the PKCE pair is
+    /// this plugin's own, never core's.
     ///
     /// # Errors
-    /// `R_UNSUPPORTED` for another step, `R_INVALID` for records that do not frame or are not text.
-    pub(crate) fn parse(step: u32, bytes: &[u8]) -> Result<Step, Fail> {
-        let mut begin = Begin::default();
-        let mut complete = Complete::default();
-        for rec in Records::new(bytes) {
-            let rec = rec?;
-            match rec.tag {
-                atag::L_CONNECT => {
-                    begin.connect = true;
-                    complete.connect = true;
-                }
-                atag::L_REDIRECT_URI => {
-                    let uri = rec.text()?.to_owned();
-                    complete.redirect_uri = Some(uri.clone());
-                    begin.redirect_uri = Some(uri);
-                }
-                atag::L_STATE_KEY => begin.state_key = Some(rec.text()?.to_owned()),
-                atag::L_NONCE => {
-                    let nonce = rec.text()?.to_owned();
-                    complete.nonce = Some(nonce.clone());
-                    begin.nonce = Some(nonce);
-                }
-                atag::L_SCOPE => begin.scope = Some(rec.text()?.to_owned()),
-                atag::L_CALLBACK_QUERY => {
-                    complete.callback_query = Some(SecureVec::from(rec.text()?.as_bytes()))
-                }
-                atag::L_STATE => complete.state = Some(SecureVec::from(rec.body)),
-                // L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) fall here: the PKCE pair is this
-                // plugin's own, never core's.
-                _ => {}
-            }
-        }
+    /// `R_UNSUPPORTED` for another step.
+    pub(crate) fn of(step: auth::Step, i: LoginIn<'_>) -> Result<Step, Fail> {
+        let owned = |text: Option<&str>| text.map(str::to_owned);
+        let connect = i.connect().is_some();
         match step {
-            auth::LOGIN_BEGIN => Ok(Step::Begin(begin)),
-            auth::LOGIN_COMPLETE => Ok(Step::Complete(complete)),
-            _ => Err(Fail::refused_because(
-                refused::R_UNSUPPORTED,
-                "this plugin serves redirect logins only",
-            )),
+            auth::Step::Begin => Ok(Step::Begin(Begin {
+                connect,
+                redirect_uri: owned(i.redirect_uri()),
+                state_key: owned(i.state_key()),
+                nonce: owned(i.nonce()),
+                scope: owned(i.scope()),
+            })),
+            auth::Step::Complete => Ok(Step::Complete(Complete {
+                connect,
+                callback_query: i.callback_query().map(|q| SecureVec::from(q.as_bytes())),
+                state: i.state().map(SecureVec::from),
+                redirect_uri: owned(i.redirect_uri()),
+                nonce: owned(i.nonce()),
+            })),
+            auth::Step::Credential => Err(not_served()),
         }
     }
+}
+
+/// The refusal of a step this plugin does not serve (a username and password).
+pub(crate) fn not_served() -> Fail {
+    Fail::refused_because(
+        refused::R_UNSUPPORTED,
+        "this plugin serves redirect logins only",
+    )
+}
+
+/// What one login step answers: BEGIN's redirect, or COMPLETE's verified identity.
+pub(crate) enum Outcome {
+    /// Send the browser to `url`; core seals `state` and hands it back to COMPLETE.
+    Redirect {
+        /// The authorize URL.
+        url: String,
+        /// The STATE, in this plugin's layout.
+        state: SecureVec,
+    },
+    /// The user logged in.
+    Admit(Identity),
 }
 
 fn invalid(what: &'static str) -> Fail {
@@ -161,14 +163,14 @@ fn invalid(what: &'static str) -> Fail {
 }
 
 fn security(what: &'static str) -> Fail {
-    Fail::refused_because(auth::SECURITY_CHECK, what)
+    Deny::SecurityCheck.because(what)
 }
 
 /// One login step.
 ///
 /// # Errors
 /// The IF's login outcomes, as the `Fail` the call answers.
-pub(crate) async fn login<I: Io>(io: &I, provider: &Provider, step: Step) -> Result<Reply, Fail> {
+pub(crate) async fn login<I: Io>(io: &I, provider: &Provider, step: Step) -> Result<Outcome, Fail> {
     match step {
         Step::Begin(input) => begin(io, provider, &input).await,
         Step::Complete(input) => complete(io, provider, input).await,
@@ -182,7 +184,7 @@ fn not_a_connection() -> Fail {
     )
 }
 
-async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Reply, Fail> {
+async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Outcome, Fail> {
     if input.connect {
         return Err(not_a_connection());
     }
@@ -238,10 +240,7 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Repl
         &challenge,
         nonce,
     )?;
-    let mut reply = Reply::new();
-    reply.put_text(atag::REDIRECT, &url)?;
-    reply.put(atag::STATE, &state)?;
-    Ok(reply)
+    Ok(Outcome::Redirect { url, state })
 }
 
 /// A fresh PKCE pair (RFC 7636 §4.1, §4.2): the `code_verifier`, base64url without padding of
@@ -326,7 +325,7 @@ pub(crate) fn split_state(state: &[u8]) -> Option<(&[u8], &[u8])> {
     well_formed.then_some((issuer, verifier))
 }
 
-async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result<Reply, Fail> {
+async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result<Outcome, Fail> {
     if input.connect {
         return Err(not_a_connection());
     }
@@ -494,15 +493,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
             if identity.unreadable_groups {
                 io.log(level::WARN, 0, crate::claims::UNREADABLE_GROUPS);
             }
-            let mut reply = Reply::new();
-            reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
-            for group in &identity.groups {
-                reply.put_text(tag::ID_GROUP, group)?;
-            }
-            if let Some(name) = &identity.name {
-                reply.put_pair(tag::ID_CLAIM, "name", name.as_bytes())?;
-            }
-            Ok(reply)
+            Ok(Outcome::Admit(identity))
         }
         Verdict::NotMine(why) => {
             io.log(

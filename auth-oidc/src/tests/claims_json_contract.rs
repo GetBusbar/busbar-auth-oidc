@@ -65,7 +65,7 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
                 &format!("{{{base},{tail}}}"),
                 GOOD_SIG
             ))),
-            auth::BAD_CREDENTIAL
+            Deny::BadCredential
         );
     }
 }

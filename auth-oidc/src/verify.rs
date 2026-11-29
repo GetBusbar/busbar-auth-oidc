@@ -12,9 +12,9 @@
 use std::borrow::Cow;
 
 use crate::credential_json::{text, Claims, Fields};
-use busbar_plugin_sdk::auth;
 use busbar_plugin_sdk::fail::{failed, Fail};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::Deny;
 
 use crate::claims::{
     clock_or_fail_closed, untrusted, Identity, Rejection, Verifier, CLOCK_UNREADABLE,
@@ -33,8 +33,8 @@ pub(crate) enum Verdict {
     /// This provider's credential, and it fails: the refusal code (`BAD_CREDENTIAL` or `EXPIRED`) and the words a
     /// log line gives it.
     Rejected {
-        /// The auth refusal code.
-        code: u32,
+        /// The auth refusal.
+        code: Deny,
         /// Why, for a log line (never a token).
         why: String,
     },
@@ -44,7 +44,7 @@ pub(crate) enum Verdict {
 
 fn rejected(why: impl Into<String>) -> Verdict {
     Verdict::Rejected {
-        code: auth::BAD_CREDENTIAL,
+        code: Deny::BadCredential,
         why: why.into(),
     }
 }
@@ -135,7 +135,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
     match verifier.validate(&claims, now) {
         Ok(identity) => Ok(Verdict::Identity(identity)),
         Err(Rejection::Expired) => Ok(Verdict::Rejected {
-            code: auth::EXPIRED,
+            code: Deny::Expired,
             why: String::from("the token has expired"),
         }),
         Err(other) => Ok(rejected(format!(
