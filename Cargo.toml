@@ -60,7 +60,7 @@ large_futures = "deny"
 # Template check 4 (SDK-SAFE-TEST-HOST r7 10.6): the members' test-only features. None: every test
 # feature this repository uses is enabled on a [dev-dependencies] edge, never by a member feature.
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["golden"]
 
 [workspace.dependencies]
 # busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by git rev; heal re-renders the rev.

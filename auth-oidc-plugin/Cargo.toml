@@ -30,3 +30,8 @@ dropped-in = []
 busbar-auth-oidc = { path = "../auth-oidc" }
 # `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
 busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-oidc = { path = "../auth-oidc", features = ["golden"] }
+base64 = { workspace = true }
