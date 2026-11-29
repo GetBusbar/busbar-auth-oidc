@@ -170,7 +170,7 @@ impl Step {
                 redirect_uri,
                 nonce,
             })),
-            auth::Step::Credential => Err(not_served()),
+            auth::Step::Credential | auth::Step::Other(_) => Err(not_served()),
         }
     }
 }
