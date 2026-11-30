@@ -26,7 +26,7 @@
 //! one; a state, nonce or issuer check that fails is REFUSED SECURITY_CHECK; the provider declining the user is any
 //! other REFUSED. The plugin never chooses the page, the status or the delay core shows.
 
-use crate::credential_json::{self, Claims, Fields, Raw as _};
+use crate::credential_json::{self, Claims, Fields};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{ct_eq, level, Hash};
@@ -634,14 +634,16 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
 /// The RFC 6749 §5.2 error a token-endpoint `body` carries: the allow-listed code; `None` for any other string, or
 /// a body that is not a JSON object with a string `error`.
 fn oauth_error(body: &[u8]) -> Option<&'static str> {
-    let value = Fields::read(body).ok()?;
+    let mut decoded = SecureVec::zeroed(body.len());
+    let value = Fields::read(body, &mut decoded).ok()?;
     let code = value.string("error")?;
     OAUTH_ERRORS.iter().find(|c| ***c == *code).copied()
 }
 
 /// The `id_token` of a successful token answer, in a wiped holder.
 fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
-    let value = Fields::read(body).map_err(|_| {
+    let mut decoded = SecureVec::zeroed(body.len());
+    let value = Fields::read(body, &mut decoded).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint's answer is not a JSON document",
@@ -677,7 +679,8 @@ fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
 /// then covers the claim. An unreadable compact payload or claims object yields `None`.
 pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> Option<bool> {
     let payload = jwt::payload(id_token)?;
-    let claims = Fields::read_jwt(&payload).ok()?;
+    let mut decoded = SecureVec::zeroed(payload.len());
+    let claims = Fields::read_jwt(&payload, &mut decoded).ok()?;
     claims.is_object().then(|| {
         !nonce.is_empty()
             && claims

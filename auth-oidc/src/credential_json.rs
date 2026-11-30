@@ -1,79 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Credential selectors over the shared decoder. Only field names and raw spans are held here; a decoded
-//! credential string goes into a wiped buffer. No JSON grammar or owned DOM lives here.
+//! Credential selectors over the shared decoder. Only field names and raw spans are held here;
+//! decoded bytes belong to the caller's guarded arena. No JSON grammar or owned DOM lives here.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::ops::Deref;
 
 use busbar_plugin_sdk::secure::SecureVec;
 use serde::{de, Deserialize};
-use sonic_rs::{JsonType, LazyValue};
-
-/// A member's raw JSON span: its kind and its exact original text, quotes and escapes included.
-pub(crate) trait Raw {
-    /// The token kind, read from the span without decoding it.
-    fn kind(&self) -> JsonType;
-    /// The exact original JSON token, not decoded string contents.
-    fn as_json(&self) -> &str;
-}
-
-impl Raw for LazyValue<'_> {
-    fn kind(&self) -> JsonType {
-        sonic_rs::JsonValueTrait::get_type(self)
-    }
-    fn as_json(&self) -> &str {
-        self.as_raw_str()
-    }
-}
-
-/// A member name: the document's own bytes when it holds no escape, else its decoded text.
-struct Name<'de>(Cow<'de, str>);
-
-impl<'de> Deserialize<'de> for Name<'de> {
-    fn deserialize<D: de::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Key;
-        impl<'de> de::Visitor<'de> for Key {
-            type Value = Name<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a member name")
-            }
-            fn visit_borrowed_str<E: de::Error>(self, name: &'de str) -> Result<Name<'de>, E> {
-                Ok(Name(Cow::Borrowed(name)))
-            }
-            fn visit_str<E: de::Error>(self, name: &str) -> Result<Name<'de>, E> {
-                Ok(Name(Cow::Owned(String::from(name))))
-            }
-        }
-        decoder.deserialize_str(Key)
-    }
-}
-
-/// A decoded JSON string, written straight into a wiped buffer.
-struct Wiped(SecureVec);
-
-impl<'de> Deserialize<'de> for Wiped {
-    fn deserialize<D: de::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Str;
-        impl de::Visitor<'_> for Str {
-            type Value = Wiped;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON string")
-            }
-            fn visit_str<E: de::Error>(self, text: &str) -> Result<Wiped, E> {
-                Ok(Wiped(SecureVec::from(text.as_bytes())))
-            }
-        }
-        decoder.deserialize_str(Str)
-    }
-}
+use sonic_rs::{
+    from_slice_borrowed, from_slice_borrowed_native, BorrowedError, BorrowedRaw, JsonType,
+};
 
 #[derive(Default)]
 pub(crate) struct Fields<'de> {
     object: bool,
-    members: Vec<(Name<'de>, LazyValue<'de>)>,
+    members: Vec<(&'de str, BorrowedRaw<'de>)>,
 }
 
 impl<'de> Deserialize<'de> for Fields<'de> {
@@ -87,8 +30,8 @@ impl<'de> Deserialize<'de> for Fields<'de> {
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 // Room for eight members at once: a first push took room for four, and a fifth copied them.
                 let mut members = Vec::with_capacity(map.size_hint().unwrap_or(8));
-                while let Some(key) = map.next_key::<Name<'de>>()? {
-                    members.push((key, map.next_value::<LazyValue<'de>>()?));
+                while let Some(key) = map.next_key::<&'de str>()? {
+                    members.push((key, map.next_value::<BorrowedRaw<'de>>()?));
                 }
                 Ok(Fields {
                     object: true,
@@ -102,25 +45,26 @@ impl<'de> Deserialize<'de> for Fields<'de> {
 
 impl<'de> Fields<'de> {
     /// Read fields in document order, so the first match has the native JSON selection behavior.
-    pub(crate) fn read(input: &'de [u8]) -> Result<Self, sonic_rs::Error> {
-        // Complete native validation (the whole document parses as a native `Value`) precedes any selection, even
-        // for unknown fields and scalars. A valid document whose first byte after JSON whitespace is `{` is an
-        // object; any other valid one has no members.
-        sonic_rs::from_slice::<sonic_rs::Value>(input)?;
+    pub(crate) fn read(input: &'de [u8], decoded: &'de mut [u8]) -> Result<Self, BorrowedError> {
+        // Complete native validation precedes any selection, even for unknown fields and scalars. A valid
+        // document whose first byte after JSON whitespace is `{` is an object; any other valid one has no members.
         let first = input
             .iter()
             .find(|b| !matches!(**b, b' ' | b'\t' | b'\n' | b'\r'));
         if first == Some(&b'{') {
-            sonic_rs::from_slice(input)
+            from_slice_borrowed_native(input, decoded)
         } else {
-            Ok(Self::default())
+            from_slice_borrowed_native::<BorrowedRaw<'_>>(input, decoded).map(|_| Self::default())
         }
     }
 
     /// Select the last occurrence of each top-level name in JWT claims and JOSE headers
     /// (RFC 7519 §4 and RFC 7515 §4).
-    pub(crate) fn read_jwt(input: &'de [u8]) -> Result<Self, sonic_rs::Error> {
-        let mut fields = Self::read(input)?;
+    pub(crate) fn read_jwt(
+        input: &'de [u8],
+        decoded: &'de mut [u8],
+    ) -> Result<Self, BorrowedError> {
+        let mut fields = Self::read(input, decoded)?;
         fields.members.reverse();
         Ok(fields)
     }
@@ -129,12 +73,12 @@ impl<'de> Fields<'de> {
         self.object
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<&LazyValue<'de>> {
+    pub(crate) fn get(&self, key: &str) -> Option<BorrowedRaw<'de>> {
         // The reader orders the members. Select before interpreting the value's type.
         self.members
             .iter()
-            .find(|(name, _)| name.0 == key)
-            .map(|(_, raw)| raw)
+            .find(|(name, _)| *name == key)
+            .map(|(_, raw)| *raw)
     }
 }
 
@@ -167,7 +111,7 @@ impl Text<'_> {
 
 /// The string `raw` is, `None` when it is not one. `raw` is a span of a document [`Fields::read`] validated, so a
 /// string holding no backslash is its own text between the quotes.
-pub(crate) fn string<'a>(raw: &'a LazyValue<'_>) -> Option<Text<'a>> {
+pub(crate) fn string(raw: BorrowedRaw<'_>) -> Option<Text<'_>> {
     if raw.kind() != JsonType::String {
         return None;
     }
@@ -176,8 +120,9 @@ pub(crate) fn string<'a>(raw: &'a LazyValue<'_>) -> Option<Text<'a>> {
     if let Some(plain) = plain.filter(|s| !s.contains('\\')) {
         return Some(Text::Plain(plain));
     }
-    let Wiped(text) = sonic_rs::from_slice(json.as_bytes()).ok()?;
-    Some(Text::Decoded(text))
+    let mut decoded = SecureVec::zeroed(json.len());
+    let text: &str = from_slice_borrowed(json.as_bytes(), &mut decoded).ok()?;
+    Some(Text::Decoded(SecureVec::from(text.as_bytes())))
 }
 
 pub(crate) fn text(bytes: &[u8]) -> &str {
@@ -187,15 +132,18 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
 
 /// Hands `each` every element of the array `raw` is, in order: its text, or `None` for one that is not a string.
 /// `false` when `raw` is not an array.
-pub(crate) fn each_string(raw: &LazyValue<'_>, each: &mut dyn FnMut(Option<&str>)) -> bool {
+pub(crate) fn each_string(raw: BorrowedRaw<'_>, each: &mut dyn FnMut(Option<&str>)) -> bool {
     if raw.kind() != JsonType::Array {
         return false;
     }
-    let Ok(elements) = sonic_rs::from_slice::<Vec<LazyValue<'_>>>(raw.as_json().as_bytes()) else {
+    let mut decoded = SecureVec::zeroed(raw.as_json().len());
+    let Ok(elements) =
+        from_slice_borrowed::<Vec<BorrowedRaw<'_>>>(raw.as_json().as_bytes(), &mut decoded)
+    else {
         return false;
     };
     for element in elements {
-        each(string(&element).as_deref());
+        each(string(element).as_deref());
     }
     true
 }
@@ -239,10 +187,20 @@ impl Claims for Fields<'_> {
             return None;
         }
         let input = raw.as_json().as_bytes();
+        // The decoder asks for scratch as long as its input. A date is no credential and a NumericDate is short,
+        // so the scratch is the stack's unless the number is longer than any date.
+        let (mut short, mut long) = ([0u8; 32], Vec::new());
+        let decoded: &mut [u8] = match short.get_mut(..input.len()) {
+            Some(scratch) => scratch,
+            None => {
+                long.resize(input.len(), 0);
+                &mut long
+            }
+        };
         // Value::as_number uses Sonic's native numeric conversion too. Do not substitute
         // Rust's decimal parser or accept numeric strings through a coercing schema.
-        sonic_rs::from_slice::<i64>(input).ok().or_else(|| {
-            sonic_rs::from_slice::<f64>(input)
+        from_slice_borrowed::<i64>(input, decoded).ok().or_else(|| {
+            from_slice_borrowed::<f64>(input, decoded)
                 .ok()
                 .map(|n| round(n) as i64)
         })
@@ -251,7 +209,8 @@ impl Claims for Fields<'_> {
         let Some(raw) = self.get(key).filter(|v| v.kind() == JsonType::Object) else {
             return false;
         };
-        sonic_rs::from_slice::<Fields<'_>>(raw.as_json().as_bytes())
+        let mut decoded = SecureVec::zeroed(raw.as_json().len());
+        from_slice_borrowed::<Fields<'_>>(raw.as_json().as_bytes(), &mut decoded)
             .is_ok_and(|fields| fields.has(child))
     }
 }
