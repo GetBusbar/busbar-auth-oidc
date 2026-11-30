@@ -23,7 +23,7 @@ fn fetched_fields_and_decoded_tokens_keep_the_shared_guard() {
     assert_eq!(header.as_slice(), b"response-credential");
     let token = guarded(crate::jwt::decode_wiped("c2VjcmV0").unwrap());
     assert_eq!(token.as_slice(), b"secret");
-    assert!(crate::jwt::decode_wiped("c2VjcmV0!").is_err());
+    assert!(crate::jwt::decode_wiped("c2VjcmV0!").is_none());
 }
 
 #[test]

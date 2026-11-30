@@ -13,7 +13,6 @@ use std::borrow::Cow;
 
 use crate::credential_json::{text, Claims, Fields};
 use busbar_plugin_sdk::fail::{failed, Fail};
-use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::Deny;
 
 use crate::claims::{
@@ -66,8 +65,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             "the bearer is not a JWT: not this provider's credential",
         )));
     };
-    let mut decoded = SecureVec::zeroed(payload.len());
-    let Ok(claims) = Fields::read_jwt(&payload, &mut decoded) else {
+    let Ok(claims) = Fields::read_jwt(&payload) else {
         return Ok(Verdict::NotMine(Cow::Borrowed(
             "the bearer's payload is not JSON: not this provider's credential",
         )));

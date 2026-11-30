@@ -305,8 +305,7 @@ mod tests {
 
     fn assert_groups_overage(metadata: &str, expected: bool) {
         let value: sonic_rs::Value = sonic_rs::from_str(metadata).expect("test JSON");
-        let mut decoded = vec![0; metadata.len()];
-        let fields = Fields::read_jwt(metadata.as_bytes(), &mut decoded).expect("test JSON");
+        let fields = Fields::read_jwt(metadata.as_bytes()).expect("test JSON");
         assert_eq!(is_groups_overage(&fields), expected, "borrowed: {metadata}");
         assert_eq!(is_groups_overage(&value), expected, "Value: {metadata}");
     }
@@ -340,8 +339,7 @@ mod tests {
     #[test]
     fn jwt_group_marker_uses_the_last_top_level_member() {
         let metadata = br#"{"hasgroups":false,"hasgroups":true}"#;
-        let mut decoded = [0; 64];
-        let fields = Fields::read_jwt(metadata, &mut decoded).expect("test JWT claims");
+        let fields = Fields::read_jwt(metadata).expect("test JWT claims");
         assert!(is_groups_overage(&fields));
     }
 }
