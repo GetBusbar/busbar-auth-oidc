@@ -167,7 +167,7 @@ impl Text<'_> {
 
 /// The string `raw` is, `None` when it is not one. `raw` is a span of a document [`Fields::read`] validated, so a
 /// string holding no backslash is its own text between the quotes.
-pub(crate) fn string(raw: &LazyValue<'_>) -> Option<Text<'_>> {
+pub(crate) fn string<'a>(raw: &'a LazyValue<'_>) -> Option<Text<'a>> {
     if raw.kind() != JsonType::String {
         return None;
     }

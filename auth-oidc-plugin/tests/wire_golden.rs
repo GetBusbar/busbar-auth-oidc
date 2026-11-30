@@ -11,7 +11,7 @@ mod golden;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use busbar_plugin_sdk::auth::{self as aw, tag as atag};
 use busbar_plugin_sdk::need::{need_status, op};
-use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::records::{Reply, Writer};
 use golden::{need_res, AuthCall};
 
 const ISSUER: &str = "https://idp.example.com";
