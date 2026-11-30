@@ -8,8 +8,6 @@
 //! recorded. Host crypto is a deterministic stand-in (see `Fixed`): a transcript never depends on keys or
 //! randomness, and a test can build the digest a setting must hold by hand.
 
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 
 use busbar_plugin_sdk::auth as aw;
@@ -110,11 +108,7 @@ pub enum AuthCall<'a> {
         now_s: u64,
     },
     /// An async method over its request records, as core encodes them.
-    VerifyIo(Vec<u8>),
     Login(u32, Vec<u8>),
-    Outbound(Vec<u8>),
-    Frame(Vec<u8>),
-    Serve(Vec<u8>),
     Refresh,
 }
 
@@ -204,11 +198,7 @@ pub fn auth(
                 });
                 continue;
             }
-            AuthCall::VerifyIo(r) => ("verify_io", aw::slot::verify_io, r.clone(), 0),
             AuthCall::Login(step, r) => ("login", aw::slot::login, r.clone(), *step),
-            AuthCall::Outbound(r) => ("outbound", aw::slot::outbound, r.clone(), 0),
-            AuthCall::Frame(r) => ("frame", aw::slot::frame, r.clone(), 0),
-            AuthCall::Serve(r) => ("serve", aw::slot::serve, r.clone(), 0),
             AuthCall::Refresh => ("refresh", aw::slot::refresh, Vec::new(), 0),
         };
         let mut bufs = ChainBufs::new();
@@ -217,10 +207,6 @@ pub fn auth(
         let mut need = cross(&mut log, &format!("{label}.{n}"), |lease| {
             let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| match call {
                 AuthCall::Login(..) => aw::pack::login(0, step, b.get(at), |c| f(c)),
-                AuthCall::Outbound(_) => aw::pack::outbound(0, b.get(at), |c| f(c)),
-                AuthCall::Frame(_) => aw::pack::frame(0, b.get(at), |c| f(c)),
-                AuthCall::Serve(_) => aw::pack::serve(0, b.get(at), |c| f(c)),
-                AuthCall::VerifyIo(_) => aw::pack::verify_io(0, b.get(at), |c| f(c)),
                 _ => aw::pack::refresh(0, |c| f(c)),
             };
             match inst.start(slot, bufs, pack, lease) {
