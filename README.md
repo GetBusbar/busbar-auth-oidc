@@ -100,8 +100,8 @@ The plugin implements `verify`, `login` and `refresh`:
   the held key set does not name answers `KEYS_STALE`, and core refreshes once and asks again.
 - `refresh` re-fetches the key set and, if any endpoint is omitted from settings, the
   issuer's discovery document. It states when to run again (`jwks_ttl_secs`).
-- `login` is the browser authorization-code flow. It is not offered as a hosted sign-in on busbar 1.6.0, which uses
-  this plugin for bearer verification. When a host does run it, core mints the state key and the nonce, and the plugin mints
+- `login` is the browser authorization-code flow. It is served as hosted sign-in on busbar 1.6.0 when the provider has a
+  `browser_login` block. Core mints the state key and the nonce, and the plugin mints
   its own PKCE pair with the host's `random` and `digest` and keeps the verifier in the
   login's STATE (sealed by core).
 
@@ -121,7 +121,7 @@ discovery document is held.
 
 ## Config
 
-The browser-login settings (`client_id`, `client_secret`, `scopes`, `authorization_endpoint`, `token_endpoint`) apply only to a host that runs the login flow. Busbar 1.6.0 does not offer a hosted browser sign-in, so a 1.6.0 deployment needs only `issuer`, `audience` and the verification settings.
+The browser-login settings (`client_id`, `client_secret`, `scopes`, `authorization_endpoint`, `token_endpoint`) apply only to a host that runs the login flow. Hosted browser sign-in is served on busbar 1.6.0; a verifier-only deployment (no `browser_login`) needs only `issuer`, `audience` and the verification settings.
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
@@ -132,7 +132,7 @@ The browser-login settings (`client_id`, `client_secret`, `scopes`, `authorizati
 | `jwks_ttl_secs` | no | `3600` | How long the key set is held before `refresh` runs again (stated to core as `F_NEXT_REFRESH_S`). A key the set does not name is refreshed at once whatever this says. |
 | `ca_cert_pem` | no | — | The issuer's own root CA, bound by core as a trust anchor (`{"$trust": n}`) and lent to every request the plugin sends. It pins the issuer: core trusts that CA alone for those requests, never the public roots or the other policy roots beside it. |
 | `client_id` | no | `audience` | The OAuth `client_id` presented on the browser-login authorize URL and token exchange. The login's `id_token` must list this as its sole audience in `aud` and match it in `azp` when that claim is present. |
-| `client_secret` | no | — | A SECRET REFERENCE bound by core (`{"$secret": n}`, from the browser login's `client_secret`), never the secret itself: the plugin reads it through the SECRET Need at the one login step that sends it (the token exchange's form body) and wipes it after. Absent for a public client. |
+| `client_secret` | no | — | A SECRET REFERENCE bound by core (`{"$secret": n}`, from the provider's `client_secret` setting), never the secret itself: the plugin reads it through the SECRET Need at the one login step that sends it (the token exchange's form body) and wipes it after. Absent for a public client. |
 | `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. Each entry must be one scope token as defined by RFC 6749 §3.3. Entra ID needs `profile` here: it puts `oid` in an id_token only then, and its `sub` is pairwise per application, so without it login identities would not match bearer identities (`oid`). |
 | `authorization_endpoint` | no | discovered from `issuer` | The IdP authorize endpoint for browser login. When omitted, the plugin looks for it in the discovery document starting at `open`. Browser login requires an authorization endpoint and a host-provided nonce. |
 | `token_endpoint` | no | discovered from `issuer` | The IdP token endpoint for the browser-login code exchange. Discovered like `authorization_endpoint` when omitted. |
