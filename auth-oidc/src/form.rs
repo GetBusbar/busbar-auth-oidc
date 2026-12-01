@@ -6,7 +6,7 @@
 //! start another. The body is built in a zeroized buffer: it carries client secrets, assertions, subject and
 //! refresh tokens and PKCE verifiers.
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 /// Everything but RFC 3986 `unreserved` (ALPHA / DIGIT / `-` / `.` / `_` / `~`) is encoded.

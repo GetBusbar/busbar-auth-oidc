@@ -31,7 +31,7 @@ Hosted sign-in needs top-level `public_url` (absolute `https`, or `http` on a lo
 does not qualify).
 
 It is a `cdylib` exporting one symbol, `busbar_plugin`, over busbar's MIN-3
-plugin interface (`busbar-plugin-abi`), and is loaded in-process by busbar as a
+plugin interface (`busbar-plugin-sdk`), and is loaded in-process by busbar as a
 signed plugin: `dlopen`'d, not spawned as a separate process. A build can also
 link the same plugin in.
 
@@ -77,7 +77,7 @@ This plugin's version is set in this repo. `1.6.0` puts it on the busbar
 1.6 line, above every 1.5.5-era release of it (`v1.0.x`), so an operator's
 version floor or rollback pin never downgrades onto one. Compatibility with
 busbar is stated separately: **requires busbar 1.6.0+** (it speaks busbar
-1.6's MIN-3 plugin interface through `busbar-plugin-abi`, pinned in `.busbar-ref`; busbar
+1.6's MIN-3 plugin interface through `busbar-plugin-sdk`, pinned in `.busbar-ref`; busbar
 1.5.x speaks an older auth ABI and refuses to load it). Pin both versions
 explicitly in production; do not assume they move together.
 
@@ -89,7 +89,7 @@ This repo is a same-repo, 2-crate Cargo workspace: `auth-oidc/` (the
 `busbar-auth-oidc` library: the real OIDC logic, which emits the plugin's `PLUGIN`
 header) and `auth-oidc-plugin/` (the `busbar-auth-oidc-plugin` cdylib adapter).
 
-`auth-oidc-plugin/src/lib.rs` is `busbar_plugin_abi::export!(busbar_auth_oidc::PLUGIN)`
+`auth-oidc-plugin/src/lib.rs` is `busbar_plugin_sdk::export!(busbar_auth_oidc::PLUGIN)`
 and nothing else; the one `unsafe` token a plugin crate cannot avoid is inside that
 macro. The logic crate is `#![forbid(unsafe_code)]` and exports no symbol, so a custom
 build can link it statically instead of loading the image.
@@ -221,13 +221,12 @@ cargo fmt --all -- --check
 depends on it as a normal workspace path dependency (`../auth-oidc`).
 
 The one [busbar](https://github.com/GetBusbar/busbar) crate either crate names at runtime is
-`busbar-plugin-abi`, the MIN-3 plugin interface (it carries the `plugin!` and `export!`
-macros); the one dev-dependency is `busbar-plugin-test`, the safe test host. Both are **git
-dependencies pinned to one busbar commit**: the `rev` in every `Cargo.toml` must equal field 1 of
+`busbar-plugin-sdk`, the plugin interface (it carries the `plugin!` and `export!`
+macros); it has no busbar dev-dependency. It is a **git dependency pinned to one busbar commit**: the `rev` in every `Cargo.toml` must equal field 1 of
 `.busbar-ref` (busbar-release's heal keeps them in step). No sibling checkout of busbar is needed
 to build or test. The rest is what the plugin needs to do its job: `base64` (the JWT segments),
 `sonic-rs` with `serde` (settings, claims, JWKS), `url` (the configured URLs), `time` (Retry-After dates), `percent-encoding` (the
-authorize URL and the callback query). Credential buffers use `busbar-plugin-abi`'s shared
+authorize URL and the callback query). Credential buffers use `busbar-plugin-sdk`'s shared
 `SecureVec`, including fetched bodies/header values and the encoded token-exchange form.
 There is no HTTP client, TLS stack, socket
 or crypto library: requests go out as FETCH Needs and signatures are checked by `Host::verify`.
@@ -290,15 +289,11 @@ for the full `identity-providers:` / `auth.chain` config reference.
 
 CI runs `auth-oidc/`'s unit tests (`auth-oidc/src/tests.rs`: the claims rules, the JWKS and
 discovery readers, the settings shapes, the verify path, the login and the refresh, over a scripted
-host with no network I/O) and `auth-oidc-plugin`'s tests on the safe test host
-(`busbar_plugin_test`, no `unsafe`):
+host with no network I/O) and the kind conformance cases `testing/conformance/cases.toml`, run by `busbar-plugin-conformance --kind auth`
+against the built image: the generic auth suite plus real RS256 tokens judged against a JWKS the case scripts, and the
+settings conversion. The wipe proofs (`auth-oidc/src/tests/login_json_custody.rs`) run on the sdk's allocation watch.
 
-- `tests/suite.rs` runs the SDK's `auth` and `migrate` suites: the generic cases (describe, open,
-  close, the entry guard) plus real RS256 tokens judged against a JWKS served by `FakeNeeds`, on
-  the plugin's own `PLUGIN` and, in CI, its release cdylib through admit (`BUSBAR_PLUGIN_CDYLIB`);
-- `tests/abi_scan.rs` runs R131 over every test-reachable file in the repository.
-
-The login (the authorization-code exchange, the nonce binding, the outage outcomes) has no suite
+The login (the authorization-code exchange, the nonce binding, the outage outcomes) has no conformance case
 case type; it is held by the unit tests above. The full-boot install flow belongs to the QA tier.
 
 ## License

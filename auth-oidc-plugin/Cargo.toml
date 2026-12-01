@@ -29,9 +29,9 @@ dropped-in = []
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-auth-oidc = { path = "../auth-oidc" }
 # `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The safe test host (SDK-SAFE-TEST-HOST): the one busbar test dependency. Every test here drives the image through
-# `busbar_plugin_test` (suites, FakeNeeds) and holds no `unsafe` (`tests/abi_scan.rs`, R131).
-busbar-plugin-test = { workspace = true }
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-oidc = { path = "../auth-oidc", features = ["golden"] }
+base64 = { workspace = true }

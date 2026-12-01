@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use busbar_plugin_sdk::secure::SecureVec;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::jwt::{Why, ALG_ES256, ALG_RS256};
@@ -317,9 +317,13 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
             .flatten()
             .filter(|encoded| !encoded.is_empty())
             .ok_or(what)?;
-        URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| "a key member is not base64url")
+        // Unpadded base64url only: the sdk codec also reads a padded value, so padding is refused here.
+        if encoded.contains('=') {
+            return Err("a key member is not base64url");
+        }
+        busbar_plugin_sdk::codec::base64url_decode(encoded.as_bytes())
+            .map(SecureVec::into_vec)
+            .ok_or("a key member is not base64url")
     };
     match kty {
         "RSA" => {

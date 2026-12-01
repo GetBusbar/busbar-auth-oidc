@@ -12,8 +12,8 @@
 //!
 //! Every refusal is `R_CONFIG`, names the key and never echoes a value.
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::need::{egress, SecretHandle, TrustHandle};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::need::{egress, SecretHandle, TrustHandle};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 /// The default role/group claim name: the token claim read into the identity's groups when the operator does not

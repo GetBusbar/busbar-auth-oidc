@@ -16,8 +16,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
-use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::host::level;
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::host::level;
 use sonic_rs::{JsonValueTrait, Value};
 
 use crate::claims::untrusted;

@@ -75,7 +75,7 @@ fn claims_route_by_last_issuer_and_keep_numeric_date_rounding() {
     let configured_last = format!(r#"{{"iss":"https://other.example","iss":"{ISSUER}"}}"#);
     assert_eq!(
         rejected_code(judged(&jwt(HEADER, &configured_last, GOOD_SIG))),
-        auth::BAD_CREDENTIAL
+        Deny::BadCredential
     );
     let null_last = format!(r#"{{"iss":"{ISSUER}","iss":null}}"#);
     assert!(matches!(
@@ -92,10 +92,10 @@ fn claims_route_by_last_issuer_and_keep_numeric_date_rounding() {
     for (exp, nbf, expected) in [
         ("1900000000.75", "null", None),
         ("1900000000", "1800000060.0", None),
-        ("1900000000", "1800000060.1", Some(auth::BAD_CREDENTIAL)),
-        ("1799999940.9", "null", Some(auth::EXPIRED)),
-        ("\"1900000000\"", "null", Some(auth::BAD_CREDENTIAL)),
-        ("null", "null", Some(auth::BAD_CREDENTIAL)),
+        ("1900000000", "1800000060.1", Some(Deny::BadCredential)),
+        ("1799999940.9", "null", Some(Deny::Expired)),
+        ("\"1900000000\"", "null", Some(Deny::BadCredential)),
+        ("null", "null", Some(Deny::BadCredential)),
     ] {
         let payload = format!(
             r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"user-1","exp":{exp},"nbf":{nbf}}}"#
@@ -180,7 +180,7 @@ fn numeric_dates_keep_the_native_number_interpretation_at_range_boundaries() {
                 matches!(
                     actual,
                     Verdict::Rejected {
-                        code: auth::EXPIRED,
+                        code: Deny::Expired,
                         ..
                     }
                 ),
@@ -190,7 +190,7 @@ fn numeric_dates_keep_the_native_number_interpretation_at_range_boundaries() {
                 matches!(
                     actual,
                     Verdict::Rejected {
-                        code: auth::BAD_CREDENTIAL,
+                        code: Deny::BadCredential,
                         ..
                     }
                 ),

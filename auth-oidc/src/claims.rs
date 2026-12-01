@@ -116,9 +116,8 @@ impl Verifier {
     /// The BEARER verifier: `issuer` exactly, an `aud` containing `audience` (RFC 7519 §4.1.3, RFC 9068 §4), groups
     /// from `role_claim`.
     pub(crate) fn new(issuer: &str, audience: &str, role_claim: &str) -> Self {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         Self {
-            issuer_namespace: URL_SAFE_NO_PAD.encode(issuer.as_bytes()),
+            issuer_namespace: busbar_plugin_sdk::codec::base64url_encode(issuer.as_bytes()),
             issuer: issuer.to_owned(),
             audience: audience.to_owned(),
             role_claim: role_claim.to_owned(),

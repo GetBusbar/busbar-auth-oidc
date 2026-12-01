@@ -14,7 +14,7 @@
 //!
 //! Settings that are already canonical are one parse and no write: `canonical` is `None`.
 
-use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_sdk::fail::Fail;
 use sonic_rs::Value;
 
 use crate::config::{config_refusal, Config};

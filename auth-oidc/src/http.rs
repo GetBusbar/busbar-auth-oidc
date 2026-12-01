@@ -10,9 +10,9 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_abi::fail::{fact, failed, Fail};
-use busbar_plugin_abi::host::level;
-use busbar_plugin_abi::need::need::NeedErr;
+use busbar_plugin_sdk::fail::{fact, failed, Fail};
+use busbar_plugin_sdk::host::level;
+use busbar_plugin_sdk::typed::NeedErr;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
 use time::parsing::Parsed;
