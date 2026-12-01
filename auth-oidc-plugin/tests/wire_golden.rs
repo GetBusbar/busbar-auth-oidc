@@ -214,6 +214,9 @@ fn the_wire_is_the_recorded_golden() {
         (atag::L_NONCE, b"nonce-1"),
     ]);
     let connect = records(&[(atag::L_CONNECT, b"up")]);
+    // A body that does not frame as records, and a text record that is not UTF-8: both R_INVALID.
+    let malformed = vec![0xff, 0x01, 0x02];
+    let not_utf8 = records(&[(atag::L_STATE_KEY, &[0xff, 0xfe][..])]);
     let calls = [
         verify(&g),
         verify(&[]),
@@ -233,6 +236,8 @@ fn the_wire_is_the_recorded_golden() {
         AuthCall::Login(aw::LOGIN_COMPLETE, wrong_nonce),
         AuthCall::Login(aw::LOGIN_COMPLETE, bad_state),
         AuthCall::Login(aw::LOGIN_CREDENTIAL, Vec::new()),
+        AuthCall::Login(aw::LOGIN_BEGIN, malformed),
+        AuthCall::Login(aw::LOGIN_BEGIN, not_utf8),
         AuthCall::Refresh,
     ];
     let plugin = &busbar_auth_oidc::PLUGIN;
@@ -250,10 +255,10 @@ fn the_wire_is_the_recorded_golden() {
         provider,
     );
     // An older settings shape: the retired key is dropped and the canonical bag handed back.
-    let older = br#"{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","jwks_min_refetch_secs":30,"scopes":["groups"],"roles_claim":null}"#;
+    let older = br#"{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","jwks_min_refetch_secs":30,"scopes":["groups"]}"#;
     wire += &golden::auth(plugin, older, &[verify(&g)], provider);
     // The provider unreachable: a key URL configured (open survives) and none (open refused).
-    wire += &golden::auth(plugin, FULL, &[verify(&g)], down);
+    wire += &golden::auth(plugin, FULL, &[verify(&g), AuthCall::Refresh], down);
     wire += &golden::auth(plugin, issuer_only, &[], down);
     // Refused settings.
     for bad in [
