@@ -30,10 +30,9 @@
 //!
 //! THE SUBJECT: `BUSBAR_CONFORMANCE_SUBJECT` (engine-green's test-harness core on an MR or dev)
 //! with `BUSBAR_CONFORMANCE_SUBJECT_PLUGIN` (this repository's pack, module `oidc`) dropped in,
-//! beside the companions of `testing/conformance/plugins`: busbar-secret-file (the `file` secret
-//! source the signing keys are read through) and busbar-plane-mcp (the protected resource: core
-//! issues only for a plane route's audience, CC-53; the resource the suite calls is the plane's
-//! `initialize`, answered without an upstream). Booted with `issuer: {fapi2: true}` on a TLS data
+//! beside the companions of `testing/conformance/plugins` ([`COMPANIONS`]): the `file` secret
+//! source, the memory store, the HTTP transport and busbar-plane-decisions, whose model listing is
+//! the protected resource (core issues only for a plane route's audience, CC-53). Booted with `issuer: {fapi2: true}` on a TLS data
 //! listener whose `public_url` is the issuer. The resource's auth chain is `[keys, oidc]`; the OIDC
 //! module trusts the issuer's ES256 key through a loopback JWKS (a node's connector refuses its own
 //! ports).
@@ -120,8 +119,19 @@ const ALIAS: &str = "busbar-oidf";
 const SCOPE: &str = "conformance";
 const AS_KID: &str = "busbar-oidf-as";
 const PLAN_BUDGET: Duration = Duration::from_secs(3 * 3600);
-/// The MCP `initialize` the suite posts to the protected resource (the engine's own fapi2 tests' request).
-const RESOURCE_REQUEST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"oidf-fapi2","version":"1"}}}"#;
+/// The protected resource the suite calls: the decisions plane's own model listing (its route 5),
+/// answered by the plane with no upstream.
+const RESOURCE_PATH: &str = "/busbar/decisions/v1/models";
+const RESOURCE_ROUTE: &str = "5";
+/// The other plugins the subject loads (`testing/conformance/plugins`, each harness-signed by the gate):
+/// the `file` secret source, the memory store, the HTTP transport (core links none of them) and the
+/// plane whose route is the protected resource.
+const COMPANIONS: [&str; 4] = [
+    "busbar-secret-file",
+    "busbar-store-memory",
+    "busbar-transport-http",
+    "busbar-plane-decisions",
+];
 
 const REPORT_SCHEMA: &str = "busbar.conformance.report/1";
 
@@ -968,7 +978,7 @@ fn boot_subject(
     fs::copy(named("BUSBAR_CONFORMANCE_SUBJECT_PLUGIN")?, &own)
         .map_err(|e| format!("this repository's pack: {e}"))?;
     packs.push(("busbar-auth-oidc".to_owned(), own));
-    for companion in ["busbar-secret-file", "busbar-plane-mcp"] {
+    for companion in COMPANIONS {
         let var = format!(
             "BUSBAR_CONFORMANCE_PACK_{}",
             companion.to_ascii_uppercase().replace('-', "_")
@@ -1081,30 +1091,17 @@ fn boot_subject(
             "key_id": AS_KID,
             "clients": clients,
         },
-        // The protected resource: the MCP plane's routes, bound to the issuer's origin (CC-53). The
-        // registration is unapproved (no tools), so `initialize` is answered without an upstream.
-        "tools": {
-            "format": 2,
-            "servers": {
-                "oidf-resource": {
-                    "url": issuer,
-                    "core_upstream": true,
-                    "allow_private": true,
-                    "pin": { "mechanism": "unpinned" },
-                },
-            },
-            "canonical_uri": issuer,
-            "routes": {
-                "2": { "audience": issuer },
-                "3": { "audience": issuer },
-                "4": { "audience": issuer },
-            },
+        // The protected resource: the decisions plane's own model listing (route 5,
+        // `GET /busbar/decisions/v1/models`, answered by the plane with no upstream), bound to the
+        // issuer's origin (CC-53: core issues only for a plane route's audience).
+        "decisions": {
+            "routes": { RESOURCE_ROUTE: { "audience": issuer } },
         },
         "auth": {
             "chain": ["keys", "oauth-resource"],
             "admin_auth": ["oidf-operator"],
             "signing_key": { "file": signing_input },
-            "role_bindings": { "issuer": { "read": { "allowed_tools": ["*"] } }, "oauth-resource": { "read": {} } },
+            "role_bindings": { "issuer": { SCOPE: {} }, "oauth-resource": { SCOPE: {} } },
         },
         "identity-providers": {
             "oauth-resource": {
@@ -1216,10 +1213,8 @@ fn plan_config(subject: &Subject, suite_base: &str, keys: &Keys) -> Value {
         "client": client(0),
         "client2": client(1),
         "resource": {
-            "resourceUrl": format!("{}/mcp", subject.issuer),
-            "resourceMethod": "POST",
-            "resourceMediaType": "application/json",
-            "resourceRequestBody": RESOURCE_REQUEST,
+            "resourceUrl": format!("{}{RESOURCE_PATH}", subject.issuer),
+            "resourceMethod": "GET",
         },
         "browser": browser(subject, suite_base, json!(["click", "id", "approve"])),
         "override": {

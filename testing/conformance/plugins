@@ -1,5 +1,10 @@
-# Other plugins the conformance job provides (busbar-conformance gate): one repository per line.
+# Other plugins the conformance job provides (busbar-conformance gate): one repository per line. Core links no store,
+# no secret source and no transport of its own.
 # busbar-secret-file: the `file` secret source the issuer's signing key and core's signing input are read through.
-# busbar-plane-mcp: the protected resource; core issues only for a plane route's audience (CC-53).
 busbar-secret-file
-busbar-plane-mcp
+# busbar-store-memory: store { module: memory }
+busbar-store-memory
+# busbar-transport-http: the data and admin listeners
+busbar-transport-http
+# busbar-plane-decisions: the protected resource (its model listing); core issues only for a plane route's audience (CC-53).
+busbar-plane-decisions
