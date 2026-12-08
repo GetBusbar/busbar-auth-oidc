@@ -1,0 +1,5 @@
+# Other plugins the conformance job provides (busbar-conformance gate): one repository per line.
+# busbar-secret-file: the `file` secret source the issuer's signing key and core's signing input are read through.
+# busbar-plane-mcp: the protected resource; core issues only for a plane route's audience (CC-53).
+busbar-secret-file
+busbar-plane-mcp

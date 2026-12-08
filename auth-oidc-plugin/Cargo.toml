@@ -35,3 +35,11 @@ busbar-plugin-sdk = { workspace = true }
 # The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
 busbar-auth-oidc = { path = "../auth-oidc", features = ["golden"] }
 base64 = { workspace = true }
+# The OIDF FAPI2 conformance driver (examples/oidf_conformance) reads and writes the suite's JSON.
+serde_json = { workspace = true }
+
+# RIG ONLY, never shipped: the OIDF conformance rig's operator module (examples/oidf_operator.rs), a cdylib of its
+# own that the rig builds, packs unsigned and loads only into the subject config it generates.
+[[example]]
+name = "oidf_operator"
+crate-type = ["cdylib"]
