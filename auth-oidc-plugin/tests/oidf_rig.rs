@@ -57,7 +57,7 @@ fn the_subject_companions_are_provided() {
         named,
         [
             "busbar-secret-file",
-            "busbar-store-memory",
+            "busbar-store-sqlite",
             "busbar-transport-http",
             "busbar-plane-decisions",
         ]
