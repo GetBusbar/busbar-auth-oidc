@@ -1191,10 +1191,10 @@ fn browser(subject: &Subject, suite_base: &str, click: Value) -> Value {
         "optional": true,
         "commands": [click],
     });
-    json!([
-        { "match": format!("{}/*", subject.issuer), "tasks": [error_page, callback.clone()] },
-        { "match": format!("{}/*", subject.admin), "tasks": [consent, callback] },
-    ])
+    // One entry, matched by the URL the browser starts at (the authorization endpoint); its tasks are
+    // matched page by page as the browser follows the redirects (to the admin origin's consent page,
+    // then back through the authorization endpoint to the suite's callback).
+    json!([{ "match": format!("{}/*", subject.issuer), "tasks": [consent, error_page, callback] }])
 }
 
 fn plan_config(subject: &Subject, suite_base: &str, keys: &Keys) -> Value {
