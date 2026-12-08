@@ -32,7 +32,7 @@
 //! THE SUBJECT: `BUSBAR_CONFORMANCE_SUBJECT` (engine-green's test-harness core on an MR or dev)
 //! with `BUSBAR_CONFORMANCE_SUBJECT_PLUGIN` (this repository's pack, module `oidc`) dropped in,
 //! beside the companions of `testing/conformance/plugins` ([`COMPANIONS`]): the `file` secret
-//! source, the memory store, the HTTP transport and busbar-plane-decisions, whose model listing is
+//! source, the SQLite store, the HTTP transport and busbar-plane-decisions, whose model listing is
 //! the protected resource (core issues only for a plane route's audience, CC-53). Booted with `issuer: {fapi2: true}` on a TLS data
 //! listener whose `public_url` is the issuer. The resource's auth chain is `[keys, oidc]`; the OIDC
 //! module trusts the issuer's ES256 key through a loopback JWKS (a node's connector refuses its own
@@ -125,11 +125,11 @@ const PLAN_BUDGET: Duration = Duration::from_secs(3 * 3600);
 const RESOURCE_PATH: &str = "/busbar/decisions/v1/models";
 const RESOURCE_ROUTE: &str = "5";
 /// The other plugins the subject loads (`testing/conformance/plugins`, each harness-signed by the gate):
-/// the `file` secret source, the memory store, the HTTP transport (core links none of them) and the
+/// the `file` secret source, the SQLite store, the HTTP transport (core links none of them) and the
 /// plane whose route is the protected resource.
 const COMPANIONS: [&str; 4] = [
     "busbar-secret-file",
-    "busbar-store-memory",
+    "busbar-store-sqlite",
     "busbar-transport-http",
     "busbar-plane-decisions",
 ];
@@ -1105,7 +1105,7 @@ fn boot_subject(
         "admin_listen": format!("127.0.0.1:{admin_port}"),
         "admin_listen_insecure_transport": { "accept": ["plaintext"], "reason": "OIDF conformance rig: loopback admin plane" },
         "public_url": issuer,
-        "store": { "module": "memory" },
+        "store": { "module": "sqlite", "settings": { "db_path": dir.join("store.db") } },
         "providers": {},
         "plugins": {
             "enabled": true,
