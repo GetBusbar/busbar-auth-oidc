@@ -913,14 +913,17 @@ fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
         .unwrap_or_else(|| workspace.join("target"));
     run(
         Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            // A library example (Cargo.toml), built here as the cdylib it is loaded as.
             .args([
-                "build",
+                "rustc",
                 "--locked",
                 "--release",
                 "-p",
                 "busbar-auth-oidc-plugin",
                 "--example",
                 "oidf_operator",
+                "--crate-type",
+                "cdylib",
             ])
             .arg("--target-dir")
             .arg(&target)
@@ -928,11 +931,27 @@ fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
         "building the rig-only operator module",
         log,
     )?;
-    let lib = target.join("release/examples").join(format!(
+    let examples = target.join("release/examples");
+    let exact = examples.join(format!(
         "{}oidf_operator{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
+    // The uplifted name, else the hashed one cargo leaves beside it.
+    let lib = if exact.is_file() {
+        exact
+    } else {
+        fs::read_dir(&examples)
+            .map_err(|e| format!("{}: {e}", examples.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(&format!("{}oidf_operator-", std::env::consts::DLL_PREFIX))
+                        && n.ends_with(std::env::consts::DLL_SUFFIX)
+                })
+            })
+            .unwrap_or(exact)
+    };
     if !lib.is_file() {
         return Err(format!(
             "the operator module was not built at {}",
