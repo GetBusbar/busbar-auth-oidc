@@ -18,6 +18,7 @@
 //!   * the runner: the release's own `scripts/run-test-plan.py` (+ `conformance.py`,
 //!     `test_plan_parser.py`, `certs-keys/`), fetched by commit id, on the gate's pinned Python
 //!     (`CONFORMANCE_PYTHON`) with its dependency closure (httpx, pyparsing) as wheels by sha256.
+//!
 //! Everything is fetched by digest at run time ([`stage`]); a mismatch fails closed. When the
 //! busbar-release instruments row for `fapi2` provides `/opt/busbar-conformance/oidf`, that bundle
 //! is used instead (same layout). The suite's nginx front is not used: the server terminates TLS
@@ -745,11 +746,9 @@ struct Suite {
 }
 
 fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<Suite> {
-    // The suite's in-process browser (HtmlUnit) verifies the subject's TLS: the run's CA joins a copy
-    // of the JDK's trust store.
-    let trust = work.join("java-cacerts");
-    fs::copy(i.java_home.join("lib/security/cacerts"), &trust)
-        .map_err(|e| format!("the JDK trust store: {e}"))?;
+    // The suite's in-process browser (HtmlUnit) verifies the subject's TLS: a trust store of the run's
+    // CA alone (every party the suite reaches is on loopback under that CA).
+    let trust = work.join("java-truststore.p12");
     run(
         Command::new(i.java_home.join("bin/keytool"))
             .args([
@@ -792,9 +791,10 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
     let mut java = Command::new(i.java_home.join("bin/java"));
     java.env("JAVA_HOME", &i.java_home)
         .env("SPRING_PROFILES_ACTIVE", "dev")
-        .arg("-Xmx900m")
+        .arg("-Xmx640m")
         .arg(format!("-Djavax.net.ssl.trustStore={}", trust.display()))
         .arg("-Djavax.net.ssl.trustStorePassword=changeit")
+        .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
         .arg(format!("-Dfintechlabs.base_url={base}"))
         .arg(format!("-Dfintechlabs.base_mtls_url={base}"))
         .arg(format!(
@@ -1522,7 +1522,7 @@ fn verdict(status: &str, armed: bool, reason: &str) -> Value {
         "armed": armed,
         "standard": STANDARD,
         "plan": format!("{PLAN} (OP); subject: {subject}"),
-        "spec_version": format!("OIDF conformance-suite {SUITE_TAG} ({SUITE_COMMIT})"),
+        "spec_version": format!("OIDF conformance-suite {SUITE_TAG} ({SUITE_COMMIT}; image {SERVER_INDEX})"),
         "reason": reason,
     })
 }
