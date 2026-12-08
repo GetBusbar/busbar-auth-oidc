@@ -450,6 +450,15 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             "git init",
             log,
         )?;
+        // A named remote, so the partial clone's promisor fetches the blobs scripts/ needs at checkout.
+        run(
+            Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(["remote", "add", "origin", SUITE_REPO]),
+            "git remote add",
+            log,
+        )?;
         run(
             Command::new("git").arg("-C").arg(&src).args([
                 "fetch",
@@ -457,7 +466,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
                 "--depth",
                 "1",
                 "--filter=blob:none",
-                SUITE_REPO,
+                "origin",
                 SUITE_COMMIT,
             ]),
             "fetching the suite's runner",
