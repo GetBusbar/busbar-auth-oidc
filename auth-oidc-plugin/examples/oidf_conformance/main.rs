@@ -801,6 +801,7 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
     java.env("JAVA_HOME", &i.java_home)
         .env("SPRING_PROFILES_ACTIVE", "dev")
         .arg("-Xmx640m")
+        .arg("-Djava.net.preferIPv4Stack=true")
         .arg(format!("-Djavax.net.ssl.trustStore={}", trust.display()))
         .arg("-Djavax.net.ssl.trustStorePassword=changeit")
         .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
@@ -816,7 +817,7 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
         .arg(format!("-Dserver.port={port}"))
         .arg("-Dserver.ssl.enabled=true")
         .arg(format!(
-            "-Dserver.ssl.key-store={}",
+            "-Dserver.ssl.key-store=file:{}",
             pki_dir.join("suite.p12").display()
         ))
         .arg("-Dserver.ssl.key-store-password=changeit")
@@ -905,8 +906,11 @@ struct Subject {
 fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace = root.parent().map(Path::to_path_buf).unwrap_or(root);
-    // A target directory of its own: the `cargo run` that started this driver may still hold its own.
-    let target = work.join("operator-target");
+    // The workspace's own target directory, so the gate's release build of the dependencies is reused
+    // (`cargo run` replaced itself with this driver, so it holds no lock on it).
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace.join("target"));
     run(
         Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .args([
