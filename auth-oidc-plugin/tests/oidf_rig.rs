@@ -53,7 +53,15 @@ fn the_subject_companions_are_provided() {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    assert_eq!(named, ["busbar-secret-file", "busbar-plane-mcp"]);
+    assert_eq!(
+        named,
+        [
+            "busbar-secret-file",
+            "busbar-store-memory",
+            "busbar-transport-http",
+            "busbar-plane-decisions",
+        ]
+    );
 }
 
 #[test]
