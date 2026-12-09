@@ -289,12 +289,14 @@ for the full `identity-providers:` / `auth.chain` config reference.
 
 CI runs `auth-oidc/`'s unit tests (`auth-oidc/src/tests.rs`: the claims rules, the JWKS and
 discovery readers, the settings shapes, the verify path, the login and the refresh, over a scripted
-host with no network I/O) and the kind conformance cases `testing/conformance/cases.toml`, run by `busbar-plugin-conformance --kind auth`
+host with no network I/O) and the kind conformance cases `testing/conformance/cases.toml`, run by `busbar-plugin-conformance --kind auth` (the runner built by busbar-release, `crates/busbar-release-plugin-conformance`)
 against the built image: the generic auth suite plus real RS256 tokens judged against a JWKS the case scripts, and the
 settings conversion. The wipe proofs (`auth-oidc/src/tests/login_json_custody.rs`) run on the sdk's allocation watch.
 
-The login (the authorization-code exchange, the nonce binding, the outage outcomes) has no conformance case
-case type; it is held by the unit tests above. The full-boot install flow belongs to the QA tier.
+The loaded-image login cases cover authorization-code completion with S256 PKCE, nonce and issuer binding,
+audience and token-time rejection, provider denial and outage facts, callback errors, and cancellation wiping.
+These are our checks, separate from the pristine OIDF FAPI2 authorization-server plan. The full-boot hosted
+sign-in flow still requires QA evidence; neither these scripted cases nor the FAPI2 plan establishes it.
 
 ## License
 

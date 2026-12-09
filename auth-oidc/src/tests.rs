@@ -1276,6 +1276,8 @@ fn login_records(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
             auth::tag::L_PASSWORD => LoginRecord::Password(body),
             auth::tag::L_CONNECT => LoginRecord::Connect(body),
             auth::tag::L_SCOPE => LoginRecord::Scope(body),
+            auth::tag::L_CHALLENGE => LoginRecord::Challenge(body),
+            auth::tag::L_PRIOR_GRANT => LoginRecord::PriorGrant(body),
             _ => LoginRecord::Other,
         });
     }
@@ -1531,6 +1533,69 @@ fn begin_refuses_what_it_cannot_serve() {
         (declined.status(), declined.code()),
         (Status::REFUSED, refused::R_DENIED)
     );
+}
+
+/// Auth revision 2's L_CHALLENGE and L_PRIOR_GRANT belong only to a caller connection of a STYLE_CHALLENGE style,
+/// which this plugin does not state. Either one, whatever its body and without L_CONNECT, makes BEGIN and COMPLETE
+/// refuse the login with the released caller-connection refusal (REFUSED R_UNSUPPORTED and its text) before
+/// anything is sent; it is never served as a browser login that ignored them. A username-and-password step stays
+/// the released not-served refusal.
+#[test]
+fn challenge_and_prior_grant_are_refused_as_caller_connections_not_ignored() {
+    let p = provider(WIRED);
+    let refused_connection = |fail: Fail, what: &str| {
+        assert_eq!(
+            (fail.status(), fail.code(), fail.text()),
+            (
+                Status::REFUSED,
+                refused::R_UNSUPPORTED,
+                "this plugin serves user logins only, not caller connections"
+            ),
+            "{what}"
+        );
+    };
+    for (record, body) in [
+        (auth::tag::L_CHALLENGE, &b"Bearer scope=\"upstream\""[..]),
+        (auth::tag::L_CHALLENGE, &b"\xff"[..]),
+        (auth::tag::L_PRIOR_GRANT, &b"\x00\xffopaque-grant"[..]),
+        (auth::tag::L_PRIOR_GRANT, &b""[..]),
+    ] {
+        let what = format!("record {record} body {body:?}");
+        let begin = begin_input(&[rec(record, body)]);
+        let Ok(login::Step::Begin(parsed)) = parse_step(auth::LOGIN_BEGIN, &begin) else {
+            panic!("{what}: a BEGIN");
+        };
+        assert!(parsed.connect, "{what}: a caller connection");
+        let host = Host::new();
+        refused_connection(
+            run_login(&host, &p, auth::LOGIN_BEGIN, &begin).unwrap_fail(),
+            &format!("BEGIN {what}"),
+        );
+        assert!(host.sent().is_empty(), "BEGIN {what}: nothing sent");
+
+        let mut complete = complete_input(b"code=1&state=state-key", b"nonce-1", ISSUER);
+        complete.extend_from_slice(&input(&[rec(record, body)]));
+        let host = Host::new();
+        refused_connection(
+            run_login(&host, &p, auth::LOGIN_COMPLETE, &complete).unwrap_fail(),
+            &format!("COMPLETE {what}"),
+        );
+        assert!(host.sent().is_empty(), "COMPLETE {what}: nothing sent");
+
+        let fail = parse_step(auth::LOGIN_CREDENTIAL, &begin)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: CREDENTIAL refused"));
+        assert_eq!(
+            (fail.code(), fail.text()),
+            (
+                refused::R_UNSUPPORTED,
+                "this plugin serves redirect logins only"
+            ),
+            "CREDENTIAL {what}"
+        );
+    }
+    // Without them a browser login still answers its redirect.
+    assert!(run_login(&Host::new(), &p, auth::LOGIN_BEGIN, &begin_input(&[])).is_ok());
 }
 
 /// The login input is judged as the legacy record walk judged it: records that do not frame, or a text record
@@ -2360,6 +2425,37 @@ fn missing_provider_metadata_is_an_outage_with_status_and_retry_after() {
 }
 
 #[test]
+fn a_redirect_from_discovery_or_the_key_set_is_a_failure_and_no_hop_is_followed() {
+    let host = Host::new();
+    host.answer(
+        302,
+        &[("location", "http://169.254.169.254/latest/meta-data/")],
+        "",
+    );
+    let discovery = block_on(plugin("").warm(&host)).unwrap_fail();
+
+    let oidc = plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
+    ));
+    host.answer(307, &[("location", "https://127.0.0.1/keys")], "");
+    let jwks = block_on(oidc.refreshed(&host)).unwrap_fail();
+
+    for (fail, status) in [(discovery, 302), (jwks, 307)] {
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_UPSTREAM)
+        );
+        let facts = fail.facts().collect::<Vec<_>>();
+        assert!(facts.contains(&(fact::FACT_BACKEND_STATUS, status)));
+    }
+    assert_eq!(
+        host.sent().len(),
+        2,
+        "one request per fetch: a redirect's target is never dialled"
+    );
+}
+
+#[test]
 fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
     // Rule 37: an issuer with ca_cert_pem is a pinned destination. Core's open-web class trusts the public roots only
     // and denies a Need adding an anchor, so an operator CA must never ride OPEN_WEB: discovery and the key set go
@@ -2638,6 +2734,8 @@ fn overlapping_cold_discoveries_keep_and_return_the_installed_endpoints() {
 }
 
 mod custody;
+
+mod rc1_promises;
 
 mod claims_json_contract;
 mod credential_json_contract;
@@ -2969,7 +3067,7 @@ fn ec_key_set(kid: &str, crv: &str, coordinate: &[u8]) -> JwkSet {
 
 fn rejection_why(verdict: Result<Verdict, Fail>) -> String {
     match verdict.expect("a verdict") {
-        Verdict::Rejected { why, .. } => why,
+        Verdict::Rejected { why, .. } => why.to_string(),
         other => panic!("expected a rejection, got {other:?}"),
     }
 }
@@ -3331,3 +3429,5 @@ fn nothing_is_stated_when_discovery_named_no_authorization_endpoint() {
     block_on(unreached.warm(&host)).expect("a configured key URL survives an unreachable provider");
     assert!(stated_authorization(&unreached).is_empty());
 }
+
+mod hotpath;

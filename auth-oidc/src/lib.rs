@@ -44,6 +44,7 @@
 //! to refuse as newer. A reload is a new `open`; the old instance serves until the swap.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
 mod claims;

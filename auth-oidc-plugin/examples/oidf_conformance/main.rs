@@ -64,6 +64,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+mod subject_digest;
+
 type Res<T> = Result<T, String>;
 
 // ---------------------------------------------------------------------------------------------
@@ -1190,11 +1192,28 @@ fn boot_subject(
     let dir = work.join("subject");
     let plugins = dir.join("plugins");
     mkdir(&plugins)?;
-    let bin = named("BUSBAR_CONFORMANCE_SUBJECT")?;
+    // The engine and this repository's pack are each copied into the stage, then held to the sha256 the gate named
+    // beside them, and only the copies boot: what was hashed is what runs.
+    let bin = dir.join("busbar");
+    fs::copy(named("BUSBAR_CONFORMANCE_SUBJECT")?, &bin).map_err(|e| format!("the engine: {e}"))?;
+    subject_digest::held_to_named(
+        "BUSBAR_CONFORMANCE_SUBJECT_SHA256",
+        std::env::var("BUSBAR_CONFORMANCE_SUBJECT_SHA256")
+            .ok()
+            .as_deref(),
+        &sha256_file(&bin)?,
+    )?;
     let mut packs: Vec<(String, PathBuf)> = Vec::new();
     let own = plugins.join("busbar-auth-oidc.tar.gz");
     fs::copy(named("BUSBAR_CONFORMANCE_SUBJECT_PLUGIN")?, &own)
         .map_err(|e| format!("this repository's pack: {e}"))?;
+    subject_digest::held_to_named(
+        "BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256",
+        std::env::var("BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256")
+            .ok()
+            .as_deref(),
+        &sha256_file(&own)?,
+    )?;
     packs.push(("busbar-auth-oidc".to_owned(), own));
     for companion in COMPANIONS {
         let var = format!(
