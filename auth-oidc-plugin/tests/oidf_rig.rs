@@ -207,3 +207,39 @@ fn client_one_signs_with_ps256_so_the_rs256_refusal_module_runs() {
     assert!(driver.contains(r#"ClientKey::Rsa(RsaKey::generate(&pki_dir, "client1", &log)?)"#));
     assert!(driver.contains(r#"ClientKey::Ec(EcKey::generate(&pki_dir, "client2", &log)?)"#));
 }
+
+/// L2 (9ca3d53a): the run's work dir held the private keys and the allow_untrusted plugins dir at a
+/// predictable /tmp name, created with create_dir_all (accepting a dir someone made first) and never
+/// removed. It is now a fresh dir under the job's project dir, created exclusively with mode 0700,
+/// and removed at exit.
+#[test]
+fn the_work_dir_is_exclusive_private_and_removed() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(!driver.contains("temp_dir()"), "no shared /tmp work dir");
+    assert!(driver.contains("DirBuilderExt"));
+    assert!(driver.contains(".mode(0o700)"));
+    assert!(driver.contains("fs::remove_dir_all(&work)"));
+}
+
+/// L2 (9ca3d53a): the engine that loads the unsigned operator, and every other child, inherited the
+/// whole job environment. Every child is built by one constructor that clears the environment and
+/// passes an explicit allowlist (no CI_* variable, no job token); the engine additionally gets only
+/// the harness's first-party key.
+#[test]
+fn every_child_gets_an_explicit_minimal_environment() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert_eq!(
+        driver.matches("Command::new(").count(),
+        1,
+        "children are built only through the env-clearing constructor"
+    );
+    assert!(driver.contains(".env_clear()"));
+    let allow = driver
+        .split("const CHILD_ENV")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("the CHILD_ENV allowlist");
+    for denied in ["CI_JOB_TOKEN", "CI_", "TOKEN", "SECRET", "PASSWORD"] {
+        assert!(!allow.contains(denied), "CHILD_ENV names {denied}");
+    }
+}
