@@ -266,3 +266,40 @@ fn only_the_instrument_fetchers_get_the_proxy() {
     );
     assert!(driver.contains(r#"let mut cmd = fetcher("curl");"#));
 }
+
+/// OWNER RULING (MAIN, 9 Dec): "if it matches spec it's a pass", for
+/// `par-attempt-to-use-request_uri-for-different-client` ONLY. The rig turns that module's REVIEW
+/// into PASS when the captured server response is exactly the refusal the spec allows: HTTP 400,
+/// an error page naming `invalid_request_uri`, no redirect to the client (no Location header, the
+/// browser stays on the authorization endpoint, the suite's callback is never reached), and nothing
+/// else in the module but that one REVIEW condition. Checked mechanically, no hand-signed hash; every
+/// other REVIEW stays a fail.
+#[test]
+fn only_the_different_client_refusal_review_is_judged_against_the_spec() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    let module = driver
+        .split("const SPEC_REFUSAL_MODULE: &str =")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("the SPEC_REFUSAL_MODULE constant");
+    assert_eq!(
+        module.trim(),
+        r#""fapi2-security-profile-final-par-attempt-to-use-request_uri-for-different-client""#
+    );
+    assert_eq!(
+        driver.matches("SPEC_REFUSAL_MODULE").count(),
+        3,
+        "the constant, its one comparison in judge(), and its doc reference"
+    );
+    for check in [
+        "Some(400)",
+        "<code>invalid_request_uri</code>",
+        "\"location\"",
+        "/callback",
+        "ExpectInvalidRequestUriErrorPage",
+        "text/html",
+    ] {
+        assert!(driver.contains(check), "spec_refusal checks {check}");
+    }
+    assert!(!driver.contains("signoff"), "no hand-signed page hash");
+}
