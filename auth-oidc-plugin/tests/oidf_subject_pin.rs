@@ -31,3 +31,31 @@ fn the_driver_holds_the_engine_and_the_pack_to_their_named_digests() {
         "both files are held to their digest"
     );
 }
+
+/// The engine that boots is the staged copy that was hashed, never the gate's file hashed in place and then run: a
+/// writer of the runner's path could swap it between the hash and the exec (L2 INFO on !144, a TOCTOU).
+#[test]
+fn the_engine_is_copied_into_the_stage_then_hashed_and_run() {
+    let driver = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(Path::new("examples/oidf_conformance/main.rs")),
+    )
+    .expect("the driver");
+    let boot = driver
+        .split("fn boot_subject(")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfn ").next())
+        .expect("boot_subject");
+    let copy = boot
+        .find("fs::copy(named(\"BUSBAR_CONFORMANCE_SUBJECT\")?, &bin)")
+        .expect("the engine is copied into the stage");
+    let hash = boot
+        .find("&sha256_file(&bin)?")
+        .expect("the staged copy is hashed");
+    let run = boot.find("child(&bin)").expect("the staged copy is run");
+    assert!(copy < hash && hash < run, "copy, then hash, then run");
+    assert!(
+        !boot.contains("let bin = named(\"BUSBAR_CONFORMANCE_SUBJECT\")"),
+        "the gate's file itself is never the one run"
+    );
+}
