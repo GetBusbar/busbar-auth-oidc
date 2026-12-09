@@ -120,3 +120,12 @@ fn the_operator_header_names_the_alias_the_rig_packs_it_under() {
                 "oidf-operator","#
     ));
 }
+
+/// engine-green's `plugins.trust` (busbar-kernel PluginsTrustCfg, deny_unknown_fields) has
+/// `publishers` and `allow_untrusted`; p100776's subject refused `allow_unsigned` (BUSBAR-9007).
+#[test]
+fn the_subject_config_admits_the_unsigned_operator_through_allow_untrusted() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(driver.contains(r#""trust": { "allow_untrusted": true }"#));
+    assert!(!driver.contains("\"allow_unsigned\""));
+}
