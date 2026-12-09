@@ -62,6 +62,10 @@ large_futures = "deny"
 [workspace.metadata.busbar]
 test-only-features = ["golden"]
 
+# No `unsafe` in first-party source (the plugin `export!` macro compiles under forbid).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 # busbar-plugin-sdk is the only busbar dependency; no busbar dev-dependency. Taken by git rev; heal re-renders the rev.
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "3e48b10a21676a9bc40f09e44636494895af0568", version = "=1.6.0-rc.2", features = ["json"] }
