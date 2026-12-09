@@ -118,3 +118,19 @@ fn key_ops_decide_fitness_once() {
         }
     }
 }
+
+/// A rotation releases the retired key set: a thread's remembered read never keeps it alive once a new set is
+/// published, so the old keys are freed with the provider's own reference.
+#[test]
+fn a_rotation_releases_the_retired_key_set() {
+    let p = provider("");
+    let before = p.keys().expect("held");
+    // A second read on this thread is served from its remembered entry.
+    assert!(Arc::ptr_eq(&before, &p.keys().expect("held")));
+    p.hold_keys(JwkSet::default());
+    assert_eq!(
+        Arc::strong_count(&before),
+        1,
+        "only this test still holds the retired set"
+    );
+}
