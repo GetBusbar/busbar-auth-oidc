@@ -289,7 +289,7 @@ for the full `identity-providers:` / `auth.chain` config reference.
 
 CI runs `auth-oidc/`'s unit tests (`auth-oidc/src/tests.rs`: the claims rules, the JWKS and
 discovery readers, the settings shapes, the verify path, the login and the refresh, over a scripted
-host with no network I/O) and the kind conformance cases `testing/conformance/cases.toml`, run by `busbar-plugin-conformance --kind auth`
+host with no network I/O) and the kind conformance cases `testing/conformance/cases.toml`, run by `busbar-plugin-conformance --kind auth` (the runner built by busbar-release, `crates/busbar-release-plugin-conformance`)
 against the built image: the generic auth suite plus real RS256 tokens judged against a JWKS the case scripts, and the
 settings conversion. The wipe proofs (`auth-oidc/src/tests/login_json_custody.rs`) run on the sdk's allocation watch.
 
