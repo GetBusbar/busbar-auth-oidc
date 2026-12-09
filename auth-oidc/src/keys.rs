@@ -13,6 +13,7 @@
 //! A failed refresh keeps serving the keys already held. A browser login can fetch keys for its own retry.
 //! Only `open` and core's `refresh` publish the keys used by subsequent requests.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
@@ -209,10 +210,68 @@ pub(crate) fn skip_line(parsed: &Parsed, suppressed: u64) -> String {
     )
 }
 
+/// The next provider id: names one `Provider` for the life of the process, so a thread's remembered entry is never
+/// taken for another provider's, whatever address either lives at.
+static NEXT_PROVIDER: AtomicU64 = AtomicU64::new(1);
+
+/// The counter a provider publishes its key sets behind, and the id its readers remember it by.
+pub(crate) struct KeyEpoch {
+    id: u64,
+    generation: AtomicU64,
+}
+
+impl KeyEpoch {
+    /// A new provider's epoch: a fresh id, generation zero.
+    pub(crate) fn new() -> Self {
+        Self {
+            id: NEXT_PROVIDER.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Announce a publication. Called with the provider's write lock held, after the new set is in place.
+    pub(crate) fn advance(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// The key set: this thread's remembered one when nothing was published since, else what `locked` reads.
+    pub(crate) fn read(&self, locked: impl FnOnce() -> Option<Arc<JwkSet>>) -> Option<Arc<JwkSet>> {
+        /// What one thread last read: the provider, the generation it read under, and the set.
+        struct Seen {
+            id: u64,
+            generation: u64,
+            keys: Option<Arc<JwkSet>>,
+        }
+        thread_local! {
+            static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+        }
+        // Loaded before the locked read: a publication in between only makes the next read look again.
+        let generation = self.generation.load(Ordering::Acquire);
+        SEEN.with(|seen| {
+            let Ok(mut seen) = seen.try_borrow_mut() else {
+                return locked();
+            };
+            if let Some(entry) = seen.as_ref() {
+                if entry.id == self.id && entry.generation == generation {
+                    return entry.keys.clone();
+                }
+            }
+            let keys = locked();
+            *seen = Some(Seen {
+                id: self.id,
+                generation,
+                keys: keys.clone(),
+            });
+            keys
+        })
+    }
+}
+
 /// The issuer's configuration, published documents and shared diagnostics.
 pub(crate) struct Provider {
     cfg: Config,
     published: RwLock<Published>,
+    epoch: KeyEpoch,
     reports: Reports,
     skip_log: SkipLog,
 }
@@ -222,6 +281,7 @@ impl Provider {
         Provider {
             cfg,
             published: RwLock::default(),
+            epoch: KeyEpoch::new(),
             reports: Reports::default(),
             skip_log: SkipLog::default(),
         }
@@ -234,11 +294,13 @@ impl Provider {
 
     /// The key set held, `None` until one has been fetched.
     pub(crate) fn keys(&self) -> Option<Arc<JwkSet>> {
-        self.published
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys
-            .clone()
+        self.epoch.read(|| {
+            self.published
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys
+                .clone()
+        })
     }
 
     /// Install a fixture key set.
@@ -256,6 +318,7 @@ impl Provider {
             .unwrap_or_else(PoisonError::into_inner);
         let old_discovery = discovery.and_then(|found| published.found.replace(found));
         let old_keys = published.keys.replace(keys);
+        self.epoch.advance();
         drop(published);
         // The previous set can own many key allocations. Destroy it after releasing the write lock.
         drop((old_keys, old_discovery));
