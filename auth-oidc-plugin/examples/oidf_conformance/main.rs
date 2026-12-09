@@ -1112,7 +1112,7 @@ fn boot_subject(
             "dir": plugins,
             // Only for the rig-only operator module (examples/oidf_operator.rs); every other pack is the
             // gate's harness-signed pack.
-            "trust": { "allow_unsigned": true },
+            "trust": { "allow_untrusted": true },
             "fetch": fetch_pins,
         },
         "outbound": { "block_private_addresses": false },
