@@ -1546,10 +1546,19 @@ fn report(rows: &[Outcome]) -> Value {
     })
 }
 
+/// The row the gate ran (`CONFORMANCE_SUITE`, the suites.tsv id): `fapi2`, or `oidf-oauth2`, the
+/// registry's label for the same plan and run (the suite has no plain OAuth2 server plan).
+fn row() -> &'static str {
+    match std::env::var("CONFORMANCE_SUITE").as_deref() {
+        Ok("oidf-oauth2") => "oidf-oauth2",
+        _ => "fapi2",
+    }
+}
+
 fn verdict(status: &str, armed: bool, reason: &str) -> Value {
     let subject = std::env::var("BUSBAR_CONFORMANCE_SUBJECT_TEXT").unwrap_or_default();
     json!({
-        "suite": "fapi2",
+        "suite": row(),
         "status": status,
         "armed": armed,
         "standard": STANDARD,
