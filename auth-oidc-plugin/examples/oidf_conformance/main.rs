@@ -1192,11 +1192,27 @@ fn boot_subject(
     let dir = work.join("subject");
     let plugins = dir.join("plugins");
     mkdir(&plugins)?;
+    // The engine and this repository's pack are each held to the sha256 the gate named beside them, before anything
+    // is staged; the pack is checked as copied, the copy being what boots.
     let bin = named("BUSBAR_CONFORMANCE_SUBJECT")?;
+    subject_digest::held_to_named(
+        "BUSBAR_CONFORMANCE_SUBJECT_SHA256",
+        std::env::var("BUSBAR_CONFORMANCE_SUBJECT_SHA256")
+            .ok()
+            .as_deref(),
+        &sha256_file(&bin)?,
+    )?;
     let mut packs: Vec<(String, PathBuf)> = Vec::new();
     let own = plugins.join("busbar-auth-oidc.tar.gz");
     fs::copy(named("BUSBAR_CONFORMANCE_SUBJECT_PLUGIN")?, &own)
         .map_err(|e| format!("this repository's pack: {e}"))?;
+    subject_digest::held_to_named(
+        "BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256",
+        std::env::var("BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256")
+            .ok()
+            .as_deref(),
+        &sha256_file(&own)?,
+    )?;
     packs.push(("busbar-auth-oidc".to_owned(), own));
     for companion in COMPANIONS {
         let var = format!(
