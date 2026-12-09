@@ -145,3 +145,19 @@ fn the_subject_signing_keys_name_the_file_source_explicitly() {
         "the issuer's and core's signing keys"
     );
 }
+
+/// 1.6.0 takes the operator statement from first-party plugins only, and the rig's operator is
+/// unsigned: it states no operator credential and is an ordinary admin provider instead, its
+/// `operator` group bound to `admin_scope: full` under a `max_admin_scope: full` ceiling (which also
+/// gives `keys` in auth.chain an admin able to mint). p100818's subject refused it (BUSBAR-3115).
+#[test]
+fn the_operator_is_an_admin_provider_not_an_operator_credential() {
+    let operator = read("auth-oidc-plugin/examples/oidf_operator.rs");
+    assert!(!operator.contains("Facts::OPERATOR"));
+    assert!(operator.contains(r#"id.group("operator")?;"#));
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(driver.contains(
+        r#""oidf-operator": { "module": "oidf-operator", "settings": {}, "max_admin_scope": "full" },"#
+    ));
+    assert!(driver.contains(r#""oidf-operator": { "operator": { "admin_scope": "full" } }"#));
+}
