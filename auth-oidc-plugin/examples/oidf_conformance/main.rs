@@ -64,6 +64,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+mod subject_digest;
+
 type Res<T> = Result<T, String>;
 
 // ---------------------------------------------------------------------------------------------
