@@ -190,3 +190,15 @@ fn each_client_registers_the_callback_forms_the_suite_sends() {
         r#""redirect_uris": [callback, format!("{callback}?dummy1=lorem&dummy2=ipsum")],"#
     ));
 }
+
+/// p100834: `ensure-signed-client-assertion-with-RS256-fails` was SKIPPED ("requires RSA keys ... the
+/// alg in client configuration is 'ES256'"), and a SKIPPED module is not a pass. Client 1 signs with
+/// an RSA key (PS256, the other FAPI 2.0 algorithm) so the module runs; client 2 keeps ES256, so
+/// both client-authentication algorithms are exercised.
+#[test]
+fn client_one_signs_with_ps256_so_the_rs256_refusal_module_runs() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(driver.contains(r#""alg": "PS256""#));
+    assert!(driver.contains(r#"ClientKey::Rsa(RsaKey::generate(&pki_dir, "client1", &log)?)"#));
+    assert!(driver.contains(r#"ClientKey::Ec(EcKey::generate(&pki_dir, "client2", &log)?)"#));
+}
