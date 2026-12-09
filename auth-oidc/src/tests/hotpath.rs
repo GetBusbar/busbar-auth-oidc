@@ -4,6 +4,35 @@
 //! Guards for the per-request path: the work a verify does that does not depend on the token.
 
 use super::*;
+use crate::keys::KeyEpoch;
+
+const READS: usize = 1000;
+
+/// A steady-state key read takes no lock: the published set is read lock-free once it has been seen.
+#[test]
+fn key_reads_take_no_lock_in_steady_state() {
+    let epoch = KeyEpoch::new();
+    let set = Arc::new(keys());
+    let reads = std::cell::Cell::new(0);
+    for _ in 0..READS {
+        let observed = epoch
+            .read(|| {
+                reads.set(reads.get() + 1);
+                Some(Arc::clone(&set))
+            })
+            .expect("cached set");
+        assert!(Arc::ptr_eq(&observed, &set));
+    }
+    assert_eq!(reads.get(), 1, "the cache must not reread an unchanged set");
+    epoch.advance();
+    assert!(epoch
+        .read(|| {
+            reads.set(reads.get() + 1);
+            None
+        })
+        .is_none());
+    assert_eq!(reads.get(), 2, "publication invalidates the remembered set");
+}
 
 /// A rotation is visible to the very next read, on the publishing thread and on any other, and a set read
 /// before it stays the old set.
