@@ -122,7 +122,9 @@ impl Step {
     /// judged before the step is, so a request that does not frame (`Malformed`) or an L_REDIRECT_URI,
     /// L_STATE_KEY, L_NONCE, L_SCOPE or L_CALLBACK_QUERY that is not UTF-8 is `R_INVALID` whatever the step.
     /// L_STATE is raw bytes and L_CONNECT is present whatever its body; a record read twice keeps the last.
-    /// L_RETURN_TO, L_USERNAME, L_PASSWORD and records a login does not name are not read.
+    /// L_RETURN_TO, L_USERNAME, L_PASSWORD and records a login does not name are not read. L_CHALLENGE and
+    /// L_PRIOR_GRANT (auth revision 2) are inputs of a caller-connection login only (a STYLE_CHALLENGE style), so
+    /// either one, whatever its body, makes the login a caller connection, which BEGIN and COMPLETE refuse.
     ///
     /// # Errors
     /// `R_INVALID` for records that do not frame or are not text, then `R_UNSUPPORTED` for another step.
@@ -149,11 +151,13 @@ impl Step {
                 }
                 LoginRecord::State(body) => state = Some(SecureVec::from(body)),
                 LoginRecord::Malformed => return Err(not_records()),
+                // Auth revision 2: only a caller connection of a STYLE_CHALLENGE style carries these. This plugin
+                // states no such style and serves redirect logins only, so the login is refused as a caller
+                // connection rather than served as if the records were not there.
+                LoginRecord::Challenge(_) | LoginRecord::PriorGrant(_) => connect = true,
                 LoginRecord::ReturnTo(_)
                 | LoginRecord::Username(_)
                 | LoginRecord::Password(_)
-                | LoginRecord::Challenge(_)
-                | LoginRecord::PriorGrant(_)
                 | LoginRecord::Other => {}
             }
         }
