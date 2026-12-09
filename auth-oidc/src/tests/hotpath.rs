@@ -134,3 +134,25 @@ fn a_rotation_releases_the_retired_key_set() {
         "only this test still holds the retired set"
     );
 }
+
+/// A refusal whose words are fixed text states them as borrowed text: no allocation for the reason.
+#[test]
+fn fixed_refusal_words_are_not_allocated() {
+    use std::borrow::Cow;
+    let expired = jwt(
+        HEADER,
+        &format!(r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"u","exp":1}}"#),
+        GOOD_SIG,
+    );
+    let crit = jwt(
+        r#"{"alg":"RS256","kid":"k1","crit":["x"],"x":1}"#,
+        &claims(""),
+        GOOD_SIG,
+    );
+    for token in [expired, crit] {
+        let Verdict::Rejected { why, .. } = judged(&token).unwrap() else {
+            panic!("expected a rejection");
+        };
+        assert!(matches!(why, Cow::Borrowed(_)), "{why}");
+    }
+}
