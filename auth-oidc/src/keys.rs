@@ -236,11 +236,12 @@ impl KeyEpoch {
 
     /// The key set: this thread's remembered one when nothing was published since, else what `locked` reads.
     pub(crate) fn read(&self, locked: impl FnOnce() -> Option<Arc<JwkSet>>) -> Option<Arc<JwkSet>> {
-        /// What one thread last read: the provider, the generation it read under, and the set.
+        /// What one thread last read: the provider, its generation, and a weak view of the set.
+        /// The cache must not keep a retired snapshot alive after publication or provider teardown.
         struct Seen {
             id: u64,
             generation: u64,
-            keys: Option<Arc<JwkSet>>,
+            keys: Option<Weak<JwkSet>>,
         }
         thread_local! {
             static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
@@ -253,14 +254,21 @@ impl KeyEpoch {
             };
             if let Some(entry) = seen.as_ref() {
                 if entry.id == self.id && entry.generation == generation {
-                    return entry.keys.clone();
+                    match &entry.keys {
+                        None => return None,
+                        Some(keys) => {
+                            if let Some(keys) = keys.upgrade() {
+                                return Some(keys);
+                            }
+                        }
+                    }
                 }
             }
             let keys = locked();
             *seen = Some(Seen {
                 id: self.id,
                 generation,
-                keys: keys.clone(),
+                keys: keys.as_ref().map(Arc::downgrade),
             });
             keys
         })
