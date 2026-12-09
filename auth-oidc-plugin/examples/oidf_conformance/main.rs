@@ -278,13 +278,87 @@ fn say(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
+/// The environment a child process is given: these variables as the job has them, and nothing else
+/// (no CI_* variable, no job token). The engine loading the unsigned rig operator additionally gets
+/// only the harness's first-party key ([`boot_subject`]).
+const CHILD_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_NET_OFFLINE",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_INCREMENTAL",
+    "CC",
+    "CXX",
+    "AR",
+];
+
+/// This run's private temporary directory (inside the work dir), the children's `TMPDIR`.
+static CHILD_TMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Every child process is built here: a cleared environment, then [`CHILD_ENV`] and `TMPDIR`.
+fn child(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    for name in CHILD_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    if let Some(tmp) = CHILD_TMP.get() {
+        cmd.env("TMPDIR", tmp);
+    }
+    cmd
+}
+
+/// The run's work dir (keys, the subject's config and its allow_untrusted plugins dir): a NEW
+/// directory under the job's project dir (else beside `out`), created exclusively (an existing path
+/// is refused, never reused) and private to this user (0700). [`main`] removes it at exit.
+fn work_dir(out: &Path) -> Res<PathBuf> {
+    let base = std::env::var_os("CI_PROJECT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| out.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| out.to_path_buf());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let work = base.join(format!(".oidf-work-{}-{nanos}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&work)
+        .map_err(|e| format!("{}: {e}", work.display()))?;
+    let tmp = work.join("tmp");
+    mkdir(&tmp)?;
+    let _ = CHILD_TMP.set(tmp);
+    Ok(work)
+}
+
 // ---------------------------------------------------------------------------------------------
 // DIGESTS AND FETCHES
 // ---------------------------------------------------------------------------------------------
 
 /// The sha256 of `path`, by the runner's `sha256sum`.
 fn sha256_file(path: &Path) -> Res<String> {
-    let text = capture(Command::new("sha256sum").arg(path), "sha256sum")?;
+    let text = capture(child("sha256sum").arg(path), "sha256sum")?;
     let digest = text.split_whitespace().next().unwrap_or("").to_owned();
     if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(digest)
@@ -301,7 +375,7 @@ fn fetch(url: &str, dest: &Path, sha256: &str, bearer: Option<&str>, log: &Path)
     if dest.is_file() && sha256_file(dest)? == sha256 {
         return Ok(());
     }
-    let mut cmd = Command::new("curl");
+    let mut cmd = child("curl");
     cmd.args([
         "-fsSL",
         "--retry",
@@ -329,7 +403,7 @@ fn fetch(url: &str, dest: &Path, sha256: &str, bearer: Option<&str>, log: &Path)
 /// An anonymous pull token for the suite's public image repository.
 fn registry_token() -> Res<String> {
     let text = capture(
-        Command::new("curl").args(["-fsSL", "--max-time", "60", REGISTRY_TOKEN]),
+        child("curl").args(["-fsSL", "--max-time", "60", REGISTRY_TOKEN]),
         "the registry token",
     )?;
     let v: Value =
@@ -414,7 +488,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             mkdir(&root.join(sub))?;
         }
         run(
-            Command::new("tar")
+            child("tar")
                 .arg("-xf")
                 .arg(&jar_blob)
                 .arg("-C")
@@ -423,7 +497,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            Command::new("tar")
+            child("tar")
                 .arg("-xf")
                 .arg(&jdk_blob)
                 .arg("-C")
@@ -432,7 +506,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            Command::new("tar")
+            child("tar")
                 .arg("-xzf")
                 .arg(&mongo_tgz)
                 .arg("-C")
@@ -450,13 +524,13 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
         let src = root.join("src");
         mkdir(&src)?;
         run(
-            Command::new("git").arg("-C").arg(&src).args(["init", "-q"]),
+            child("git").arg("-C").arg(&src).args(["init", "-q"]),
             "git init",
             log,
         )?;
         // A named remote, so the partial clone's promisor fetches the blobs scripts/ needs at checkout.
         run(
-            Command::new("git")
+            child("git")
                 .arg("-C")
                 .arg(&src)
                 .args(["remote", "add", "origin", SUITE_REPO]),
@@ -464,7 +538,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            Command::new("git").arg("-C").arg(&src).args([
+            child("git").arg("-C").arg(&src).args([
                 "fetch",
                 "-q",
                 "--depth",
@@ -477,7 +551,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            Command::new("git")
+            child("git")
                 .arg("-C")
                 .arg(&src)
                 .args(["sparse-checkout", "set", "scripts"]),
@@ -485,7 +559,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            Command::new("git")
+            child("git")
                 .arg("-C")
                 .arg(&src)
                 .args(["checkout", "-q", "FETCH_HEAD"]),
@@ -493,10 +567,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         let head = capture(
-            Command::new("git")
-                .arg("-C")
-                .arg(&src)
-                .args(["rev-parse", "HEAD"]),
+            child("git").arg("-C").arg(&src).args(["rev-parse", "HEAD"]),
             "git rev-parse",
         )?;
         if head.trim() != SUITE_COMMIT {
@@ -519,7 +590,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
         }
         // A wheel is a zip; the pinned Python's own zipfile unpacks it (no pip, no network).
         run(
-            Command::new(&python)
+            child(&python)
                 .args(["-I", "-m", "zipfile", "-e"])
                 .arg(&wheel)
                 .arg(&deps),
@@ -557,7 +628,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
 
 fn openssl(dir: &Path, args: &[&str], log: &Path) -> Res<()> {
     run(
-        Command::new("openssl").args(args).current_dir(dir),
+        child("openssl").args(args).current_dir(dir),
         &format!("openssl {}", args.first().unwrap_or(&"")),
         log,
     )
@@ -711,7 +782,7 @@ impl EcKey {
             log,
         )?;
         let text = capture(
-            Command::new("openssl")
+            child("openssl")
                 .args(["pkey", "-noout", "-text", "-in"])
                 .arg(&pem),
             "openssl pkey -text",
@@ -780,7 +851,7 @@ impl RsaKey {
             log,
         )?;
         let text = capture(
-            Command::new("openssl")
+            child("openssl")
                 .args(["pkey", "-noout", "-text", "-in"])
                 .arg(&pem),
             "openssl pkey -text",
@@ -861,7 +932,7 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
     // CA alone (every party the suite reaches is on loopback under that CA).
     let trust = work.join("java-truststore.p12");
     run(
-        Command::new(i.java_home.join("bin/keytool"))
+        child(i.java_home.join("bin/keytool"))
             .args([
                 "-importcert",
                 "-noprompt",
@@ -880,7 +951,7 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
     let db = work.join("mongodb");
     mkdir(&db)?;
     let mongo_port = free_port()?;
-    let mut mongo_cmd = Command::new(&i.mongod);
+    let mut mongo_cmd = child(&i.mongod);
     mongo_cmd
         .arg("--dbpath")
         .arg(&db)
@@ -899,7 +970,7 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
 
     let port = free_port()?;
     let base = format!("https://localhost:{port}");
-    let mut java = Command::new(i.java_home.join("bin/java"));
+    let mut java = child(i.java_home.join("bin/java"));
     java.env("JAVA_HOME", &i.java_home)
         .env("SPRING_PROFILES_ACTIVE", "dev")
         .arg("-Xmx640m")
@@ -944,7 +1015,7 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
 
 /// The HTTP status of a GET of `url` (verifying against `ca`), or none when nothing answered.
 fn status_of(url: &str, ca: &Path) -> Option<u16> {
-    let out = Command::new("curl")
+    let out = child("curl")
         .args([
             "-s",
             "-o",
@@ -970,7 +1041,7 @@ fn status_of(url: &str, ca: &Path) -> Option<u16> {
 /// The body of a GET of `url` (verifying against `ca`).
 fn body_of(url: &str, ca: &Path) -> Res<String> {
     capture(
-        Command::new("curl")
+        child("curl")
             .args(["-fsS", "--max-time", "15", "--cacert"])
             .arg(ca)
             .arg(url),
@@ -1014,7 +1085,7 @@ fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace.join("target"));
     run(
-        Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        child(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             // A library example (Cargo.toml), built here as the cdylib it is loaded as.
             .args([
                 "rustc",
@@ -1063,7 +1134,7 @@ fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
     let packer = named("BUSBAR_PLUGIN_PACK_BIN")?;
     let pack = plugins.join("busbar-oidf-operator.tar.gz");
     run(
-        Command::new(packer)
+        child(packer)
             .args(["pack", "--native", "--lib"])
             .arg(&lib)
             .args([
@@ -1134,7 +1205,7 @@ fn boot_subject(
     // deployment's signing input (core's at-rest key derives from it).
     let as_der = dir.join("as.key.der");
     run(
-        Command::new("openssl")
+        child("openssl")
             .args(["pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in"])
             .arg(&keys.as_key.pem)
             .arg("-out")
@@ -1152,7 +1223,7 @@ fn boot_subject(
     write(
         &signing_input,
         capture(
-            Command::new("openssl").args(["rand", "-hex", "32"]),
+            child("openssl").args(["rand", "-hex", "32"]),
             "openssl rand",
         )?
         .trim(),
@@ -1166,7 +1237,7 @@ fn boot_subject(
         json!({ "keys": [keys.as_key.public_jwk(AS_KID)] }).to_string(),
     )?;
     let jwks_port = free_port()?;
-    let mut stub = Command::new("openssl");
+    let mut stub = child("openssl");
     stub.args(["s_server", "-quiet", "-WWW", "-accept"])
         .arg(format!("127.0.0.1:{jwks_port}"))
         .arg("-cert")
@@ -1265,7 +1336,7 @@ fn boot_subject(
         &dir.join("providers.yaml"),
         format!("{RESOURCE_MODEL}:\n  protocol: jev\n  base_url: \"https://127.0.0.1:9\"\n"),
     )?;
-    let mut cmd = Command::new(&bin);
+    let mut cmd = child(&bin);
     cmd.arg("-c")
         .arg(&config_path)
         .arg("--providers")
@@ -1377,7 +1448,7 @@ fn run_plan(i: &Instrument, suite: &Suite, config: &Path, export: &Path, log: &P
     mkdir(export)?;
     let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let mut child = Command::new(&i.python)
+    let mut child = child(&i.python)
         .arg(i.scripts.join("run-test-plan.py"))
         .arg("--export-dir")
         .arg(export)
@@ -1482,7 +1553,7 @@ fn exported(i: &Instrument, export: &Path, log: &Path) -> Res<Vec<Value>> {
         let dest = unpacked.join(n.to_string());
         mkdir(&dest)?;
         run(
-            Command::new(&i.python)
+            child(&i.python)
                 .args(["-I", "-m", "zipfile", "-e"])
                 .arg(zip)
                 .arg(&dest),
@@ -1687,8 +1758,14 @@ fn main() -> ExitCode {
         eprintln!("oidf: {e}");
         return ExitCode::FAILURE;
     }
-    let work = std::env::temp_dir().join(format!("busbar-oidf-{}", std::process::id()));
-    let ran = mkdir(&work).and_then(|()| run_all(&out, &work));
+    let work = match work_dir(&out) {
+        Ok(work) => work,
+        Err(e) => {
+            eprintln!("oidf: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ran = run_all(&out, &work);
     let (verdict_doc, pass) = match ran {
         Ok(ran) => {
             let doc = report(&ran.rows);
@@ -1736,6 +1813,8 @@ fn main() -> ExitCode {
         work.join("subject/config.yaml"),
         out.join("subject-config.yaml"),
     );
+    // The keys, the subject config and the allow_untrusted plugins dir go with the run.
+    let _ = fs::remove_dir_all(&work);
     let text = serde_json::to_string_pretty(&verdict_doc).unwrap_or_default();
     let _ = write(&out.join("verdict.json"), &text);
     println!("{text}");
