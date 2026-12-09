@@ -748,6 +748,104 @@ impl EcKey {
     }
 }
 
+/// An RSA-2048 key for PS256 (FAPI 2.0's other client-authentication algorithm): its JWK members.
+struct RsaKey {
+    n: String,
+    e: String,
+    d: String,
+    p: String,
+    q: String,
+    dp: String,
+    dq: String,
+    qi: String,
+}
+
+impl RsaKey {
+    fn generate(dir: &Path, name: &str, log: &Path) -> Res<Self> {
+        let file = format!("{name}.pem");
+        let pem = dir.join(&file);
+        openssl(
+            dir,
+            &[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-pkeyopt",
+                "rsa_keygen_pubexp:65537",
+                "-out",
+                file.as_str(),
+            ],
+            log,
+        )?;
+        let text = capture(
+            Command::new("openssl")
+                .args(["pkey", "-noout", "-text", "-in"])
+                .arg(&pem),
+            "openssl pkey -text",
+        )?;
+        if !text
+            .lines()
+            .any(|l| l.trim().starts_with("publicExponent: 65537"))
+        {
+            return Err(format!("{name}: openssl printed no public exponent 65537"));
+        }
+        // Big-endian unsigned integers, without the sign byte openssl prints before a high bit.
+        let member = |label: &str| -> Res<String> {
+            let bytes = hex_block(&text, label)
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| format!("{name}: openssl printed no {label}"))?;
+            let trimmed: Vec<u8> = bytes.iter().copied().skip_while(|b| *b == 0).collect();
+            Ok(b64url(&trimmed))
+        };
+        Ok(Self {
+            n: member("modulus:")?,
+            e: b64url(&[1, 0, 1]),
+            d: member("privateExponent:")?,
+            p: member("prime1:")?,
+            q: member("prime2:")?,
+            dp: member("exponent1:")?,
+            dq: member("exponent2:")?,
+            qi: member("coefficient:")?,
+        })
+    }
+
+    fn public_jwk(&self, kid: &str) -> Value {
+        json!({ "kty": "RSA", "n": self.n, "e": self.e, "kid": kid, "alg": "PS256", "use": "sig" })
+    }
+
+    fn private_jwk(&self, kid: &str) -> Value {
+        json!({
+            "kty": "RSA", "n": self.n, "e": self.e, "d": self.d, "p": self.p, "q": self.q,
+            "dp": self.dp, "dq": self.dq, "qi": self.qi, "kid": kid, "alg": "PS256", "use": "sig",
+        })
+    }
+}
+
+/// A client's signing key: client 1 signs with PS256 (so the suite runs its RS256-refusal module,
+/// which it skips for an ES256 client), client 2 with ES256.
+enum ClientKey {
+    Rsa(RsaKey),
+    Ec(EcKey),
+}
+
+impl ClientKey {
+    fn public_jwk(&self, kid: &str) -> Value {
+        match self {
+            Self::Rsa(k) => k.public_jwk(kid),
+            Self::Ec(k) => k.public_jwk(kid),
+        }
+    }
+
+    fn private_jwk(&self, kid: &str) -> Value {
+        match self {
+            Self::Rsa(k) => k.private_jwk(kid),
+            Self::Ec(k) => k.private_jwk(kid),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // THE SUITE: MongoDB and the server, on loopback
 // ---------------------------------------------------------------------------------------------
@@ -991,7 +1089,7 @@ fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
 
 struct Keys {
     as_key: EcKey,
-    clients: [EcKey; 2],
+    clients: [ClientKey; 2],
 }
 
 fn client_id(n: usize) -> String {
@@ -1511,8 +1609,8 @@ fn run_all(out: &Path, work: &Path) -> Res<Ran> {
     let keys = Keys {
         as_key: EcKey::generate(&pki_dir, "as", &log)?,
         clients: [
-            EcKey::generate(&pki_dir, "client1", &log)?,
-            EcKey::generate(&pki_dir, "client2", &log)?,
+            ClientKey::Rsa(RsaKey::generate(&pki_dir, "client1", &log)?),
+            ClientKey::Ec(EcKey::generate(&pki_dir, "client2", &log)?),
         ],
     };
     let suite = start_suite(&instrument, work, &pki_dir, &log)?;
