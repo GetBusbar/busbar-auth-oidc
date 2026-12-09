@@ -161,3 +161,32 @@ fn the_operator_is_an_admin_provider_not_an_operator_credential() {
     ));
     assert!(driver.contains(r#""oidf-operator": { "operator": { "admin_scope": "full" } }"#));
 }
+
+/// p100834 ran the plan (26/46 PASSED). Every resource call was refused 403 insufficient_scope: the
+/// token's roles were bound to `{}`, so the decisions listing reached no member. The subject now has
+/// one decisions model (`oidf-resource`, a jev provider the listing never dials) and both token roles
+/// are granted it (`allowed_decisions`, the plane's root term).
+#[test]
+fn the_token_roles_are_granted_the_resource_model() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(driver.contains(r#""models": { RESOURCE_MODEL: { "provider": RESOURCE_MODEL } }"#));
+    assert_eq!(
+        driver
+            .matches(r#"{ SCOPE: { "allowed_decisions": [RESOURCE_MODEL] } }"#)
+            .count(),
+        2,
+        "the issuer's and the oauth-resource provider's scope role"
+    );
+    assert!(driver.contains("protocol: jev"));
+}
+
+/// p100834: client 2's pushed request was refused 400 'redirect_uri does not exactly match a
+/// registered URI': the suite sends client 2's callback with `?dummy1=lorem&dummy2=ipsum`. Each
+/// client registers both forms the suite uses.
+#[test]
+fn each_client_registers_the_callback_forms_the_suite_sends() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(driver.contains(
+        r#""redirect_uris": [callback, format!("{callback}?dummy1=lorem&dummy2=ipsum")],"#
+    ));
+}
