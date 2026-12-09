@@ -12,10 +12,41 @@ dir = "../.."
 [describe]
 absent_items = [0x0180]
 
-# The tokens are real RS256 JWTs signed by a throwaway key whose public half is the JWKS served below; the private
-# key was never kept. Every token's exp is 1_900_000_000 (1_700_000_000 for the expired one) against now_s 1_800_000_000.
+# The tokens are real RS256 JWTs the runner mints for each run ([[jwt]], CASES-FORMAT.md): key k1 is drawn fresh and
+# served as the JWKS below (the jwks placeholder); nothing signed is committed. unknown-kid is signed by k9, which no JWKS serves.
+# Every token's exp is 1_900_000_000 (1_700_000_000 for the expired one) against now_s 1_800_000_000.
 # Subjects are oidc-v2: + base64url(issuer) + : + the subject. The provider's documents are served once per open the
 # suite makes (it opens the plugin more than once).
+
+[[jwt]]
+name = "valid"
+claims = '{"iss":"https://idp.example.com","aud":"api://busbar","sub":"user-1","name":"Ada","groups":["g1","g2"],"exp":1900000000}'
+
+[[jwt]]
+name = "wrong-aud"
+claims = '{"iss":"https://idp.example.com","aud":"api://elsewhere","sub":"u","exp":1900000000}'
+
+[[jwt]]
+name = "expired"
+claims = '{"iss":"https://idp.example.com","aud":"api://busbar","sub":"u","exp":1700000000}'
+
+[[jwt]]
+name = "tampered"
+claims = '{"iss":"https://idp.example.com","aud":"api://busbar","sub":"user-1","name":"Ada","groups":["g1","g2"],"exp":1900000000}'
+tamper = "signature"
+
+[[jwt]]
+name = "unknown-kid"
+key = "k9"
+claims = '{"iss":"https://idp.example.com","aud":"api://busbar","sub":"user-1","name":"Ada","groups":["g1","g2"],"exp":1900000000}'
+
+[[jwt]]
+name = "other-issuer"
+claims = '{"iss":"https://other.example.com","aud":"api://busbar","sub":"u","exp":1900000000}'
+
+[[jwt]]
+name = "roles"
+claims = '{"iss":"https://idp.example.com","aud":["api://busbar","other"],"oid":"oid-9","sub":"s","roles":["admin"],"exp":1900000000}'
 
 [[auth]]
 name = "bearer tokens are judged against the provider's keys"
@@ -23,13 +54,13 @@ settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_
 [auth.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 
 [[auth.cases]]
@@ -37,7 +68,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InVzZXItMSIsIm5hbWUiOiJBZGEiLCJncm91cHMiOlsiZzEiLCJnMiJdLCJleHAiOjE5MDAwMDAwMDB9.XwRfzEYieuorMrw0JIFna7NjbFmULsZk6WbpN4oMCAIBLnZTts92VnuokenqdlFGILHZDp-8Y_r3mLNP2ODujfkKR-4hvUTiHCyb9-vGC9bECe98tsUAGp8RwariehZvgg_DJI3rYEzoPTGsjGW0nE4QKUy8gROXcJDniin2RACf_OGPx7CLDUWtWMW6f9xPPKfVNUXYK4Wpn5hzSLVCNgA04VzM6EkhNoFQYBT9c0n3CuSBaY39koP6AqWpogqveIbA7ZGFKj37W2pusuWWZk_renT56yDgIeEO3kcvtCA8Z4HP0m4XZl4QmuGOcLCjpGUD2k-f6GwIqjj6IOODMQ"]]
+headers = [["authorization", "Bearer {jwt:valid}"]]
 expect = { subject = "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1" }
 
 [[auth.cases]]
@@ -45,7 +76,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2Vsc2V3aGVyZSIsInN1YiI6InUiLCJleHAiOjE5MDAwMDAwMDB9.ctpwLCMhZEYbgPYmscN2Npo9L4BdueAflwI16OrLnbSc-zS51URPitiKHlVBkjrC0Z89Nz4RKw_ZPNikkiDOa0yNVNWufHYiSg2qLe3ZIftPW_SQHH4qI-SsMyjFxOJwnVmAH3Vn2zC-Znleo9ysNgM4iZ3AEIYUvYbzTS3fK_o4LMDDgL1YykIoOwps71nY7LiB-8Hjga2LUC6rUGNIgEB-D9SvQuJW22DpCn_c5Tq5MLa3kuZNsSCP_s2Bl9sxwwAeBf1iW0Tf9L00hBHZg9aasV-JIPgUnv7arMhOMYk69-I4gclj53FDqGzMAFjXvf-89UgQqhRVIUhUIcLkkA"]]
+headers = [["authorization", "Bearer {jwt:wrong-aud}"]]
 expect = { rejected = "BAD_CREDENTIAL" }
 
 [[auth.cases]]
@@ -53,7 +84,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InUiLCJleHAiOjE3MDAwMDAwMDB9.d06_gQMcjZctH0COOFKxEL9QNYBPB24EuaT8ZMZFYaiu-K_Wg9HJpVoQzBYNFL-fOCZgq0JslTGR6RyrTm-1LxAkSDcFMRYZCZAJFoqWzTH2fNm4xdQnZj-FP4NtC2NWRbkUO9UUDOK-NyuaLroq-HtxOHgav3nW0MkBgjlALyzvfQsQ-JsAhDYF5_hJ13spPuse1qXjqqMcK0cQ6Xc_asS3vmqXGd0fRwPBWoHkPHdDtCTzFQPhZ2SomqeoDeWGL8ViI2PeaJE37vyz3Kdy8ww71ZgyR43laxS3XIsbUyswgaMEyZ4-_LUyp9ZvFdC6MPkzPkIgpwdZcAv9n0oJZw"]]
+headers = [["authorization", "Bearer {jwt:expired}"]]
 expect = { rejected = "EXPIRED" }
 
 [[auth.cases]]
@@ -61,7 +92,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InVzZXItMSIsIm5hbWUiOiJBZGEiLCJncm91cHMiOlsiZzEiLCJnMiJdLCJleHAiOjE5MDAwMDAwMDB9.WveTkrbKOJnjvNdRxc1YF7-b48CQpUsFO86iiKHsU9nGFqgK1ysUF1zo6Rg7njqDjnt1YfawyqUCpTZXRMMrc83cJpCNOosDQ8O1y6zCi36PKHfckyVk76SLOROXD8vHQIy_qx3E10kpTHhXQnHU8wV4t9BaarY8bRSt-1Rg14G2rNTALJN_kavjN8V3PHTt2lvynhAixNLMjgbDETef4XwXCBoMQPUeyDGNDypVEA88o3hZg7MOJakQ8FyhpsD5lubk8_Gp5aBub7Jc3SRCvBwyU1Xjdpc6xLZSJ1Ol1wdlQpDpGjX0Oub86VCHCunUKmMnyiMumP3vuLsVo1TvzA"]]
+headers = [["authorization", "Bearer {jwt:tampered}"]]
 expect = { rejected = "BAD_CREDENTIAL" }
 
 [[auth.cases]]
@@ -69,7 +100,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ims5In0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InVzZXItMSIsIm5hbWUiOiJBZGEiLCJncm91cHMiOlsiZzEiLCJnMiJdLCJleHAiOjE5MDAwMDAwMDB9.rURHjQqOD-RTp6G7O5kNfms0JTMcb59st2E9mOmulEpEp3iygDllGOHZhecitWNOhDycAYOejQq6robyF69rwsOU144EgCZFNMb6m9UCvYa0gxrFXfxQ5zfuiOZHdSVxB1_Gcfx0o5kKS-VG8vAfJNu7Dqo5M90eUuIRDzhegYZlRnMeWpPRAjv2zE1AukKRAJe5a1Z3jdFQkY4R2meUdI4sGtHVnkOOV2A_KbwwOT3c-xZibeuaTlM1dz0OBrV6YbjZbbwPv3oF28ZXeP1MWAlxcpsQ_-T9C9wYEUsRR1STvHMi4M-z_kU_mCON-6JUN-Akrp3gOocCBm51qr2xXQ"]]
+headers = [["authorization", "Bearer {jwt:unknown-kid}"]]
 expect = "keys-stale"
 
 [[auth.cases]]
@@ -77,7 +108,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL290aGVyLmV4YW1wbGUuY29tIiwiYXVkIjoiYXBpOi8vYnVzYmFyIiwic3ViIjoidSIsImV4cCI6MTkwMDAwMDAwMH0.D2iK5M2VSYwUkBsHKj0nO9EQRYVcwLkWbscz222mNVbTPw78XtuW_Wr9dYL4udu4_o2qYE6TmJZIc6Vd1GmztM_vcw3eBWwLkczf3cBKMKhVnjMz9ABJSZ9RfwBT8yNQsZUglfNT9O5iIahJabmHTzc_uX3wxycjpjDrOMu7_YQffDIL-S2TuZeZY1QVEKKAroUBjsykNR5VnjaHC0thRgfphSk1hJAs5faLiASc7hwiZRgre_uV2tmDRDg9uFZyjhN3vOGNd8UZCD0Bm9kQOGeh9jwtriMYHAlEdtQzd6yW-p5qmT-c9CKoAl2smmJqNDBNsqWng-EGWKIYkBN1mA"]]
+headers = [["authorization", "Bearer {jwt:other-issuer}"]]
 expect = "not-mine"
 
 [[auth.cases]]
@@ -109,7 +140,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InVzZXItMSIsIm5hbWUiOiJBZGEiLCJncm91cHMiOlsiZzEiLCJnMiJdLCJleHAiOjE5MDAwMDAwMDB9.XwRfzEYieuorMrw0JIFna7NjbFmULsZk6WbpN4oMCAIBLnZTts92VnuokenqdlFGILHZDp-8Y_r3mLNP2ODujfkKR-4hvUTiHCyb9-vGC9bECe98tsUAGp8RwariehZvgg_DJI3rYEzoPTGsjGW0nE4QKUy8gROXcJDniin2RACf_OGPx7CLDUWtWMW6f9xPPKfVNUXYK4Wpn5hzSLVCNgA04VzM6EkhNoFQYBT9c0n3CuSBaY39koP6AqWpogqveIbA7ZGFKj37W2pusuWWZk_renT56yDgIeEO3kcvtCA8Z4HP0m4XZl4QmuGOcLCjpGUD2k-f6GwIqjj6IOODMQ"], ["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL290aGVyLmV4YW1wbGUuY29tIiwiYXVkIjoiYXBpOi8vYnVzYmFyIiwic3ViIjoidSIsImV4cCI6MTkwMDAwMDAwMH0.D2iK5M2VSYwUkBsHKj0nO9EQRYVcwLkWbscz222mNVbTPw78XtuW_Wr9dYL4udu4_o2qYE6TmJZIc6Vd1GmztM_vcw3eBWwLkczf3cBKMKhVnjMz9ABJSZ9RfwBT8yNQsZUglfNT9O5iIahJabmHTzc_uX3wxycjpjDrOMu7_YQffDIL-S2TuZeZY1QVEKKAroUBjsykNR5VnjaHC0thRgfphSk1hJAs5faLiASc7hwiZRgre_uV2tmDRDg9uFZyjhN3vOGNd8UZCD0Bm9kQOGeh9jwtriMYHAlEdtQzd6yW-p5qmT-c9CKoAl2smmJqNDBNsqWng-EGWKIYkBN1mA"]]
+headers = [["authorization", "Bearer {jwt:valid}"], ["authorization", "Bearer {jwt:other-issuer}"]]
 expect = { rejected = "BAD_CREDENTIAL" }
 
 [[auth.cases]]
@@ -117,7 +148,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6ImFwaTovL2J1c2JhciIsInN1YiI6InVzZXItMSIsIm5hbWUiOiJBZGEiLCJncm91cHMiOlsiZzEiLCJnMiJdLCJleHAiOjE5MDAwMDAwMDB9.XwRfzEYieuorMrw0JIFna7NjbFmULsZk6WbpN4oMCAIBLnZTts92VnuokenqdlFGILHZDp-8Y_r3mLNP2ODujfkKR-4hvUTiHCyb9-vGC9bECe98tsUAGp8RwariehZvgg_DJI3rYEzoPTGsjGW0nE4QKUy8gROXcJDniin2RACf_OGPx7CLDUWtWMW6f9xPPKfVNUXYK4Wpn5hzSLVCNgA04VzM6EkhNoFQYBT9c0n3CuSBaY39koP6AqWpogqveIbA7ZGFKj37W2pusuWWZk_renT56yDgIeEO3kcvtCA8Z4HP0m4XZl4QmuGOcLCjpGUD2k-f6GwIqjj6IOODMQ"], ["authorization", "Bearer"]]
+headers = [["authorization", "Bearer {jwt:valid}"], ["authorization", "Bearer"]]
 expect = { subject = "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1" }
 
 [[auth]]
@@ -126,13 +157,13 @@ settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_
 [auth.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 
 [[auth.cases]]
@@ -140,7 +171,7 @@ authority = "gateway.example"
 peer = "203.0.113.9:4000"
 path = "/x"
 now_s = 1800000000
-headers = [["authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsImF1ZCI6WyJhcGk6Ly9idXNiYXIiLCJvdGhlciJdLCJvaWQiOiJvaWQtOSIsInN1YiI6InMiLCJyb2xlcyI6WyJhZG1pbiJdLCJleHAiOjE5MDAwMDAwMDB9.b-0Mrujep5U1pb7pXrwnITE0mBb3ZLKf4tKwKNw1S3mkRBuQFE8MDainmTS-OMxGbsUYhxtg212kzTBmyivu2MyqafC5ZOmKKaln1X6AXnCB8q7dubA9k3rwNLgleFvOr2kyztUuRJqniQlT1epva2eDQb5Prv4FIQ31uUd9DbSe8hIgEqbX6ABrygxUnxwnAqFJyoHNyv7n0iwryzfTSRYtAau_CEPoTLy9mYM0pF2N5XMamBAZMso_vuHSKHLDbAhjHnbJLZtx0sol7HYZaeWILcURGyspmajon64upav6mj4hOW3KNkSZdTqWUbTrZt22eKnkp8RfJPp4qzwfRw"]]
+headers = [["authorization", "Bearer {jwt:roles}"]]
 expect = { subject = "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:oid-9" }
 
 # The retired jwks_min_refetch_secs (core's auth.unknown_key_refresh_s rate-limits the refetch now) is dropped on open.
@@ -151,13 +182,13 @@ expect = { settled = { config = '{"issuer":"https://idp.example.com","audience":
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 
 [[migrate]]
@@ -167,13 +198,13 @@ expect = { settled = {} }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 
 [[migrate]]
@@ -183,13 +214,13 @@ expect = { refused = "R_CONFIG" }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 [[migrate]]
 name = "refused: no audience"
@@ -198,13 +229,13 @@ expect = { refused = "R_CONFIG" }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 [[migrate]]
 name = "refused: a blank issuer"
@@ -213,13 +244,13 @@ expect = { refused = "R_CONFIG" }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 [[migrate]]
 name = "refused: a non-numeric ttl"
@@ -228,13 +259,13 @@ expect = { refused = "R_CONFIG" }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 [[migrate]]
 name = "refused: an unknown key"
@@ -243,13 +274,13 @@ expect = { refused = "R_CONFIG" }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 [[migrate]]
 name = "refused: an array bag"
@@ -258,13 +289,13 @@ expect = { refused = "R_CONFIG" }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 [[migrate]]
 name = "refused: a null bag"
@@ -273,13 +304,13 @@ expect = { refused = "R_CONFIG" }
 [migrate.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 # ---- open: settings the plugin accepts and refuses ----
 
@@ -291,13 +322,13 @@ expect = "ok"
 [open.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 
 [[open]]
@@ -340,13 +371,13 @@ port = { cred_headers = ["authorization"] }
 [open.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 
 # ---- cancelling a pending token exchange wipes the credential form (was cancelling_a_pending_exchange_releases_the_borrowed_form) ----
@@ -359,13 +390,13 @@ secrets = [{ pointer = "/client_secret", value = "{canary}" }]
 park = { method = "POST", url = "https://idp.example.com/token" }
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
-  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"v72sK3W5cn0JMv7fC9zkYnpJqUC8x3ENI31MaTkPXlXR7GLY7Tj6x-uHap1CPFOGNzHL1UUJNBTE7p2ubi-L0Ot8Tut_3o6KxCFppXFdua8bz8GK85y9LsJB9BCw7ZRDN_1IJTEzxVGy4HunOFmuuguXUhzVzb1DfICcMsxVwLWaqxD11OTwvQHc3OeqBTGoh6oL8Xf-5-8iPHsU8N_vAnSqUAi7WtUiU_y8Py-hVmu3U7gHtXaBtJCS3dV3qaCWnXHrLpEydp4eZkfEHU-_FBJmlXot_Oi-E-rRcztQECcCvvhGNloZv1sAneBuhN-RxGcXlYAUcMUMbhrT_nXpPw","e":"AQAB"}]}' },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
 ]
 
 [[login.steps]]
