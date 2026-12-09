@@ -1208,7 +1208,7 @@ fn boot_subject(
         "admin_listen_insecure_transport": { "accept": ["plaintext"], "reason": "OIDF conformance rig: loopback admin plane" },
         "public_url": issuer,
         "store": { "module": "sqlite", "settings": { "db_path": dir.join("store.db") } },
-        "providers": { RESOURCE_MODEL: { "protocol": "jev", "base_url": "https://127.0.0.1:9" } },
+        "providers": { RESOURCE_MODEL: { "protocol": "jev", "base_url": "https://127.0.0.1:9", "api_key": "none" } },
         "plugins": {
             "enabled": true,
             "dir": plugins,
