@@ -1192,9 +1192,10 @@ fn boot_subject(
     let dir = work.join("subject");
     let plugins = dir.join("plugins");
     mkdir(&plugins)?;
-    // The engine and this repository's pack are each held to the sha256 the gate named beside them, before anything
-    // is staged; the pack is checked as copied, the copy being what boots.
-    let bin = named("BUSBAR_CONFORMANCE_SUBJECT")?;
+    // The engine and this repository's pack are each copied into the stage, then held to the sha256 the gate named
+    // beside them, and only the copies boot: what was hashed is what runs.
+    let bin = dir.join("busbar");
+    fs::copy(named("BUSBAR_CONFORMANCE_SUBJECT")?, &bin).map_err(|e| format!("the engine: {e}"))?;
     subject_digest::held_to_named(
         "BUSBAR_CONFORMANCE_SUBJECT_SHA256",
         std::env::var("BUSBAR_CONFORMANCE_SUBJECT_SHA256")
