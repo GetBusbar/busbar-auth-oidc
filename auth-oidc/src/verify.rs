@@ -36,13 +36,13 @@ pub(crate) enum Verdict {
         /// The auth refusal.
         code: Deny,
         /// Why, for a log line (never a token).
-        why: String,
+        why: Cow<'static, str>,
     },
     /// The token names a key the held key set does not.
     KeysStale,
 }
 
-fn rejected(why: impl Into<String>) -> Verdict {
+fn rejected(why: impl Into<Cow<'static, str>>) -> Verdict {
     Verdict::Rejected {
         code: Deny::BadCredential,
         why: why.into(),
@@ -136,7 +136,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         Ok(identity) => Ok(Verdict::Identity(identity)),
         Err(Rejection::Expired) => Ok(Verdict::Rejected {
             code: Deny::Expired,
-            why: String::from("the token has expired"),
+            why: Cow::Borrowed("the token has expired"),
         }),
         Err(other) => Ok(rejected(format!(
             "the token's claims do not validate: {}",

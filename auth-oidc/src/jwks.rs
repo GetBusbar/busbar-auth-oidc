@@ -17,9 +17,22 @@ use crate::jwt::{Why, ALG_ES256, ALG_RS256};
 /// it, so they cannot drift. A JWK of any other `kty` (`OKP`, `AKP`, ...) is skipped at parse time.
 pub(crate) const VERIFIABLE: [(&str, &str); 2] = [("RSA", ALG_RS256), ("EC", ALG_ES256)];
 
+const _: () = assert!(VERIFIABLE.len() == 2);
+
+/// The [`VERIFIABLE`] slot of `alg`, `None` when no admitted key shape verifies it.
+fn slot_for(alg: &str) -> Option<usize> {
+    if alg == VERIFIABLE[0].1 {
+        Some(0)
+    } else if alg == VERIFIABLE[1].1 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 /// The `kty` that verifies `alg`, `None` when no admitted key shape does.
 pub(crate) fn kty_for(alg: &str) -> Option<&'static str> {
-    VERIFIABLE.iter().find(|(_, a)| *a == alg).map(|(k, _)| *k)
+    slot_for(alg).map(|slot| VERIFIABLE[slot].0)
 }
 
 /// Whether `alg` is one this plugin can verify.
@@ -67,8 +80,8 @@ pub(crate) struct Jwk {
     pub key_use: Option<String>,
     /// The one algorithm the key is for (RFC 7517 §4.4), when it names one.
     pub alg: Option<String>,
-    /// The operations the key is for (RFC 7517 §4.3): when present it must name `verify`.
-    pub key_ops: Option<Vec<String>>,
+    /// Whether key_ops permits verification, decided once when the key is parsed.
+    pub verifies: bool,
     /// The decoded material.
     pub material: Material,
 }
@@ -84,11 +97,7 @@ impl Jwk {
         if self.alg.as_deref().is_some_and(|a| a != alg) {
             return Some(Why::KeyAlg);
         }
-        if self
-            .key_ops
-            .as_ref()
-            .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
-        {
+        if !self.verifies {
             return Some(Why::KeyOps);
         }
         if kty_for(alg) != Some(self.kty.as_str()) {
@@ -210,10 +219,7 @@ impl JwkSet {
             .flatten()
             .map(|&index| &self.keys[index]);
         let lone = match kid {
-            None => VERIFIABLE
-                .iter()
-                .position(|(_, a)| *a == alg)
-                .and_then(|slot| self.lone[slot]),
+            None => slot_for(alg).and_then(|slot| self.lone[slot]),
             Some(_) => None,
         };
         named.chain(lone.map(|index| &self.keys[index]))
@@ -270,14 +276,15 @@ fn jwk(entry: &Value) -> Option<Jwk> {
             Some(ops)
         }
     };
+    let verifies = key_ops
+        .as_ref()
+        .is_none_or(|ops| ops.iter().any(|op| op == "verify"));
     let mut material = material(entry, &kty, crv.as_deref());
     // The host's RS256 verifier accepts 2048–8192-bit moduli.
     if let Material::Rsa { n, .. } = &material {
         let signing = key_use.as_deref() != Some("enc")
             && alg.as_deref().is_none_or(|name| name == ALG_RS256)
-            && key_ops
-                .as_ref()
-                .is_none_or(|ops| ops.iter().any(|op| op == "verify"));
+            && verifies;
         let bits = n.len() * 8 - n[0].leading_zeros() as usize;
         if signing && !(2048..=8192).contains(&bits) {
             material = Material::Unusable("the RSA modulus is outside the host's RS256 size range");
@@ -289,7 +296,7 @@ fn jwk(entry: &Value) -> Option<Jwk> {
         crv,
         key_use,
         alg,
-        key_ops,
+        verifies,
         material,
     })
 }
