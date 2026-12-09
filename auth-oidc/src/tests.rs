@@ -2735,6 +2735,8 @@ fn overlapping_cold_discoveries_keep_and_return_the_installed_endpoints() {
 
 mod custody;
 
+mod rc1_promises;
+
 mod claims_json_contract;
 mod credential_json_contract;
 
