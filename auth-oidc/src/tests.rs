@@ -3034,7 +3034,7 @@ fn ec_key_set(kid: &str, crv: &str, coordinate: &[u8]) -> JwkSet {
 
 fn rejection_why(verdict: Result<Verdict, Fail>) -> String {
     match verdict.expect("a verdict") {
-        Verdict::Rejected { why, .. } => why,
+        Verdict::Rejected { why, .. } => why.to_string(),
         other => panic!("expected a rejection, got {other:?}"),
     }
 }
