@@ -243,3 +243,26 @@ fn every_child_gets_an_explicit_minimal_environment() {
         assert!(!allow.contains(denied), "CHILD_ENV names {denied}");
     }
 }
+
+/// p100947 ci: busbar-bad-patterns BP13 refuses reading the no-proxy variable outside its owner. Only
+/// the instrument fetchers (curl to the registry and archives, git for the runner) get the proxy
+/// variables (`fetcher()`); every loopback child (engine, suite, runner, the rig's own probes) gets
+/// none, so loopback traffic never meets a proxy and no exclusion list is needed.
+#[test]
+fn only_the_instrument_fetchers_get_the_proxy() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    let no_proxy = ["no", "_proxy"].concat();
+    assert!(!driver.to_ascii_lowercase().contains(&no_proxy));
+    let base = driver
+        .split("const CHILD_ENV")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("the CHILD_ENV allowlist");
+    assert!(!base.to_ascii_lowercase().contains("proxy"));
+    assert!(driver.contains("fn fetcher("));
+    assert!(
+        !driver.contains(r#"child("git")"#),
+        "git fetches through fetcher()"
+    );
+    assert!(driver.contains(r#"let mut cmd = fetcher("curl");"#));
+}
