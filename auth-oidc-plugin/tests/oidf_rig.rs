@@ -178,8 +178,9 @@ fn the_token_roles_are_granted_the_resource_model() {
         "the issuer's and the oauth-resource provider's scope role"
     );
     // p100862: a provider in providers.yaml is not a config provider (BUSBAR-3128, "none configured").
+    // p100874: a provider needs api_key; `none` is the secret reference for no key (never dialled).
     assert!(driver.contains(
-        r#""providers": { RESOURCE_MODEL: { "protocol": "jev", "base_url": "https://127.0.0.1:9" } },"#
+        r#""providers": { RESOURCE_MODEL: { "protocol": "jev", "base_url": "https://127.0.0.1:9", "api_key": "none" } },"#
     ));
 }
 
