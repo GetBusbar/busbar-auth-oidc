@@ -124,6 +124,10 @@ const PLAN_BUDGET: Duration = Duration::from_secs(3 * 3600);
 /// answered by the plane with no upstream.
 const RESOURCE_PATH: &str = "/busbar/decisions/v1/models";
 const RESOURCE_ROUTE: &str = "5";
+/// The one decisions model the token roles are granted, so the listing (the resource) reaches a
+/// member: core answers a caller whose grant reaches none 403 insufficient_scope. Its provider is a
+/// jev entry the listing never dials.
+const RESOURCE_MODEL: &str = "oidf-resource";
 /// The other plugins the subject loads (`testing/conformance/plugins`, each harness-signed by the gate):
 /// the `file` secret source, the SQLite store, the HTTP transport (core links none of them) and the
 /// plane whose route is the protected resource.
@@ -1093,7 +1097,7 @@ fn boot_subject(
         .map(|(n, k)| {
             json!({
                 "client_id": client_id(n),
-                "redirect_uris": [callback],
+                "redirect_uris": [callback, format!("{callback}?dummy1=lorem&dummy2=ipsum")],
                 "jwks": { "keys": [k.public_jwk(&client_id(n))] },
             })
         })
@@ -1128,14 +1132,15 @@ fn boot_subject(
         // issuer's origin (CC-53: core issues only for a plane route's audience).
         "decisions": {
             "routes": { RESOURCE_ROUTE: { "audience": issuer } },
+            "models": { RESOURCE_MODEL: { "provider": RESOURCE_MODEL } },
         },
         "auth": {
             "chain": ["keys", "oauth-resource"],
             "admin_auth": ["oidf-operator"],
             "signing_key": { "module": "file", "settings": { "path": signing_input } },
             "role_bindings": {
-                "issuer": { SCOPE: {} },
-                "oauth-resource": { SCOPE: {} },
+                "issuer": { SCOPE: { "allowed_decisions": [RESOURCE_MODEL] } },
+                "oauth-resource": { SCOPE: { "allowed_decisions": [RESOURCE_MODEL] } },
                 "oidf-operator": { "operator": { "admin_scope": "full" } },
             },
         },
@@ -1158,7 +1163,10 @@ fn boot_subject(
         &config_path,
         serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n",
     )?;
-    write(&dir.join("providers.yaml"), "{}\n")?;
+    write(
+        &dir.join("providers.yaml"),
+        format!("{RESOURCE_MODEL}:\n  protocol: jev\n  base_url: \"https://127.0.0.1:9\"\n"),
+    )?;
     let mut cmd = Command::new(&bin);
     cmd.arg("-c")
         .arg(&config_path)
