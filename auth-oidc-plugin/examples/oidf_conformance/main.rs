@@ -1635,6 +1635,92 @@ fn why(doc: &Value) -> String {
     seen.join(" / ")
 }
 
+/// OWNER RULING (MAIN, 9 Dec 2026: "if it matches spec it's a pass"), for this ONE module: client 2
+/// presents a request_uri pushed by client 1. RFC 9126 s4 / RFC 6749 s4.1.2.1 let the server refuse
+/// it with an error page and no redirect; the suite then records REVIEW (its browser captured the
+/// page). [`spec_refusal`] checks the captured response mechanically and only then is the module a
+/// PASS. Every other REVIEW stays a fail.
+const SPEC_REFUSAL_MODULE: &str =
+    "fapi2-security-profile-final-par-attempt-to-use-request_uri-for-different-client";
+
+/// [`SPEC_REFUSAL_MODULE`]: its REVIEW is the spec's refusal, from the suite's own log alone: the only non-success
+/// condition is the suite's `ExpectInvalidRequestUriErrorPage` REVIEW; the browser's request to the
+/// authorization endpoint as client 2 with a request_uri was answered HTTP 400, `text/html`, naming
+/// `invalid_request_uri`, carrying no `location` header (when the log records headers); the browser
+/// completed on that same authorization URL (no redirect followed); and the suite's callback was
+/// never reached after it. `Err` names the first check that fails.
+fn spec_refusal(doc: &Value) -> Result<String, String> {
+    let results: &[Value] = doc
+        .get("results")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    let field = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    for e in results {
+        let r = field(e, "result");
+        let src = field(e, "src");
+        match r.as_str() {
+            "REVIEW" if src == "ExpectInvalidRequestUriErrorPage" => {}
+            "FAILURE" | "WARNING" | "REVIEW" | "SKIPPED" | "INTERRUPTED" => {
+                return Err(format!("{r} {src} besides the refusal"));
+            }
+            _ => {}
+        }
+    }
+    let client2 = format!("client_id={}", client_id(1));
+    let (at, request) = results
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, e)| {
+            field(e, "src") == "WebRunner"
+                && field(e, "http") == "request"
+                && field(e, "request_uri").contains("/authorize?")
+                && field(e, "request_uri").contains(&client2)
+                && field(e, "request_uri").contains("request_uri=")
+        })
+        .ok_or("no browser request to the authorization endpoint as client 2")?;
+    let url = field(request, "request_uri");
+    let when = request.get("time").and_then(Value::as_u64).unwrap_or(0);
+    let response = results[at + 1..]
+        .iter()
+        .find(|e| field(e, "src") == "WebRunner" && field(e, "http") == "response")
+        .ok_or("no browser response to that request")?;
+    if response.get("response_status_code").and_then(Value::as_u64) != Some(400) {
+        return Err("the refusal is not HTTP 400".into());
+    }
+    if !field(response, "response_content_type").starts_with("text/html") {
+        return Err("the refusal is not an HTML error page".into());
+    }
+    if !field(response, "response_content").contains("<code>invalid_request_uri</code>") {
+        return Err("the error page does not name invalid_request_uri".into());
+    }
+    let located = response
+        .get("response_headers")
+        .and_then(Value::as_object)
+        .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("location")));
+    if located {
+        return Err("the refusal carries a location header".into());
+    }
+    let stayed = results[at + 1..].iter().any(|e| {
+        field(e, "src") == "WebRunner"
+            && field(e, "browser") == "complete"
+            && field(e, "url") == url
+            && e.get("response_status_code").and_then(Value::as_u64) == Some(400)
+    });
+    if !stayed {
+        return Err("the browser did not complete on the authorization URL".into());
+    }
+    let called_back = results.iter().any(|e| {
+        e.get("time").and_then(Value::as_u64).unwrap_or(0) >= when
+            && field(e, "msg").starts_with("Incoming HTTP request to ")
+            && field(e, "msg").contains("/callback")
+    });
+    if called_back {
+        return Err("the suite's callback was reached after the refusal".into());
+    }
+    Ok("REVIEW judged PASS by owner ruling 9 Dec (spec refusal: HTTP 400 text/html invalid_request_uri, no location, no redirect, no callback)".into())
+}
+
 fn judge(planned: &[String], mut docs: Vec<Value>) -> Vec<Outcome> {
     let mut rows = Vec::new();
     for module in planned {
@@ -1657,11 +1743,23 @@ fn judge(planned: &[String], mut docs: Vec<Value>) -> Vec<Outcome> {
                 .unwrap_or("")
                 .to_owned()
         };
+        let (status, mut result) = (text("/testInfo/status"), text("/testInfo/result"));
+        let mut reason = why(&doc);
+        if module == SPEC_REFUSAL_MODULE && status == "FINISHED" && result == "REVIEW" {
+            match spec_refusal(&doc) {
+                Ok(judged) => {
+                    say(&format!("module {module}: {judged}"));
+                    result = "PASSED".to_owned();
+                    reason = judged;
+                }
+                Err(not) => reason = format!("{reason} / not the spec's refusal: {not}"),
+            }
+        }
         rows.push(Outcome {
             module: module.clone(),
-            status: text("/testInfo/status"),
-            result: text("/testInfo/result"),
-            why: why(&doc),
+            status,
+            result,
+            why: reason,
         });
     }
     rows
