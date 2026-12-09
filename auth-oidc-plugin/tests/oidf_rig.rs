@@ -104,3 +104,19 @@ fn the_oidf_oauth2_row_is_the_same_run_under_its_own_id() {
         "the verdict does not hardcode the fapi2 row"
     );
 }
+
+/// The packer admits `--alias oidf-operator` only when the operator's native header lists it once in
+/// its former_names (plugin-loader pack_native); p100745 refused the pack without it.
+#[test]
+fn the_operator_header_names_the_alias_the_rig_packs_it_under() {
+    let operator = read("auth-oidc-plugin/examples/oidf_operator.rs");
+    assert!(
+        operator.contains(r#"former_names: "oidf-operator""#),
+        "the operator's typed_plugin! names former_names: \"oidf-operator\""
+    );
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(driver.contains(
+        r#""--alias",
+                "oidf-operator","#
+    ));
+}
