@@ -1133,7 +1133,11 @@ fn boot_subject(
             "chain": ["keys", "oauth-resource"],
             "admin_auth": ["oidf-operator"],
             "signing_key": { "module": "file", "settings": { "path": signing_input } },
-            "role_bindings": { "issuer": { SCOPE: {} }, "oauth-resource": { SCOPE: {} } },
+            "role_bindings": {
+                "issuer": { SCOPE: {} },
+                "oauth-resource": { SCOPE: {} },
+                "oidf-operator": { "operator": { "admin_scope": "full" } },
+            },
         },
         "identity-providers": {
             "oauth-resource": {
@@ -1146,7 +1150,7 @@ fn boot_subject(
                     "role_claim": "scope",
                 },
             },
-            "oidf-operator": { "module": "oidf-operator", "settings": {} },
+            "oidf-operator": { "module": "oidf-operator", "settings": {}, "max_admin_scope": "full" },
         },
     });
     let config_path = dir.join("config.yaml");

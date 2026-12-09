@@ -60,7 +60,7 @@ fn loopback(peer: &str) -> bool {
 
 impl Auth for OidfOperator {
     const METHODS: Methods = Methods::VERIFY;
-    const FACTS: Facts = Facts::OPERATOR;
+    const FACTS: Facts = Facts::NONE;
 
     fn verify<'w>(
         &self,
@@ -72,6 +72,7 @@ impl Auth for OidfOperator {
             return Err(Deny::NotMine.into());
         }
         let mut id = v.allow(OPERATOR)?;
+        id.group("operator")?;
         id.cache_s(0)?;
         Ok(id.done())
     }
