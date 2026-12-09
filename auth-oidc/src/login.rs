@@ -152,6 +152,8 @@ impl Step {
                 LoginRecord::ReturnTo(_)
                 | LoginRecord::Username(_)
                 | LoginRecord::Password(_)
+                | LoginRecord::Challenge(_)
+                | LoginRecord::PriorGrant(_)
                 | LoginRecord::Other => {}
             }
         }

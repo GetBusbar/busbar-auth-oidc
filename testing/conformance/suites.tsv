@@ -2,4 +2,8 @@
 # suite's FAPI 2.0 Security Profile Final OP plan, which tests the engine's OAuth 2.0 / FAPI 2.0 authorization server
 # via auth-oidc (the token verifier on the protected resource), against the subject the conformance gate names
 # (BUSBAR_CONFORMANCE_SUBJECT + sha256: engine-green's core with this repository's candidate pack; never a debug build).
-fapi2	bash testing/conformance/oidf-fapi2.sh
+# The Rust driver is auth-oidc-plugin/examples/oidf_conformance (the port of busbar's deleted oidf.py rig).
+# oidf-oauth2 is the registry's label for the same plan (the suite has no plain OAuth2 server plan); the site's auth-oidc
+# source and the signoff's oauth-record-oidf read it, so it runs under its own id beside fapi2.
+oidf-oauth2	cargo run --locked -p busbar-auth-oidc-plugin --example oidf_conformance
+fapi2	cargo run --locked -p busbar-auth-oidc-plugin --example oidf_conformance

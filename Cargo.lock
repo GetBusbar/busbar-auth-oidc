@@ -108,6 +108,7 @@ dependencies = [
  "base64",
  "busbar-auth-oidc",
  "busbar-plugin-sdk",
+ "serde_json",
 ]
 
 [[package]]
