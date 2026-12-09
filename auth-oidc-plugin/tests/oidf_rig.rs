@@ -179,9 +179,10 @@ fn the_token_roles_are_granted_the_resource_model() {
     );
     // p100862: a provider in providers.yaml is not a config provider (BUSBAR-3128, "none configured").
     // p100874: a provider needs api_key; `none` is the secret reference for no key (never dialled).
-    assert!(driver.contains(
-        r#""providers": { RESOURCE_MODEL: { "protocol": "jev", "base_url": "https://127.0.0.1:9", "api_key": "none" } },"#
-    ));
+    // p100883: the catalog entry (protocol, base_url) is providers.yaml's; config.yaml carries only the
+    // deployment (its api_key) and must name a catalog entry (BUSBAR-3128).
+    assert!(driver.contains(r#"protocol: jev\n  base_url: \"https://127.0.0.1:9\""#));
+    assert!(driver.contains(r#""providers": { RESOURCE_MODEL: { "api_key": "none" } },"#));
 }
 
 /// p100834: client 2's pushed request was refused 400 'redirect_uri does not exactly match a
