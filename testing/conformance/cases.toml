@@ -48,6 +48,27 @@ claims = '{"iss":"https://other.example.com","aud":"api://busbar","sub":"u","exp
 name = "roles"
 claims = '{"iss":"https://idp.example.com","aud":["api://busbar","other"],"oid":"oid-9","sub":"s","roles":["admin"],"exp":1900000000}'
 
+# The ID tokens the login cases' token endpoint answers.
+[[jwt]]
+name = "login"
+claims = '{"iss":"https://idp.example.com","aud":"api://busbar","sub":"login-user","iat":0,"exp":4102444800,"nonce":"nonce-1"}'
+
+[[jwt]]
+name = "login-nonce"
+claims = '{"iss":"https://idp.example.com","aud":"api://busbar","sub":"login-user","iat":0,"exp":4102444800,"nonce":"wrong"}'
+
+[[jwt]]
+name = "login-issuer"
+claims = '{"iss":"https://other.example.com","aud":"api://busbar","sub":"login-user","iat":0,"exp":4102444800,"nonce":"nonce-1"}'
+
+[[jwt]]
+name = "login-audience"
+claims = '{"iss":"https://idp.example.com","aud":"other-client","sub":"login-user","iat":0,"exp":4102444800,"nonce":"nonce-1"}'
+
+[[jwt]]
+name = "login-expired"
+claims = '{"iss":"https://idp.example.com","aud":"api://busbar","sub":"login-user","iat":0,"exp":1,"nonce":"nonce-1"}'
+
 [[auth]]
 name = "bearer tokens are judged against the provider's keys"
 settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys"}'
@@ -406,3 +427,173 @@ expect = { redirect = { present = ["state"], absent = ["client_secret"] } }
 [[login.steps]]
 complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
 expect = "cancelled"
+
+# OURS: loaded-image browser login coverage using the existing login case runner.
+# The ID tokens are minted for each run like the bearers above. Login reads the host clock, so a live one ends 2100-01-01.
+
+[[login]]
+name = "authorization code completes with S256 and issuer qualified identity"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+pkce = true
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+  { method = "POST", url = "https://idp.example.com/token", status = 200, body = "{\"id_token\":\"{jwt:login}\"}" },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { subject = "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:login-user" }
+
+[[login]]
+name = "ID token nonce mismatch is a security refusal"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+pkce = true
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+  { method = "POST", url = "https://idp.example.com/token", status = 200, body = "{\"id_token\":\"{jwt:login-nonce}\"}" },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { refused = 259 }
+
+[[login]]
+name = "ID token issuer mismatch is a security refusal"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+pkce = true
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+  { method = "POST", url = "https://idp.example.com/token", status = 200, body = "{\"id_token\":\"{jwt:login-issuer}\"}" },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { refused = 259 }
+
+[[login]]
+name = "ID token audience mismatch is refused"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+pkce = true
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+  { method = "POST", url = "https://idp.example.com/token", status = 200, body = "{\"id_token\":\"{jwt:login-audience}\"}" },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { refused = "R_DENIED" }
+
+[[login]]
+name = "expired ID token is refused"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+pkce = true
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+  { method = "POST", url = "https://idp.example.com/token", status = 200, body = "{\"id_token\":\"{jwt:login-expired}\"}" },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { refused = "R_DENIED" }
+
+[[login]]
+name = "token endpoint invalid grant declines login"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+pkce = true
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+  { method = "POST", url = "https://idp.example.com/token", status = 400, body = "{\"error\":\"invalid_grant\"}" },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { refused = "R_DENIED" }
+
+[[login]]
+name = "token endpoint outage retains retry facts"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+pkce = true
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+  { method = "POST", url = "https://idp.example.com/token", status = 503, headers = [["retry-after","120"]], body = "{\"error\":\"temporarily_unavailable\"}" },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "code=abc&state=k1", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { failed = "F_UPSTREAM", retry_after_s = 120, backend_status = 503 }
+
+[[login]]
+name = "callback access denied declines without a token exchange"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=access_denied", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { refused = "R_DENIED" }
+
+[[login]]
+name = "callback server error is an outage"
+settings = "{\"issuer\":\"https://idp.example.com\",\"audience\":\"api://busbar\",\"jwks_url\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"
+[login.needs]
+fetch = [
+  { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}" },
+  { method = "GET", url = "https://idp.example.com/keys", status = 200, body = '{jwks:k1}' },
+]
+
+[[login.steps]]
+begin = { redirect_uri = "https://busbar.example/cb", state_key = "k1", nonce = "nonce-1" }
+expect = { redirect = { prefix = "https://idp.example.com/authorize", query = [["response_type", "code"], ["client_id", "api://busbar"], ["state", "k1"], ["nonce", "nonce-1"], ["code_challenge_method", "S256"]], present = ["code_challenge"], absent = ["client_secret"] } }
+
+[[login.steps]]
+complete = { callback_query = "error=server_error", redirect_uri = "https://busbar.example/cb", nonce = "nonce-1" }
+expect = { failed = "F_UPSTREAM" }
