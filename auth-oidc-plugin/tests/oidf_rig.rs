@@ -177,7 +177,10 @@ fn the_token_roles_are_granted_the_resource_model() {
         2,
         "the issuer's and the oauth-resource provider's scope role"
     );
-    assert!(driver.contains("protocol: jev"));
+    // p100862: a provider in providers.yaml is not a config provider (BUSBAR-3128, "none configured").
+    assert!(driver.contains(
+        r#""providers": { RESOURCE_MODEL: { "protocol": "jev", "base_url": "https://127.0.0.1:9" } },"#
+    ));
 }
 
 /// p100834: client 2's pushed request was refused 400 'redirect_uri does not exactly match a
