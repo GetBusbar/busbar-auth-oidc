@@ -1675,7 +1675,9 @@ fn spec_refusal(doc: &Value) -> Result<String, String> {
             field(e, "src") == "WebRunner"
                 && field(e, "http") == "request"
                 && field(e, "request_uri").contains("/authorize?")
-                && field(e, "request_uri").contains(&client2)
+                && field(e, "request_uri")
+                    .split(['?', '&'])
+                    .any(|param| param == client2)
                 && field(e, "request_uri").contains("request_uri=")
         })
         .ok_or("no browser request to the authorization endpoint as client 2")?;
@@ -1749,7 +1751,7 @@ fn judge(planned: &[String], mut docs: Vec<Value>) -> Vec<Outcome> {
             match spec_refusal(&doc) {
                 Ok(judged) => {
                     say(&format!("module {module}: {judged}"));
-                    result = "PASSED".to_owned();
+                    "PASSED".clone_into(&mut result);
                     reason = judged;
                 }
                 Err(not) => reason = format!("{reason} / not the spec's refusal: {not}"),
