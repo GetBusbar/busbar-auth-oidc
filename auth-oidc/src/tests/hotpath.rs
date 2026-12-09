@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Guards for the per-request path: the work a verify does that does not depend on the token.
+
+use super::*;
+
+/// A rotation is visible to the very next read, on the publishing thread and on any other, and a set read
+/// before it stays the old set.
+#[test]
+fn key_rotation_is_visible_at_once() {
+    let p = Arc::new(provider(""));
+    let before = p.keys().expect("held");
+    assert!(Arc::ptr_eq(&before, &p.keys().expect("held")));
+    p.hold_keys(JwkSet::default());
+    let after = p.keys().expect("held");
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(after.keys.is_empty());
+    assert_eq!(before.keys.len(), 1);
+    let other = Arc::clone(&p);
+    let seen = std::thread::spawn(move || {
+        let first = other.keys().expect("held");
+        other.hold_keys(keys());
+        let second = other.keys().expect("held");
+        (first.keys.len(), second.keys.len())
+    })
+    .join()
+    .expect("thread");
+    assert_eq!(seen, (0, 1));
+    assert_eq!(p.keys().expect("held").keys.len(), 1);
+}
+
+/// Two providers on one thread never see each other's keys.
+#[test]
+fn key_reads_do_not_cross_providers() {
+    let a = provider("");
+    let b = Provider::new(settings(""));
+    b.hold_keys(JwkSet::default());
+    for _ in 0..3 {
+        assert_eq!(a.keys().expect("held").keys.len(), 1);
+        assert_eq!(b.keys().expect("held").keys.len(), 0);
+    }
+}
+
+/// Key selection: every key sharing a `kid`, in document order; a kidless token gets the one usable key of its
+/// algorithm; an unknown kid or algorithm gets none.
+#[test]
+fn key_selection_is_unchanged() {
+    let doc = r#"{"keys":[
+        {"kty":"RSA","kid":"dup","n":"$modulus","e":"AQAB"},
+        {"kty":"RSA","kid":"other","n":"$modulus","e":"AQAB"},
+        {"kty":"RSA","kid":"dup","n":"$modulus","e":"AQAB"}]}"#;
+    let set = parse_fixture_keys(doc).expect("parses").set;
+    let dup: Vec<_> = set.select(Some("dup"), "RS256").collect();
+    assert_eq!(dup.len(), 2);
+    assert!(std::ptr::eq(dup[0], &set.keys[0]) && std::ptr::eq(dup[1], &set.keys[2]));
+    assert_eq!(set.select(Some("nope"), "RS256").count(), 0);
+    assert_eq!(
+        set.select(None, "RS256").count(),
+        0,
+        "three usable keys: none is lone"
+    );
+    let single =
+        parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"a","n":"$modulus","e":"AQAB"}]}"#)
+            .expect("parses")
+            .set;
+    assert_eq!(single.select(None, "RS256").count(), 1);
+    assert_eq!(single.select(None, "ES256").count(), 0);
+    assert_eq!(single.select(None, "PS256").count(), 0);
+}
+/// `key_ops` is read once at parse: a key that names `verify` (or none) verifies, one that does not is refused.
+#[test]
+fn key_ops_decide_fitness_once() {
+    for (ops, fit) in [
+        ("", true),
+        (r#","key_ops":null"#, true),
+        (r#","key_ops":["verify"]"#, true),
+        (r#","key_ops":["sign","verify"]"#, true),
+        (r#","key_ops":["sign"]"#, false),
+        (r#","key_ops":[]"#, false),
+    ] {
+        let doc =
+            format!(r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"{ops}}}]}}"#);
+        let set = parse_fixture_keys(&doc).expect("parses").set;
+        let verdict = set.keys[0].unfit("RS256");
+        assert_eq!(verdict.is_none(), fit, "{ops}");
+        if !fit {
+            assert_eq!(verdict, Some(Why::KeyOps), "{ops}");
+        }
+    }
+}

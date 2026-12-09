@@ -3396,3 +3396,5 @@ fn nothing_is_stated_when_discovery_named_no_authorization_endpoint() {
     block_on(unreached.warm(&host)).expect("a configured key URL survives an unreachable provider");
     assert!(stated_authorization(&unreached).is_empty());
 }
+
+mod hotpath;
