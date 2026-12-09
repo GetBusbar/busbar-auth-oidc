@@ -287,12 +287,6 @@ const CHILD_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
     "TZ",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "CARGO_HOME",
@@ -306,6 +300,10 @@ const CHILD_ENV: &[&str] = &[
     "CXX",
     "AR",
 ];
+
+/// The proxy variables, given only to the instrument fetchers ([`fetcher`]): every other child talks to
+/// loopback alone and gets none, so loopback traffic never meets a proxy.
+const PROXY_ENV: &[&str] = &["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"];
 
 /// This run's private temporary directory (inside the work dir), the children's `TMPDIR`.
 static CHILD_TMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -321,6 +319,18 @@ fn child(program: impl AsRef<std::ffi::OsStr>) -> Command {
     }
     if let Some(tmp) = CHILD_TMP.get() {
         cmd.env("TMPDIR", tmp);
+    }
+    cmd
+}
+
+/// A [`child`] that fetches the instrument from outside (the registry, the archives, the runner's git):
+/// it also gets [`PROXY_ENV`].
+fn fetcher(program: &str) -> Command {
+    let mut cmd = child(program);
+    for name in PROXY_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
     }
     cmd
 }
@@ -375,7 +385,7 @@ fn fetch(url: &str, dest: &Path, sha256: &str, bearer: Option<&str>, log: &Path)
     if dest.is_file() && sha256_file(dest)? == sha256 {
         return Ok(());
     }
-    let mut cmd = child("curl");
+    let mut cmd = fetcher("curl");
     cmd.args([
         "-fsSL",
         "--retry",
@@ -403,7 +413,7 @@ fn fetch(url: &str, dest: &Path, sha256: &str, bearer: Option<&str>, log: &Path)
 /// An anonymous pull token for the suite's public image repository.
 fn registry_token() -> Res<String> {
     let text = capture(
-        child("curl").args(["-fsSL", "--max-time", "60", REGISTRY_TOKEN]),
+        fetcher("curl").args(["-fsSL", "--max-time", "60", REGISTRY_TOKEN]),
         "the registry token",
     )?;
     let v: Value =
@@ -524,13 +534,13 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
         let src = root.join("src");
         mkdir(&src)?;
         run(
-            child("git").arg("-C").arg(&src).args(["init", "-q"]),
+            fetcher("git").arg("-C").arg(&src).args(["init", "-q"]),
             "git init",
             log,
         )?;
         // A named remote, so the partial clone's promisor fetches the blobs scripts/ needs at checkout.
         run(
-            child("git")
+            fetcher("git")
                 .arg("-C")
                 .arg(&src)
                 .args(["remote", "add", "origin", SUITE_REPO]),
@@ -538,7 +548,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            child("git").arg("-C").arg(&src).args([
+            fetcher("git").arg("-C").arg(&src).args([
                 "fetch",
                 "-q",
                 "--depth",
@@ -551,7 +561,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            child("git")
+            fetcher("git")
                 .arg("-C")
                 .arg(&src)
                 .args(["sparse-checkout", "set", "scripts"]),
@@ -559,7 +569,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         run(
-            child("git")
+            fetcher("git")
                 .arg("-C")
                 .arg(&src)
                 .args(["checkout", "-q", "FETCH_HEAD"]),
@@ -567,7 +577,10 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             log,
         )?;
         let head = capture(
-            child("git").arg("-C").arg(&src).args(["rev-parse", "HEAD"]),
+            fetcher("git")
+                .arg("-C")
+                .arg(&src)
+                .args(["rev-parse", "HEAD"]),
             "git rev-parse",
         )?;
         if head.trim() != SUITE_COMMIT {
