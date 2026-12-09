@@ -129,3 +129,19 @@ fn the_subject_config_admits_the_unsigned_operator_through_allow_untrusted() {
     assert!(driver.contains(r#""trust": { "allow_untrusted": true }"#));
     assert!(!driver.contains("\"allow_unsigned\""));
 }
+
+/// engine-green retired the built-in `{file: …}` secret-reference sugar (busbar-contract secret_ref:
+/// "shorthand requires an admitted source declaration"): a signing key names its source as
+/// `{module: "file", settings: {path: …}}`. p100799's subject exited BUSBAR-3129 on `issuer`.
+#[test]
+fn the_subject_signing_keys_name_the_file_source_explicitly() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(!driver.contains(r#""signing_key": { "file""#));
+    assert_eq!(
+        driver
+            .matches(r#""signing_key": { "module": "file", "settings": { "path""#)
+            .count(),
+        2,
+        "the issuer's and core's signing keys"
+    );
+}
