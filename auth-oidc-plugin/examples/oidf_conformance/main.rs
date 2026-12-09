@@ -1208,7 +1208,7 @@ fn boot_subject(
         "admin_listen_insecure_transport": { "accept": ["plaintext"], "reason": "OIDF conformance rig: loopback admin plane" },
         "public_url": issuer,
         "store": { "module": "sqlite", "settings": { "db_path": dir.join("store.db") } },
-        "providers": { RESOURCE_MODEL: { "protocol": "jev", "base_url": "https://127.0.0.1:9", "api_key": "none" } },
+        "providers": { RESOURCE_MODEL: { "api_key": "none" } },
         "plugins": {
             "enabled": true,
             "dir": plugins,
@@ -1261,7 +1261,10 @@ fn boot_subject(
         &config_path,
         serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n",
     )?;
-    write(&dir.join("providers.yaml"), "{}\n")?;
+    write(
+        &dir.join("providers.yaml"),
+        format!("{RESOURCE_MODEL}:\n  protocol: jev\n  base_url: \"https://127.0.0.1:9\"\n"),
+    )?;
     let mut cmd = Command::new(&bin);
     cmd.arg("-c")
         .arg(&config_path)
