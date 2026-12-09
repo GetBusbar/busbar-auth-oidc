@@ -25,3 +25,24 @@ fn conformance_requests_use_runtime_bearers() {
     }
     assert!(count > 0, "the OIDC suite must send signed requests");
 }
+
+/// No signed token and no provider key is committed, in a header or in a provider's answer: the runner mints every
+/// token and serves every key set for the run.
+#[test]
+fn no_signed_token_or_key_is_committed_in_the_cases() {
+    let cases = include_str!("../../testing/conformance/cases.toml");
+    // The base64url of `{"`, how every JOSE header starts.
+    let jose = concat!("ey", "J");
+    for (at, line) in cases.lines().enumerate() {
+        assert!(
+            !line.contains(jose),
+            "cases.toml:{}: a committed signed token; state it as a [[jwt]] row",
+            at + 1
+        );
+        assert!(
+            !line.contains(r#"\"kty\""#),
+            "cases.toml:{}: a committed key set; serve the run's own",
+            at + 1
+        );
+    }
+}
