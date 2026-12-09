@@ -76,3 +76,31 @@ fn the_operator_module_is_rig_only() {
         );
     }
 }
+
+/// The site's auth-oidc source declares the rows `oidf-oauth2` and `fapi2` (marketing
+/// `ci/conformance-sources.json`), and the signoff reads `oidf-oauth2` from this record: both rows
+/// run the same plan through the same driver, and each verdict names its own row.
+#[test]
+fn the_oidf_oauth2_row_is_the_same_run_under_its_own_id() {
+    let suites = read("testing/conformance/suites.tsv");
+    let rows: Vec<&str> = suites
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "oidf-oauth2\tcargo run --locked -p busbar-auth-oidc-plugin --example oidf_conformance",
+            "fapi2\tcargo run --locked -p busbar-auth-oidc-plugin --example oidf_conformance",
+        ]
+    );
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(
+        driver.contains("CONFORMANCE_SUITE"),
+        "the verdict names the row the gate ran (CONFORMANCE_SUITE)"
+    );
+    assert!(
+        !driver.contains("\"suite\": \"fapi2\""),
+        "the verdict does not hardcode the fapi2 row"
+    );
+}
