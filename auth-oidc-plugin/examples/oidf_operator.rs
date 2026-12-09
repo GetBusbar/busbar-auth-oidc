@@ -77,5 +77,5 @@ impl Auth for OidfOperator {
     }
 }
 
-busbar_plugin_sdk::typed_plugin!(Auth, OidfOperator, name: "busbar-oidf-operator");
+busbar_plugin_sdk::typed_plugin!(Auth, OidfOperator, former_names: "oidf-operator", name: "busbar-oidf-operator");
 busbar_plugin_sdk::export!(PLUGIN);
