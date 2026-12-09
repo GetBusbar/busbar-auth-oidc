@@ -303,3 +303,12 @@ fn only_the_different_client_refusal_review_is_judged_against_the_spec() {
     }
     assert!(!driver.contains("signoff"), "no hand-signed page hash");
 }
+
+/// L2 nit (27bbe7e2): client 2's request is matched by its exact `client_id` query parameter, so a
+/// future `oidf-client-20` cannot match.
+#[test]
+fn the_refusal_request_matches_client_two_exactly() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    assert!(driver.contains(".split(['?', '&'])"));
+    assert!(driver.contains(".any(|param| param == client2)"));
+}
