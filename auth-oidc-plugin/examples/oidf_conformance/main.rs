@@ -1119,7 +1119,7 @@ fn boot_subject(
         "issuer": {
             "default_grant": [SCOPE],
             "fapi2": true,
-            "signing_key": { "file": as_b64 },
+            "signing_key": { "module": "file", "settings": { "path": as_b64 } },
             "key_id": AS_KID,
             "clients": clients,
         },
@@ -1132,7 +1132,7 @@ fn boot_subject(
         "auth": {
             "chain": ["keys", "oauth-resource"],
             "admin_auth": ["oidf-operator"],
-            "signing_key": { "file": signing_input },
+            "signing_key": { "module": "file", "settings": { "path": signing_input } },
             "role_bindings": { "issuer": { SCOPE: {} }, "oauth-resource": { SCOPE: {} } },
         },
         "identity-providers": {
