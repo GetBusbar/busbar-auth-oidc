@@ -112,7 +112,8 @@ impl Oidc {
     /// An instance over `settled`'s settings, holding no key yet.
     fn over(settled: migrate::Settled) -> Self {
         let cfg = settled.config;
-        let verifier = Verifier::new(&cfg.issuer, &cfg.audience, cfg.role_claim());
+        let verifier = Verifier::new(&cfg.issuer, &cfg.audience, cfg.role_claim())
+            .with_subject_claim(cfg.subject_claim());
         Oidc {
             provider: Provider::new(cfg),
             verifier,

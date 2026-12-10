@@ -129,17 +129,18 @@ The browser-login settings (`client_id`, `client_secret`, `scopes`, `authorizati
 | `audience` | yes | — | The audience a bearer's `aud` claim must contain (busbar's registered client/resource identifier at the IdP); other audiences beside it are allowed (RFC 9068). A blank value is refused at load. |
 | `jwks_url` | no | discovered from `issuer` | The IdP's JWKS endpoint (an http(s) URL; whether plaintext may be dialed is the host's destination guard's). When omitted, resolved at `open` via OIDC discovery (`<issuer>/.well-known/openid-configuration`); a discovery failure refuses the boot. |
 | `role_claim` | no | `groups` | The claim mapped onto the resulting identity's groups; set `roles` to use Entra app-roles instead. |
+| `subject_claim` | no | `sub` | The one immutable claim pinned for this issuer's Busbar principal: `sub` (default, standard OIDC) or `oid` (Microsoft Entra ID). Only the pinned claim is read so `oid` and `sub` never share one principal namespace; tokens missing it are refused instead of falling back. |
 | `jwks_ttl_secs` | no | `3600` | How long the key set is held before `refresh` runs again (stated to core as `F_NEXT_REFRESH_S`). A key the set does not name is refreshed at once whatever this says. |
 | `ca_cert_pem` | no | — | The issuer's own root CA, bound by core as a trust anchor (`{"$trust": n}`) and lent to every request the plugin sends. It pins the issuer: core trusts that CA alone for those requests, never the public roots or the other policy roots beside it. |
 | `client_id` | no | `audience` | The OAuth `client_id` presented on the browser-login authorize URL and token exchange. The login's `id_token` must list this as its sole audience in `aud` and match it in `azp` when that claim is present. |
 | `client_secret` | no | — | A SECRET REFERENCE bound by core (`{"$secret": n}`, from the provider's `client_secret` setting), never the secret itself: the plugin reads it through the SECRET Need at the one login step that sends it (the token exchange's form body) and wipes it after. Absent for a public client. |
-| `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. Each entry must be one scope token as defined by RFC 6749 §3.3. Entra ID needs `profile` here: it puts `oid` in an id_token only then, and its `sub` is pairwise per application, so without it login identities would not match bearer identities (`oid`). |
+| `scopes` | no | `[]` | Extra OAuth scopes requested at browser login, on top of the always-sent `openid`. Each entry must be one scope token as defined by RFC 6749 §3.3. Entra ID with `subject_claim: oid` needs `profile` here: it puts `oid` in an id_token only then, and tokens missing the pinned claim are rejected rather than falling back to pairwise `sub`. |
 | `authorization_endpoint` | no | discovered from `issuer` | The IdP authorize endpoint for browser login. When omitted, the plugin looks for it in the discovery document starting at `open`. Browser login requires an authorization endpoint and a host-provided nonce. |
 | `token_endpoint` | no | discovered from `issuer` | The IdP token endpoint for the browser-login code exchange. Discovered like `authorization_endpoint` when omitted. |
 
 Browser login requires a numeric `iat` and a nonblank ASCII `sub` of at most 255 characters.
 It accepts fractional `iat` values without an age limit and requires a valid `sub` even when
-identity mapping prefers a nonblank `oid`. It declines ID tokens that list any other audience
+`subject_claim: oid` pins identity mapping to `oid`. It declines ID tokens that list any other audience
 even when `azp` matches the configured `client_id`. An audience array may repeat the client ID.
 [OpenID Connect Core §2](https://openid.net/specs/openid-connect-core-1_0.html#IDToken),
 [§3.1.3.7](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation)
@@ -265,6 +266,7 @@ identity-providers:
       issuer: "https://login.microsoftonline.com/<tenant-id>/v2.0"
       audience: "<client-id>"
       role_claim: groups
+      subject_claim: oid     # Entra ID: pin tenant-wide `oid` instead of pairwise `sub`
       scopes: [profile]      # Entra puts `oid` in an id_token only with `profile` (see `scopes`)
     # max_admin_scope:       # per-provider admin ceiling; OMITTED = the most restrictive
                              # (read-only). Never widen an external IdP to `full` casually.
@@ -307,6 +309,6 @@ Licensed **Apache-2.0** ([LICENSE](LICENSE)). Contributions welcome — see
 
 ### Issuer-qualified principal identity
 
-Verified identities use `oidc-v2:<base64url-no-padding(issuer)>:<oid-or-sub>`. The exact verified issuer is encoded; the existing immutable `oid`-before-`sub` selection and original subject bytes are preserved. Encoding only the issuer keeps URL separators out of self-serve subject paths while preserving existing invalid-subject refusals. Key rotation, token renewal, display-name changes and provider aliases do not change this identity.
+Verified identities use `oidc-v2:<base64url-no-padding(issuer)>:<pinned-subject-claim-value>`. The exact verified issuer is encoded, and each issuer pins a single immutable claim via `subject_claim` (`sub` by default, or `oid` for Microsoft Entra ID) with no fallback between `oid` and `sub`, so the two claims never collide inside one issuer namespace. `/subject_claim` is declared in `x-busbar-principal-domain-fields`, so changing it on an existing provider requires an explicit principal transition. Encoding only the issuer keeps URL separators out of self-serve subject paths while preserving existing invalid-subject refusals. Key rotation, token renewal, display-name changes and provider aliases do not change this identity.
 
 This replaces the former `oidc:<oid-or-sub>` identity. Every OIDC actor changes, including actor-scoped idempotency/recovery records, synthetic governance keys and quota buckets, self-key bindings and personal groups, and privacy caller references. Historical audit/usage records retain their original identities. Before rollout, reconcile state only where the original issuer is known; ambiguous historical identities must not be automatically merged or aliased. Existing self-issued keys and their limits/revocations need explicit operator reconciliation so a newly named identity does not silently reset personal quota or bypass a prior revocation. Coordinate replacement of linked and dropped verifier instances and prior verdict caches. No fallback to the old actor namespace is provided.

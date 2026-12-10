@@ -5,7 +5,8 @@
   "x-busbar-principal-domain-fields": [
     { "pointer": "/issuer", "required": true },
     { "pointer": "/audience", "required": true },
-    { "pointer": "/client_id", "required": false }
+    { "pointer": "/client_id", "required": false },
+    { "pointer": "/subject_claim", "required": false }
   ],
   "description": "The bound instance settings, parsed by the plugin. ca_cert_pem and client_secret are the references core binds (an operator CA as a trust anchor, the browser login's client secret as a secret): the plugin reads their position, never their value. Every URL is an http(s) URL; whether it may be dialed in plaintext is the host's destination guard's. jwks_min_refetch_secs is the 1.5.5 setting `open` drops (core rate-limits the refetch of an unknown key).",
   "type": "object",
@@ -39,6 +40,15 @@
       ],
       "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
       "default": "groups"
+    },
+    "subject_claim": {
+      "enum": [
+        "sub",
+        "oid",
+        null
+      ],
+      "default": "sub",
+      "description": "Immutable claim pinned for this issuer's Busbar principal: 'sub' (default, standard OIDC) or 'oid' (Microsoft Entra ID). Only the pinned claim is read; tokens missing it are rejected instead of falling back."
     },
     "jwks_min_refetch_secs": {
       "type": ["integer", "null"],

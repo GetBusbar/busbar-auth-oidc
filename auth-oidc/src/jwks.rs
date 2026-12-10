@@ -168,11 +168,12 @@ impl JwkSet {
                 return Err("the public key set contains private or symmetric key material");
             }
             if let Some(kty) = entry.get("kty").and_then(|k| k.as_str()) {
-                if !kty.is_empty() && kty != "oct" && !supports_kty(kty) {
-                    unsupported += 1;
-                    if skipped.len() < SKIPPED_SAMPLE {
-                        let kid = entry.get("kid").and_then(|k| k.as_str()).map(str::to_owned);
-                        skipped.push((kid, kty.to_owned()));
+                if !supports_kty(kty) {
+                    if let Some(kid) = unsupported_public_jwk(entry, kty) {
+                        unsupported += 1;
+                        if skipped.len() < SKIPPED_SAMPLE {
+                            skipped.push((kid, kty.to_owned()));
+                        }
                     }
                     continue;
                 }
@@ -251,6 +252,64 @@ fn contains_private_key(entry: &Value) -> bool {
     private.iter().any(|&name| entry.get(name).is_some())
 }
 
+/// Validate an unsupported public JWK entry (RFC 8037 §2 `OKP`, RFC 9881 `AKP`) before it may be
+/// counted as a legitimate rollover or authorize withdrawal of active signing keys. Returns
+/// `Some(kid)` when structurally well-formed, or `None` when malformed.
+fn unsupported_public_jwk(entry: &Value, kty: &str) -> Option<Option<String>> {
+    if !unique_names(entry.as_object()?) {
+        return None;
+    }
+    let kid = text(entry, "kid").ok()?;
+    let _ = text(entry, "use").ok()?;
+    let alg = text(entry, "alg").ok()?;
+    let _ = parse_key_ops(entry).ok()?;
+    match kty {
+        "OKP" => {
+            let crv = text(entry, "crv").ok()?.filter(|curve| !curve.is_empty())?;
+            let x = base64url_field(entry, "x", "an OKP key has no x parameter").ok()?;
+            let size = match crv.as_str() {
+                "Ed25519" | "X25519" => Some(32),
+                "X448" => Some(56),
+                "Ed448" => Some(57),
+                _ => None,
+            };
+            if x.is_empty() || size.is_some_and(|size| x.len() != size) {
+                return None;
+            }
+            Some(kid)
+        }
+        "AKP" => {
+            if alg.as_deref().is_none_or(str::is_empty) {
+                return None;
+            }
+            let public = base64url_field(entry, "pub", "an AKP key has no pub parameter").ok()?;
+            (!public.is_empty()).then_some(kid)
+        }
+        _ => None,
+    }
+}
+
+/// Parse `key_ops` (RFC 7517 §4.3): absent or `null` is `Ok(None)`, an array of unique strings is
+/// `Ok(Some(ops))`, any other shape is `Err(())`.
+fn parse_key_ops(entry: &Value) -> Result<Option<Vec<String>>, ()> {
+    match entry.get("key_ops") {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => {
+            let mut ops = Vec::new();
+            let mut seen = HashSet::new();
+            for op in v.as_array().ok_or(())?.iter() {
+                let op = op.as_str().ok_or(())?;
+                if !seen.insert(op) {
+                    return Err(());
+                }
+                ops.push(op.to_owned());
+            }
+            Ok(Some(ops))
+        }
+    }
+}
+
 /// One `keys` entry as a [`Jwk`]; `None` when it is not a usable key.
 fn jwk(entry: &Value) -> Option<Jwk> {
     if !unique_names(entry.as_object()?) {
@@ -265,22 +324,7 @@ fn jwk(entry: &Value) -> Option<Jwk> {
     let crv = text(entry, "crv").ok()?;
     let key_use = text(entry, "use").ok()?;
     let alg = text(entry, "alg").ok()?;
-    let key_ops = match entry.get("key_ops") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => {
-            let mut ops = Vec::new();
-            let mut seen = HashSet::new();
-            for op in v.as_array()?.iter() {
-                let op = op.as_str()?;
-                if !seen.insert(op) {
-                    return None;
-                }
-                ops.push(op.to_owned());
-            }
-            Some(ops)
-        }
-    };
+    let key_ops = parse_key_ops(entry).ok()?;
     let verifies = key_ops
         .as_ref()
         .is_none_or(|ops| ops.iter().any(|op| op == "verify"));
@@ -321,29 +365,31 @@ fn text(entry: &Value, name: &str) -> Result<Option<String>, ()> {
     }
 }
 
+/// Decode one mandatory unpadded base64url JWK parameter.
+fn base64url_field(entry: &Value, name: &str, what: &'static str) -> Result<Vec<u8>, &'static str> {
+    let encoded = text(entry, name)
+        .ok()
+        .flatten()
+        .filter(|encoded| !encoded.is_empty())
+        .ok_or(what)?;
+    // Unpadded base64url only: the sdk codec also reads a padded value, so padding is refused here.
+    if encoded.contains('=') {
+        return Err("a key member is not base64url");
+    }
+    busbar_plugin_sdk::codec::base64url_decode(encoded.as_bytes())
+        .map(SecureVec::into_vec)
+        .ok_or("a key member is not base64url")
+}
+
 /// The key material `kty` names, decoded from the entry's base64url members.
 fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
-    let field = |name: &str, what: &'static str| -> Result<Vec<u8>, &'static str> {
-        let encoded = text(entry, name)
-            .ok()
-            .flatten()
-            .filter(|encoded| !encoded.is_empty())
-            .ok_or(what)?;
-        // Unpadded base64url only: the sdk codec also reads a padded value, so padding is refused here.
-        if encoded.contains('=') {
-            return Err("a key member is not base64url");
-        }
-        busbar_plugin_sdk::codec::base64url_decode(encoded.as_bytes())
-            .map(SecureVec::into_vec)
-            .ok_or("a key member is not base64url")
-    };
     match kty {
         "RSA" => {
-            let n = match field("n", "an RSA key has no modulus") {
+            let n = match base64url_field(entry, "n", "an RSA key has no modulus") {
                 Ok(n) => n,
                 Err(why) => return Material::Unusable(why),
             };
-            let e = match field("e", "an RSA key has no exponent") {
+            let e = match base64url_field(entry, "e", "an RSA key has no exponent") {
                 Ok(e) => e,
                 Err(why) => return Material::Unusable(why),
             };
@@ -365,11 +411,11 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
             let Some(crv) = crv.filter(|curve| !curve.is_empty()) else {
                 return Material::Unusable("an EC key has no curve");
             };
-            let mut point = match field("x", "an EC key has no x coordinate") {
+            let mut point = match base64url_field(entry, "x", "an EC key has no x coordinate") {
                 Ok(x) => x,
                 Err(why) => return Material::Unusable(why),
             };
-            let y = match field("y", "an EC key has no y coordinate") {
+            let y = match base64url_field(entry, "y", "an EC key has no y coordinate") {
                 Ok(y) => y,
                 Err(why) => return Material::Unusable(why),
             };
