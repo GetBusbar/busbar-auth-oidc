@@ -116,3 +116,26 @@ fn token_response_unknown_contents_keep_native_document_depth_acceptance() {
         .join()
         .expect("native depth corpus must not overflow");
 }
+
+#[test]
+fn leading_json_whitespace_before_object_is_accepted_by_fields_readers() {
+    let input = b" \t\n\r{\"id_token\":\"first\",\"id_token\":\"second\"}";
+    let mut read_buf = SecureVec::zeroed(input.len());
+    let fields = Fields::read(input, &mut read_buf).expect("leading JSON whitespace");
+    assert!(fields.is_object());
+    assert_eq!(fields.string("id_token").as_deref(), Some("first"));
+
+    let mut jwt_buf = SecureVec::zeroed(input.len());
+    let jwt_fields = Fields::read_jwt(input, &mut jwt_buf).expect("leading JSON whitespace");
+    assert!(jwt_fields.is_object());
+    assert_eq!(jwt_fields.string("id_token").as_deref(), Some("second"));
+
+    let token = id_token_of(input).expect("token response with leading whitespace");
+    assert_eq!(token.as_slice(), b"first");
+
+    let non_json_ws = b"\x0b{\"id_token\":\"ok\"}";
+    let mut bad_read = SecureVec::zeroed(non_json_ws.len());
+    assert!(Fields::read(non_json_ws, &mut bad_read).is_err());
+    let mut bad_jwt = SecureVec::zeroed(non_json_ws.len());
+    assert!(Fields::read_jwt(non_json_ws, &mut bad_jwt).is_err());
+}

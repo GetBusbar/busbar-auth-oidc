@@ -754,6 +754,18 @@ fn empty_crit_array_in_jose_header_is_rejected() {
 }
 
 #[test]
+fn decode_wiped_rejects_base64url_padding() {
+    assert_eq!(crate::jwt::decode_wiped("Zm8").unwrap().as_slice(), b"fo");
+    assert_eq!(crate::jwt::decode_wiped("Zg").unwrap().as_slice(), b"f");
+    for padded in ["Zm8=", "Zg==", "c2VjcmV0="] {
+        assert!(
+            crate::jwt::decode_wiped(padded).is_none(),
+            "padded base64url {padded} must be rejected"
+        );
+    }
+}
+
+#[test]
 fn a_bad_signature_a_wrong_alg_and_a_malformed_token_are_bad_credentials() {
     let forged = jwt(HEADER, &claims(""), b"forged");
     assert_eq!(rejected_code(judged(&forged)), Deny::BadCredential);
@@ -944,6 +956,12 @@ fn a_key_set_rejects_more_than_256_keys() {
 
 #[test]
 fn rsa_keys_need_valid_public_integers() {
+    let mut even_2048 = vec![0x80u8; 256];
+    even_2048[255] = 0xfe;
+    let even_2048_body = format!(
+        r#"{{"keys":[{{"kty":"RSA","n":"{}","e":"AQAB"}}]}}"#,
+        b64(&even_2048)
+    );
     for body in [
         r#"{"keys":[{"kty":"RSA","n":"","e":"AQAB"}]}"#,
         r#"{"keys":[{"kty":"RSA","n":"AQAF","e":"Aw"}]}"#,
@@ -953,6 +971,7 @@ fn rsa_keys_need_valid_public_integers() {
         r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"Ag"}]}"#,
         r#"{"keys":[{"kty":"RSA","n":"$modulus","e":"$modulus"}]}"#,
         r#"{"keys":[{"kty":"RSA","n":"AQAE","e":"Aw"}]}"#,
+        even_2048_body.as_str(),
     ] {
         assert!(parse_fixture_keys(body).is_err());
     }
