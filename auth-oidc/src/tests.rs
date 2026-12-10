@@ -721,6 +721,39 @@ fn a_token_that_is_not_ours_is_not_mine() {
 }
 
 #[test]
+fn an_oversized_bearer_jwt_is_ignored_as_not_mine() {
+    const MAX_JWT_BYTES: usize = 65_536;
+    let pad = "a".repeat(MAX_JWT_BYTES);
+    let oversized = good_token(&format!(r#","pad":"{pad}""#));
+    assert!(oversized.len() > MAX_JWT_BYTES);
+    assert!(matches!(judged(&oversized), Ok(Verdict::NotMine(_))));
+    assert!(crate::jwt::split_signed(&oversized).is_err());
+
+    let fitted = good_token(&format!(r#","pad":"{}""#, "a".repeat(48_000)));
+    assert!(fitted.len() <= MAX_JWT_BYTES);
+    assert!(matches!(judged(&fitted), Ok(Verdict::Identity(_))));
+}
+
+#[test]
+fn empty_crit_array_in_jose_header_is_rejected() {
+    let empty_crit = jwt(
+        r#"{"alg":"RS256","kid":"k1","crit":[]}"#,
+        &claims(""),
+        GOOD_SIG,
+    );
+    assert!(crate::jwt::split_signed(&empty_crit).is_err());
+    assert_eq!(rejected_code(judged(&empty_crit)), Deny::BadCredential);
+
+    let null_crit = jwt(
+        r#"{"alg":"RS256","kid":"k1","crit":null}"#,
+        &claims(""),
+        GOOD_SIG,
+    );
+    let parts = crate::jwt::split_signed(&null_crit).expect("crit: null is accepted");
+    assert!(!parts.header.crit);
+}
+
+#[test]
 fn a_bad_signature_a_wrong_alg_and_a_malformed_token_are_bad_credentials() {
     let forged = jwt(HEADER, &claims(""), b"forged");
     assert_eq!(rejected_code(judged(&forged)), Deny::BadCredential);
@@ -891,6 +924,22 @@ fn a_named_selection_keeps_all_equal_ids_in_document_order() {
 #[test]
 fn a_key_set_rejects_an_array_of_malformed_supported_keys() {
     assert!(JwkSet::parse(MALFORMED_JWKS.as_bytes()).is_err());
+}
+
+#[test]
+fn a_key_set_rejects_more_than_256_keys() {
+    const MAX_JWKS_KEYS: usize = 256;
+    let make_jwks = |count: usize| {
+        let entries: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"kty":"RSA","kid":"k{i}","n":"$modulus","e":"AQAB"}}"#))
+            .collect();
+        format!(r#"{{"keys":[{}]}}"#, entries.join(","))
+    };
+    let at_limit =
+        parse_fixture_keys(&make_jwks(MAX_JWKS_KEYS)).expect("256 keys is within the limit");
+    assert_eq!(at_limit.set.keys.len(), MAX_JWKS_KEYS);
+
+    assert!(parse_fixture_keys(&make_jwks(MAX_JWKS_KEYS + 1)).is_err());
 }
 
 #[test]
@@ -1123,6 +1172,7 @@ fn settings_in_no_known_shape_are_refused_naming_the_key() {
         (r#","jwks_url":" ""#, "jwks_url"),
         (r#","jwks_url":"ftp://x/keys""#, "jwks_url"),
         (r#","token_endpoint":"nope""#, "token_endpoint"),
+        (r#","token_endpoint":"https://x/t#f""#, "token_endpoint"),
         (
             r#","authorization_endpoint":"https://x/a ""#,
             "authorization_endpoint",
@@ -1154,6 +1204,17 @@ fn settings_in_no_known_shape_are_refused_naming_the_key() {
     ] {
         assert!(migrate::settle(text.as_bytes()).is_err(), "{text}");
     }
+}
+
+#[test]
+fn config_read_rejects_token_endpoint_with_fragment() {
+    let doc = value(&format!(
+        r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","token_endpoint":"https://idp.example.com/token#frag"}}"#
+    ));
+    let fail = Config::read(&doc).unwrap_err();
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().contains("token_endpoint"), "{}", fail.text());
+    assert!(fail.text().contains("fragment"), "{}", fail.text());
 }
 
 #[test]
@@ -1796,6 +1857,20 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn complete_ignores_empty_error_param_when_code_is_present() {
+    let p = provider(WIRED);
+    let host = Host::new();
+    host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+    let bytes = complete_input(b"code=abc&error=", b"nonce-1", ISSUER);
+    let reply = run_login(&host, &p, auth::LOGIN_COMPLETE, &bytes).unwrap();
+    assert_eq!(
+        texts(&reply, tag::ID_SUBJECT),
+        ["oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1"]
+    );
+    assert_eq!(host.sent().len(), 1);
 }
 
 #[test]
