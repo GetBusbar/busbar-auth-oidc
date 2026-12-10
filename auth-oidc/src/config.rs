@@ -223,7 +223,11 @@ impl Config {
             url_of("jwks_url", url)?;
         }
         if let Some(url) = &self.token_endpoint {
-            url_of("token_endpoint", url)?;
+            if url_of("token_endpoint", url)?.fragment().is_some() {
+                return Err(config_refusal(
+                    "settings.token_endpoint: must not carry a fragment",
+                ));
+            }
         }
         if let Some(url) = &self.authorization_endpoint {
             if url_of("authorization_endpoint", url)?.fragment().is_some() {

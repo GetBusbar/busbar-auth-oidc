@@ -46,6 +46,8 @@ fn supports_kty(kty: &str) -> bool {
 
 /// Most skipped entries one [`Parsed`] remembers by name; the count is exact.
 const SKIPPED_SAMPLE: usize = 8;
+/// Maximum number of entries permitted in a JWKS `keys` array.
+pub(crate) const MAX_JWKS_KEYS: usize = 256;
 
 /// The decoded key material of one [`Jwk`]. `Unusable` preserves the reason for an unsupported key type or
 /// malformed material, including for a malformed entry retained alongside valid keys.
@@ -151,6 +153,9 @@ impl JwkSet {
         let Some(entries) = value.get("keys").and_then(|k| k.as_array()) else {
             return Err("the key set has no `keys` array");
         };
+        if entries.len() > MAX_JWKS_KEYS {
+            return Err("the key set has more than 256 keys");
+        }
         let mut set = JwkSet::default();
         let mut seen = 0usize;
         let mut unsupported = 0usize;

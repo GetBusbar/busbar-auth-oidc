@@ -411,7 +411,7 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     let query = input.callback_query.as_deref().unwrap_or_default();
     let query =
         std::str::from_utf8(query).map_err(|_| invalid("the callback query is not UTF-8"))?;
-    if let Some(error) = query_value(query, "error") {
+    if let Some(error) = query_value(query, "error").filter(|e| !e.is_empty()) {
         let code = CALLBACK_ERRORS
             .iter()
             .copied()
