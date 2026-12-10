@@ -33,6 +33,26 @@ pub(crate) const RETIRED: &[(&str, &str)] = &[(
      (auth.unknown_key_refresh_s)",
 )];
 
+/// Which immutable claim identifies the Busbar principal for this issuer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SubjectClaim {
+    /// Standard OIDC `sub` claim (OpenID Connect Core §5.7).
+    #[default]
+    Sub,
+    /// Microsoft Entra ID tenant-wide `oid` object identifier.
+    Oid,
+}
+
+impl SubjectClaim {
+    /// The JWT claim name pinned for this issuer's principal.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sub => "sub",
+            Self::Oid => "oid",
+        }
+    }
+}
+
 /// The settings, as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -44,6 +64,9 @@ pub(crate) struct Config {
     pub jwks_url: Option<String>,
     /// The claim read into the identity's groups, when set (else [`DEFAULT_ROLE_CLAIM`]).
     pub role_claim: Option<String>,
+    /// Which immutable claim (`sub` or `oid`) is pinned for this issuer's principal, when set
+    /// (else [`SubjectClaim::Sub`]).
+    pub subject_claim: Option<SubjectClaim>,
     /// The JWKS lifetime, when set (else [`DEFAULT_JWKS_TTL_SECS`]).
     pub jwks_ttl_secs: Option<u64>,
     /// The operator CA reference (`{"$trust": n}`), when set.
@@ -69,6 +92,11 @@ impl Config {
     /// The role claim in effect.
     pub(crate) fn role_claim(&self) -> &str {
         self.role_claim.as_deref().unwrap_or(DEFAULT_ROLE_CLAIM)
+    }
+
+    /// The pinned principal identity claim in effect (`sub` by default).
+    pub(crate) fn subject_claim(&self) -> SubjectClaim {
+        self.subject_claim.unwrap_or_default()
     }
 
     /// The JWKS lifetime in effect, at least one second.
@@ -198,6 +226,7 @@ impl Config {
             audience: audience.to_owned(),
             jwks_url: optional_text(value, "jwks_url")?,
             role_claim: optional_text(value, "role_claim")?,
+            subject_claim: optional_subject_claim(value)?,
             jwks_ttl_secs: optional_u64(value, "jwks_ttl_secs")?,
             trust: optional_ref(value, "ca_cert_pem", "$trust")?,
             client_id: optional_text(value, "client_id")?,
@@ -241,7 +270,7 @@ impl Config {
 
     /// The canonical settings JSON: only what the document set, none of the retired keys, no `null`.
     pub(crate) fn canonical(&self) -> String {
-        let mut members: Vec<String> = Vec::with_capacity(11);
+        let mut members: Vec<String> = Vec::with_capacity(12);
         text(&mut members, "issuer", &self.issuer);
         text(&mut members, "audience", &self.audience);
         if let Some(v) = &self.jwks_url {
@@ -249,6 +278,9 @@ impl Config {
         }
         if let Some(v) = &self.role_claim {
             text(&mut members, "role_claim", v);
+        }
+        if let Some(v) = self.subject_claim {
+            text(&mut members, "subject_claim", v.as_str());
         }
         if let Some(v) = &self.client_id {
             text(&mut members, "client_id", v);
@@ -282,6 +314,7 @@ const KNOWN: &[&str] = &[
     "audience",
     "jwks_url",
     "role_claim",
+    "subject_claim",
     "jwks_ttl_secs",
     "ca_cert_pem",
     "client_id",
@@ -332,6 +365,21 @@ fn optional_text(value: &Value, key: &str) -> Result<Option<String>, Fail> {
                 "settings.{key}: omit it rather than leave it blank"
             ))),
             None => Err(config_refusal(format!("settings.{key}: must be a string"))),
+        },
+    }
+}
+
+/// An optional pinned subject claim (`"sub"` or `"oid"`; `null` is absent).
+fn optional_subject_claim(value: &Value) -> Result<Option<SubjectClaim>, Fail> {
+    match value.get("subject_claim") {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => match v.as_str() {
+            Some("sub") => Ok(Some(SubjectClaim::Sub)),
+            Some("oid") => Ok(Some(SubjectClaim::Oid)),
+            _ => Err(config_refusal(
+                "settings.subject_claim: must be \"sub\" or \"oid\"",
+            )),
         },
     }
 }

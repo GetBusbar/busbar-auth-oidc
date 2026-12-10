@@ -172,9 +172,17 @@ now_s = 1800000000
 headers = [["authorization", "Bearer {jwt:valid}"], ["authorization", "Bearer"]]
 expect = { subject = "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1" }
 
+[[auth.cases]]
+authority = "gateway.example"
+peer = "203.0.113.9:4000"
+path = "/x"
+now_s = 1800000000
+headers = [["authorization", "Bearer {jwt:roles}"]]
+expect = { subject = "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:s" }
+
 [[auth]]
 name = "a bearer with roles and an aud array containing the audience is accepted"
-settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","role_claim":"roles"}'
+settings = '{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","role_claim":"roles","subject_claim":"oid"}'
 [auth.needs]
 fetch = [
   { method = "GET", url = "https://idp.example.com/.well-known/openid-configuration", status = 200, body = '{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}' },
@@ -194,6 +202,14 @@ path = "/x"
 now_s = 1800000000
 headers = [["authorization", "Bearer {jwt:roles}"]]
 expect = { subject = "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:oid-9" }
+
+[[auth.cases]]
+authority = "gateway.example"
+peer = "203.0.113.9:4000"
+path = "/x"
+now_s = 1800000000
+headers = [["authorization", "Bearer {jwt:valid}"]]
+expect = { rejected = "BAD_CREDENTIAL" }
 
 # The retired jwks_min_refetch_secs (core's auth.unknown_key_refresh_s rate-limits the refetch now) is dropped on open.
 [[migrate]]

@@ -3296,6 +3296,7 @@ fn settings_with_every_key_and_a_retired_one_settle_to_an_equal_canonical_config
         audience: AUDIENCE.to_owned(),
         jwks_url: Some("https://idp.example.com/keys".to_owned()),
         role_claim: Some("roles".to_owned()),
+        subject_claim: None,
         jwks_ttl_secs: Some(900),
         trust: Some(1),
         client_id: Some(BROWSER_CLIENT_ID.to_owned()),

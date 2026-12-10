@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::credential_json::{Claims, Text};
 
-use crate::config::DEFAULT_ROLE_CLAIM;
+use crate::config::{SubjectClaim, DEFAULT_ROLE_CLAIM};
 
 /// Small clock-skew tolerance applied to `exp` and `nbf` (seconds): standard practice, so a few seconds of drift
 /// between busbar and the IdP does not spuriously reject a just-issued or near-expiry token.
@@ -63,7 +63,7 @@ pub(crate) fn untrusted(s: &str) -> impl fmt::Display + '_ {
 /// The identity a verified token comes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Identity {
-    /// `oidc-v2:` + base64url(issuer) + `:` + the token's `oid` or `sub`.
+    /// `oidc-v2:` + base64url(issuer) + `:` + the token's pinned subject claim (`sub` or `oid`).
     pub subject: String,
     /// The display name: the first nonblank of `name`, `preferred_username`, `upn` and `email`.
     pub name: Option<String>,
@@ -105,6 +105,8 @@ pub(crate) struct Verifier {
     issuer_namespace: String,
     audience: Arc<str>,
     role_claim: String,
+    /// The one immutable identity claim pinned for this issuer (`sub` or `oid`).
+    subject_claim: SubjectClaim,
     /// Whether to enforce the browser-login ID token requirements (OIDC Core 1.0 §§2 and 3.1.3.7).
     id_token: bool,
 }
@@ -115,13 +117,14 @@ pub(crate) const UNREADABLE_GROUPS: &str =
 
 impl Verifier {
     /// The BEARER verifier: `issuer` exactly, an `aud` containing `audience` (RFC 7519 §4.1.3, RFC 9068 §4), groups
-    /// from `role_claim`.
+    /// from `role_claim`, principal identity pinned to `sub` by default.
     pub(crate) fn new(issuer: &str, audience: &str, role_claim: &str) -> Self {
         Self {
             issuer_namespace: busbar_plugin_sdk::codec::base64url_encode(issuer.as_bytes()),
             issuer: issuer.to_owned(),
             audience: Arc::from(audience),
             role_claim: role_claim.to_owned(),
+            subject_claim: SubjectClaim::Sub,
             id_token: false,
         }
     }
@@ -133,6 +136,12 @@ impl Verifier {
             id_token: true,
             ..Self::new(issuer, client_id, role_claim)
         }
+    }
+
+    /// Pin the immutable claim (`sub` or `oid`) read for this issuer's Busbar principal.
+    pub(crate) fn with_subject_claim(mut self, subject_claim: SubjectClaim) -> Self {
+        self.subject_claim = subject_claim;
+        self
     }
 
     /// The issuer this verifier requires.
@@ -204,15 +213,20 @@ impl Verifier {
             ));
         }
         let (groups, unreadable_groups) = string_list(claims, &self.role_claim);
-        let subject = non_empty_claim(claims.string("oid"))
-            .or(id_token_sub)
-            .or_else(sub)
-            .ok_or(Rejection::Claims(
-                "token has no non-empty 'oid' or 'sub' claim (both are absent or blank, so no \
-                 IMMUTABLE identifier is available); refusing to derive identity from a mutable claim \
-                 like preferred_username/upn/email or from an empty subject: this IdP is not OIDC \
-                 Core 1.0 compliant (sub is a REQUIRED, non-empty claim)",
-            ))?;
+        let subject = match self.subject_claim {
+            SubjectClaim::Sub => id_token_sub.or_else(sub).ok_or(Rejection::Claims(
+                "token has no non-empty 'sub' claim (the pinned subject_claim is absent or blank, \
+                 so no IMMUTABLE identifier is available); refusing to derive identity from a \
+                 mutable claim like preferred_username/upn/email or fall back to another claim: \
+                 this IdP is not OIDC Core 1.0 compliant (sub is a REQUIRED, non-empty claim)",
+            ))?,
+            SubjectClaim::Oid => non_empty_claim(claims.string("oid")).ok_or(Rejection::Claims(
+                "token has no non-empty 'oid' claim (the pinned subject_claim is absent or blank); \
+                 refusing to fall back to 'sub' or derive identity from a mutable claim like \
+                 preferred_username/upn/email (for Entra ID browser logins, add 'profile' to \
+                 scopes so the ID token carries 'oid')",
+            ))?,
+        };
         let name = ["name", "preferred_username", "upn", "email"]
             .into_iter()
             .find_map(|k| non_empty_claim(claims.string(k)))

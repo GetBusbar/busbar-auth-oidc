@@ -536,7 +536,8 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(security("the id_token does not carry this login's nonce"));
     }
-    let verifier = Verifier::for_id_token(&cfg.issuer, cfg.client_id(), cfg.role_claim());
+    let verifier = Verifier::for_id_token(&cfg.issuer, cfg.client_id(), cfg.role_claim())
+        .with_subject_claim(cfg.subject_claim());
     let held = provider.keys();
     let mut verdict = judge(io, held.as_deref(), &verifier, id_token_text, io.now_s())?;
     if verdict == Verdict::KeysStale {
