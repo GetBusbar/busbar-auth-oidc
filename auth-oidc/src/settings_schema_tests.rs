@@ -19,6 +19,7 @@ fn agree(cases: &[(Value, bool)]) {
             {"pointer": "/issuer", "required": true},
             {"pointer": "/audience", "required": true},
             {"pointer": "/client_id", "required": false},
+            {"pointer": "/subject_claim", "required": false},
         ])
     );
     let validator = jsonschema::validator_for(&schema).expect("a valid settings schema");
@@ -50,6 +51,12 @@ fn the_schema_matches_the_settings_reader() {
         ("role_claim", json!(""), false),
         ("role_claim", Value::Null, true),
         ("role_claim", json!("roles"), true),
+        ("subject_claim", json!("sub"), true),
+        ("subject_claim", json!("oid"), true),
+        ("subject_claim", Value::Null, true),
+        ("subject_claim", json!("email"), false),
+        ("subject_claim", json!(""), false),
+        ("subject_claim", json!(1), false),
         ("client_id", Value::Null, true),
         ("client_id", json!(" "), false),
         ("jwks_url", Value::Null, true),

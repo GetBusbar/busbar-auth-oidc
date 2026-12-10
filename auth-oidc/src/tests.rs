@@ -544,6 +544,8 @@ fn an_id_token_requires_numeric_issued_at_without_an_age_limit() {
 #[test]
 fn an_id_token_requires_a_valid_subject_even_with_an_oid() {
     let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+    let oid_bearer = plugin(r#","subject_claim":"oid""#);
+    let oid_provider = provider(&format!(r#","subject_claim":"oid"{WIRED}"#));
     let with = |tail: &str| {
         value(&format!(
             r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000{tail}}}"#
@@ -558,19 +560,71 @@ fn an_id_token_requires_a_valid_subject_even_with_an_oid() {
     ] {
         let claims = with(&format!(r#","oid":"o"{tail}"#));
         assert!(login.validate(&claims, 1).is_err(), "{tail}");
-        assert!(bearer()
+        assert!(oid_bearer
+            .verifier
             .validate(&claims, 1)
             .unwrap()
             .subject
             .ends_with(":o"));
+        let id_tok = jwt(
+            HEADER,
+            &format!(
+                r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000,"nonce":"nonce-1","oid":"o"{tail}}}"#
+            ),
+            GOOD_SIG,
+        );
+        let host = Host::new();
+        host.answer(200, &[], &token_answer(&id_tok));
+        let bytes = complete_input(b"code=c&state=state-key", b"nonce-1", ISSUER);
+        assert_eq!(
+            run_login(&host, &oid_provider, auth::LOGIN_COMPLETE, &bytes)
+                .unwrap_fail()
+                .code(),
+            refused::R_DENIED,
+            "{tail}"
+        );
     }
     let max_subject = "s".repeat(255);
     let projected_sub = login
         .validate(&with(&format!(r#","sub":"{max_subject}""#)), 1)
         .unwrap();
     assert!(projected_sub.subject.ends_with(&format!(":{max_subject}")));
-    let projected_oid = login.validate(&with(r#","oid":"o","sub":"s""#), 1).unwrap();
-    assert!(projected_oid.subject.ends_with(":o"));
+    // Under the default `sub`-pinned verifier, `oid` does not override `sub`.
+    let projected_default = login.validate(&with(r#","oid":"o","sub":"s""#), 1).unwrap();
+    assert!(projected_default.subject.ends_with(":s"));
+    // Under an `oid`-pinned provider, a valid `sub` plus nonblank `oid` resolves to `:o`,
+    // while an ID token missing `oid` is declined instead of falling back to `sub`.
+    let host = Host::new();
+    let valid_oid_login = jwt(
+        HEADER,
+        &format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000,"nonce":"nonce-1","oid":"o","sub":"s"}}"#
+        ),
+        GOOD_SIG,
+    );
+    host.answer(200, &[], &token_answer(&valid_oid_login));
+    let bytes = complete_input(b"code=c&state=state-key", b"nonce-1", ISSUER);
+    let reply = run_login(&host, &oid_provider, auth::LOGIN_COMPLETE, &bytes).unwrap();
+    assert_eq!(
+        texts(&reply, tag::ID_SUBJECT),
+        ["oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:o"]
+    );
+    let host = Host::new();
+    let missing_oid_login = jwt(
+        HEADER,
+        &format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","iat":1,"exp":1900000000,"nonce":"nonce-1","sub":"s"}}"#
+        ),
+        GOOD_SIG,
+    );
+    host.answer(200, &[], &token_answer(&missing_oid_login));
+    let bytes = complete_input(b"code=c&state=state-key", b"nonce-1", ISSUER);
+    assert_eq!(
+        run_login(&host, &oid_provider, auth::LOGIN_COMPLETE, &bytes)
+            .unwrap_fail()
+            .code(),
+        refused::R_DENIED
+    );
 }
 
 #[test]
@@ -637,23 +691,36 @@ fn a_clock_below_the_floor_judges_no_token() {
 }
 
 #[test]
-fn the_identity_is_the_oid_else_the_sub_and_never_a_blank_or_mutable_claim() {
+fn the_identity_is_the_pinned_subject_claim_and_never_a_blank_or_mutable_claim() {
     let with = |tail: &str| {
         value(&format!(
             r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","exp":1900000000{tail}}}"#
         ))
     };
+    // Default issuer pins `sub`: `oid` is ignored, and a token lacking `sub` is rejected.
     let id = bearer()
         .validate(&with(r#","oid":"o-1","sub":"s-1""#), 1)
         .unwrap();
-    assert!(id.subject.ends_with(":o-1"));
-    let id = bearer()
-        .validate(&with(r#","oid":"  ","sub":"s-1""#), 1)
-        .unwrap();
     assert!(id.subject.ends_with(":s-1"));
+    assert!(bearer().validate(&with(r#","oid":"o-1""#), 1).is_err());
     assert!(bearer().validate(&with(r#","sub":"""#), 1).is_err());
     assert!(bearer()
         .validate(&with(r#","preferred_username":"ada""#), 1)
+        .is_err());
+    // An `oid`-pinned issuer reads only `oid` and never falls back to `sub`.
+    let oid_oidc = plugin(r#","subject_claim":"oid""#);
+    let id = oid_oidc
+        .verifier
+        .validate(&with(r#","oid":"o-1","sub":"s-1""#), 1)
+        .unwrap();
+    assert!(id.subject.ends_with(":o-1"));
+    assert!(oid_oidc
+        .verifier
+        .validate(&with(r#","oid":"  ","sub":"s-1""#), 1)
+        .is_err());
+    assert!(oid_oidc
+        .verifier
+        .validate(&with(r#","sub":"s-1""#), 1)
         .is_err());
     let id = bearer()
         .validate(&with(r#","sub":"s","upn":"ada@x","email":"e@x""#), 1)
@@ -671,6 +738,109 @@ fn the_identity_is_the_oid_else_the_sub_and_never_a_blank_or_mutable_claim() {
         .validate(&with(r#","sub":"s","name":"""#), 1)
         .unwrap();
     assert_eq!(id.name, None);
+}
+
+#[test]
+fn oid_and_sub_do_not_collide_in_one_principal_namespace() {
+    let sub_only = jwt(
+        HEADER,
+        &format!(r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"shared-id","exp":1900000000}}"#),
+        GOOD_SIG,
+    );
+    let oid_matches_sub = jwt(
+        HEADER,
+        &format!(
+            r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","oid":"shared-id","sub":"other-user","exp":1900000000}}"#
+        ),
+        GOOD_SIG,
+    );
+
+    // Default (`sub`-pinned): the two users resolve to distinct Busbar principals.
+    let Verdict::Identity(a) = judged(&sub_only).unwrap() else {
+        panic!("expected identity for sub-only token");
+    };
+    let Verdict::Identity(b) = judged(&oid_matches_sub).unwrap() else {
+        panic!("expected identity for token with both oid and sub");
+    };
+    assert_eq!(
+        a.subject,
+        "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:shared-id"
+    );
+    assert_eq!(
+        b.subject,
+        "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:other-user"
+    );
+    assert_ne!(a.subject, b.subject);
+
+    // `oid`-pinned: `oid` resolves to `:shared-id` and a token carrying only `sub` is rejected.
+    let oid_oidc = plugin(r#","subject_claim":"oid""#);
+    let Verdict::Identity(b_oid) = judge(
+        &Host::new(),
+        Some(&keys()),
+        &oid_oidc.verifier,
+        &oid_matches_sub,
+        NOW,
+    )
+    .unwrap() else {
+        panic!("expected identity for oid-carrying token");
+    };
+    assert_eq!(
+        b_oid.subject,
+        "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:shared-id"
+    );
+    assert_eq!(
+        rejected_code(judge(
+            &Host::new(),
+            Some(&keys()),
+            &oid_oidc.verifier,
+            &sub_only,
+            NOW,
+        )),
+        Deny::BadCredential
+    );
+
+    // Settings accept `"sub"`, `"oid"`, and `null` (dropped), preserve `"subject_claim"` in
+    // canonical migration output, and refuse any other value.
+    let settled = migrate::settle(
+        format!(
+            r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","subject_claim":"oid","jwks_min_refetch_secs":60}}"#
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let canonical = settled.canonical.expect("retired key triggers canonical");
+    assert!(
+        canonical.contains(r#""subject_claim":"oid""#),
+        "{canonical}"
+    );
+    let again = migrate::settle(canonical.as_bytes()).unwrap();
+    assert!(again.canonical.is_none() && again.notes.is_empty());
+
+    let null_claim = migrate::settle(
+        format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}","subject_claim":null}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(null_claim.notes.len(), 1);
+    assert!(!null_claim
+        .canonical
+        .expect("null dropped")
+        .contains("subject_claim"));
+
+    for bad in [
+        r#","subject_claim":"email""#,
+        r#","subject_claim":"""#,
+        r#","subject_claim":7"#,
+    ] {
+        let text = format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"{bad}}}"#);
+        let fail = migrate::settle(text.as_bytes()).unwrap_err();
+        assert_eq!(fail.code(), refused::R_CONFIG, "{bad}");
+        assert!(
+            fail.text().contains("subject_claim"),
+            "{bad}: {}",
+            fail.text()
+        );
+    }
 }
 
 #[test]
@@ -987,20 +1157,23 @@ fn a_key_set_rejects_duplicate_members_and_incomplete_octet_pair_keys() {
     ] {
         assert!(parse_fixture_keys(body).is_err());
     }
-    // OKP and AKP are key types this plugin cannot verify (not in VERIFIABLE): an entry of one, complete or
-    // not, is skipped and counted, and a set of only those withdraws the signing keys rather than failing.
+    // Incomplete or malformed unsupported entries (missing RFC 8037 OKP parameters, wrong curve
+    // length, padded base64url, duplicate members, incomplete AKP, or unknown kty) must not count
+    // as well-formed unsupported rollovers and cannot authorize withdrawing active signing keys.
     for body in [
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
-        r#"{"keys":[{"kty":"AKP"}]}"#,
+        r#"{"keys":[{"kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo="}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":5,"x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#,
+        r#"{"keys":[{"kty":"AKP"}]}"#,
+        r#"{"keys":[{"kty":"AKP","alg":"ML-DSA-44"}]}"#,
+        r#"{"keys":[{"kty":"AKP","pub":"AQAB"}]}"#,
+        r#"{"keys":[{"kty":"UNKNOWN","x":"AQAB"}]}"#,
     ] {
-        let parsed =
-            parse_fixture_keys(body).expect("an unverifiable key type is skipped, not refused");
-        assert_eq!(
-            (parsed.unsupported, parsed.set.keys.len()),
-            (1, 0),
-            "{body}"
-        );
+        assert!(parse_fixture_keys(body).is_err(), "{body}");
     }
 }
 
@@ -3462,6 +3635,63 @@ fn a_provider_that_moves_to_eddsa_and_withdraws_its_rsa_keys_stops_verifying_wit
         .keys()
         .is_some_and(|held| held.keys.is_empty()));
     assert_eq!(verdict(&oidc), Verdict::KeysStale);
+}
+
+#[test]
+fn a_refresh_with_only_malformed_unsupported_keys_retains_the_active_key_set() {
+    let oidc = plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
+    ));
+    oidc.provider.hold_keys(keys());
+    let verdict = |oidc: &Oidc| {
+        let held = oidc.provider.keys();
+        judge(
+            &Host::new(),
+            held.as_deref(),
+            &bearer(),
+            &good_token(""),
+            NOW,
+        )
+        .unwrap()
+    };
+    assert!(matches!(verdict(&oidc), Verdict::Identity(_)));
+    for malformed in [
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"Aw"}]}"#,
+        r#"{"keys":[{"kty":"AKP"}]}"#,
+        r#"{"keys":[{"kty":"UNKNOWN"}]}"#,
+    ] {
+        let host = Host::new();
+        host.answer(200, &[], malformed);
+        let fail = block_on(oidc.refreshed(&host)).unwrap_fail();
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::FAILED, failed::F_PROTOCOL),
+            "{malformed}"
+        );
+        assert!(
+            oidc.provider
+                .keys()
+                .is_some_and(|held| held.keys.len() == 1),
+            "{malformed}: working keys must stay active"
+        );
+        assert!(
+            matches!(verdict(&oidc), Verdict::Identity(_)),
+            "{malformed}: valid sign-ins must keep working"
+        );
+    }
+
+    // A malformed unsupported entry beside a valid RSA key counts as malformed, not unsupported,
+    // and never enters the active set.
+    let mixed = parse_fixture_keys(
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"bad"},{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (mixed.unsupported, mixed.malformed, mixed.set.keys.len()),
+        (0, 1, 1)
+    );
+    assert_eq!(mixed.set.select(Some("bad"), ALG_RS256).count(), 0);
 }
 
 // ------------------------------------------------------------- the stated authorization endpoint (move row 26)

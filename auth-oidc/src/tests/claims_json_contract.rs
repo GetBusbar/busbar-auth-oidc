@@ -21,7 +21,7 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
         ),
         (
             r#""aud":"api://busbar","oid":"o","sub":"s","groups":"solo""#,
-            "o",
+            "s",
             vec!["solo"],
             false,
         ),
@@ -68,4 +68,38 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
             Deny::BadCredential
         );
     }
+    let oid_oidc = plugin(r#","subject_claim":"oid""#);
+    let Verdict::Identity(oid_identity) = judge(
+        &Host::new(),
+        Some(&keys()),
+        &oid_oidc.verifier,
+        &jwt(
+            HEADER,
+            &format!(r#"{{{base},"aud":"api://busbar","oid":"o","sub":"s","groups":"solo"}}"#),
+            GOOD_SIG,
+        ),
+        NOW,
+    )
+    .unwrap() else {
+        panic!("oid-pinned claim shape refused");
+    };
+    assert!(oid_identity.subject.ends_with(":o"));
+    assert_eq!(oid_identity.groups, ["solo"]);
+    assert!(!oid_identity.unreadable_groups);
+    assert_eq!(
+        rejected_code(judge(
+            &Host::new(),
+            Some(&keys()),
+            &oid_oidc.verifier,
+            &jwt(
+                HEADER,
+                &format!(
+                    r#"{{{base},"aud":["other","api://busbar"],"oid":" ","sub":"s","groups":null}}"#
+                ),
+                GOOD_SIG,
+            ),
+            NOW,
+        )),
+        Deny::BadCredential
+    );
 }
