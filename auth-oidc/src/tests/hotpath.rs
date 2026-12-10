@@ -156,3 +156,67 @@ fn fixed_refusal_words_are_not_allocated() {
         assert!(matches!(why, Cow::Borrowed(_)), "{why}");
     }
 }
+
+/// JWT JSON scratch stays inline up to `INLINE_JWT_SCRATCH` bytes and spills to `SecureVec` past
+/// that boundary, with identical claim decoding across both paths.
+#[test]
+fn jwt_payload_scratch_covers_inline_boundary_and_spill_fallback() {
+    use crate::credential_json::{Scratch, INLINE_JWT_SCRATCH};
+
+    for len in [0, 1, 64, INLINE_JWT_SCRATCH] {
+        let mut scratch = Scratch::<INLINE_JWT_SCRATCH>::zeroed(len);
+        assert!(scratch.is_inline(), "len {len} should stay inline");
+        let slice = scratch.as_mut_slice();
+        assert_eq!(slice.len(), len);
+        assert!(slice.iter().all(|&b| b == 0));
+        slice.fill(0x5a);
+    }
+
+    for len in [INLINE_JWT_SCRATCH + 1, INLINE_JWT_SCRATCH + 512] {
+        let mut scratch = Scratch::<INLINE_JWT_SCRATCH>::zeroed(len);
+        assert!(!scratch.is_inline(), "len {len} should spill");
+        let slice = scratch.as_mut_slice();
+        assert_eq!(slice.len(), len);
+        assert!(slice.iter().all(|&b| b == 0));
+        slice.fill(0x5a);
+    }
+
+    // Exercise escaped claims at exact inline boundary, just below, and spilled above.
+    let prefix = format!(
+        r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","s\u0075b":"user-1","exp":1900000000,"n\u0061me":"A\u0020B","pad":""#
+    );
+    let suffix = r#""}"#;
+    let base_len = prefix.len() + suffix.len();
+    assert!(base_len < INLINE_JWT_SCRATCH);
+
+    for target_len in [
+        base_len,
+        INLINE_JWT_SCRATCH - 1,
+        INLINE_JWT_SCRATCH,
+        INLINE_JWT_SCRATCH + 1,
+        INLINE_JWT_SCRATCH + 1024,
+    ] {
+        let pad = "p".repeat(target_len - base_len);
+        let payload = format!("{prefix}{pad}{suffix}");
+        assert_eq!(payload.len(), target_len);
+        let token = jwt(HEADER, &payload, GOOD_SIG);
+        let Verdict::Identity(identity) = judged(&token).expect("a verdict") else {
+            panic!("expected verified identity for payload len {target_len}");
+        };
+        assert_eq!(
+            identity.subject,
+            "oidc-v2:aHR0cHM6Ly9pZHAuZXhhbXBsZS5jb20:user-1"
+        );
+        assert_eq!(identity.name.as_deref(), Some("A B"));
+        assert_eq!(identity.expires_at, 1_900_000_000);
+
+        // Malformed JSON at the same sizes returns NotMine cleanly on both inline and spill paths.
+        let bad_payload = format!("{{{pad}");
+        let bad_token = jwt(HEADER, &bad_payload, GOOD_SIG);
+        assert!(
+            matches!(judged(&bad_token), Ok(Verdict::NotMine(_))),
+            "malformed payload len {}",
+            bad_payload.len()
+        );
+    }
+}

@@ -7,7 +7,7 @@
 //!
 //! The decoded payload and signature are wiped when they drop: with the header they re-encode to the token.
 
-use crate::credential_json::{self, text, Claims, Fields, Text};
+use crate::credential_json::{self, text, Claims, Fields, Scratch, Text};
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Key, Sig};
 use busbar_plugin_sdk::secure::SecureVec;
@@ -98,9 +98,9 @@ pub(crate) fn split_signed(token: &str) -> Result<Parts<'_>, &'static str> {
 
 /// The header object out of its decoded bytes.
 fn header(bytes: &[u8]) -> Result<Header, &'static str> {
-    let mut decoded = SecureVec::zeroed(bytes.len());
-    let value =
-        Fields::read_jwt(bytes, &mut decoded).map_err(|_| "malformed JWT header: not JSON")?;
+    let mut decoded = Scratch::<256>::zeroed(bytes.len());
+    let value = Fields::read_jwt(bytes, decoded.as_mut_slice())
+        .map_err(|_| "malformed JWT header: not JSON")?;
     if !value.is_object() {
         return Err("malformed JWT header: it is not a JSON object (RFC 7515 §4)");
     }
