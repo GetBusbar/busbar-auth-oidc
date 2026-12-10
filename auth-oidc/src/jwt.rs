@@ -19,6 +19,8 @@ use crate::jwks::{Jwk, Material};
 pub(crate) const ALG_RS256: &str = "RS256";
 /// ES256 (ECDSA P-256 / SHA-256), the other.
 pub(crate) const ALG_ES256: &str = "ES256";
+/// Maximum accepted compact JWT size in bytes before any base64url or JSON decoding runs.
+pub(crate) const MAX_JWT_BYTES: usize = 65_536;
 
 /// The decoded JOSE header: the fields that select verification.
 #[derive(Debug)]
@@ -58,6 +60,9 @@ pub(crate) fn decode_wiped(encoded: &str) -> Option<SecureVec> {
 /// the header left undecoded: what issuer routing reads before anything else. `None` for anything else (not this
 /// plugin's credential shape).
 pub(crate) fn payload(token: &str) -> Option<SecureVec> {
+    if token.len() > MAX_JWT_BYTES {
+        return None;
+    }
     let mut it = token.split('.');
     match (it.next(), it.next(), it.next(), it.next()) {
         (Some(_), Some(p), Some(_), None) => decode_wiped(p),
@@ -71,6 +76,9 @@ pub(crate) fn payload(token: &str) -> Option<SecureVec> {
 /// # Errors
 /// Static text naming what is malformed, never any of the token.
 pub(crate) fn split_signed(token: &str) -> Result<Parts<'_>, &'static str> {
+    if token.len() > MAX_JWT_BYTES {
+        return Err("malformed JWT: exceeds maximum size");
+    }
     let mut it = token.split('.');
     let (h, s) = match (it.next(), it.next(), it.next(), it.next()) {
         (Some(h), Some(_), Some(s), None) => (h, s),
@@ -122,6 +130,9 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
             }
             if !strings {
                 return Err("malformed JWT header: `crit` holds a non-string");
+            }
+            if !crit {
+                return Err("malformed JWT header: `crit` must not be empty (RFC 7515 §4.1.11)");
             }
         }
     }
