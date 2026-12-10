@@ -13,6 +13,61 @@ use sonic_rs::{
     from_slice_borrowed, from_slice_borrowed_native, BorrowedError, BorrowedRaw, JsonType,
 };
 
+/// Inline scratch size for JWT payload JSON decoding: covers typical ID and access tokens without
+/// a heap allocation, while bounding stack usage. Larger payloads spill to [`SecureVec`].
+pub(crate) const INLINE_JWT_SCRATCH: usize = 2048;
+
+/// Bounded, zeroizing scratch for borrowed JSON decoding: holds up to `N` bytes inline on the
+/// stack and falls back to [`SecureVec`] for larger inputs. Only the inline prefix lent to the
+/// decoder is wiped on drop (`SecureVec` wipes its own live extent on drop).
+pub(crate) struct Scratch<const N: usize> {
+    inline: [u8; N],
+    used: usize,
+    spill: SecureVec,
+}
+
+impl<const N: usize> Scratch<N> {
+    /// Allocate zeroed scratch of `len` bytes: inline when `len <= N`, else in [`SecureVec`].
+    pub(crate) fn zeroed(len: usize) -> Self {
+        if len <= N {
+            Self {
+                inline: [0; N],
+                used: len,
+                spill: SecureVec::new(),
+            }
+        } else {
+            Self {
+                inline: [0; N],
+                used: 0,
+                spill: SecureVec::zeroed(len),
+            }
+        }
+    }
+
+    /// The mutable scratch slice of the exact requested length.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.spill.is_empty() {
+            &mut self.inline[..self.used]
+        } else {
+            &mut self.spill
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_inline(&self) -> bool {
+        self.spill.is_empty()
+    }
+}
+
+impl<const N: usize> Drop for Scratch<N> {
+    fn drop(&mut self) {
+        if self.used != 0 {
+            self.inline[..self.used].fill(0);
+            std::hint::black_box(&self.inline[..self.used]);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Fields<'de> {
     object: bool,
