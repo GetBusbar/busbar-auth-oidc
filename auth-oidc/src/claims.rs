@@ -159,6 +159,15 @@ impl Verifier {
         claims: &impl Claims,
         now_unix: i64,
     ) -> Result<Identity, Rejection> {
+        if !self.id_token
+            && ["nonce", "at_hash", "c_hash", "s_hash"]
+                .iter()
+                .any(|c| claims.has(c) && !claims.is_null(c))
+        {
+            return Err(Rejection::Claims(
+                "ID token is not accepted as a bearer access token",
+            ));
+        }
         let single_audience = self.check_audience(claims)?;
         let exp = match claims.number("exp", f64::floor) {
             Some(exp) if exp.saturating_add(CLOCK_SKEW_SECS) > now_unix => exp,
