@@ -136,11 +136,9 @@ fn the_subject_config_admits_the_unsigned_operator_through_allow_untrusted() {
 #[test]
 fn the_subject_signing_keys_name_the_file_source_explicitly() {
     let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
-    assert!(!driver.contains(r#""signing_key": { "file""#));
+    assert!(driver.contains(r#""secrets": { "file": { "module": "file" } }"#));
     assert_eq!(
-        driver
-            .matches(r#""signing_key": { "module": "file", "settings": { "path""#)
-            .count(),
+        driver.matches(r#""signing_key": { "file":"#).count(),
         2,
         "the issuer's and core's signing keys"
     );
