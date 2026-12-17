@@ -30,6 +30,8 @@ pub(crate) struct Header {
     pub alg: SecureVec,
     /// The key id selecting which JWKS key signed this token.
     pub kid: Option<SecureVec>,
+    /// RFC 7515 §4.1.9 `typ` (e.g. `at+jwt` per RFC 9068, or `id_token` / `id+jwt`).
+    pub typ: Option<SecureVec>,
     /// RFC 7515 §4.1.11 `crit`: whether the producer marks any header parameter critical. This verifier implements
     /// none, so a non-empty `crit` is a refusal.
     pub crit: bool,
@@ -116,6 +118,10 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
                 .into_wiped(),
         ),
     };
+    let typ = match value.get("typ") {
+        None => None,
+        Some(v) => credential_json::string(v).map(Text::into_wiped),
+    };
     let (mut crit, mut strings) = (false, true);
     match value.get("crit") {
         None => {}
@@ -136,7 +142,12 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
             }
         }
     }
-    Ok(Header { alg, kid, crit })
+    Ok(Header {
+        alg,
+        kid,
+        typ,
+        crit,
+    })
 }
 
 /// Why a key cannot verify a token: what [`verify_signature`] found before any crypto ran. The words are built

@@ -159,14 +159,38 @@ impl Verifier {
         claims: &impl Claims,
         now_unix: i64,
     ) -> Result<Identity, Rejection> {
-        if !self.id_token
-            && ["nonce", "at_hash", "c_hash", "s_hash"]
+        self.validate_with_typ(claims, now_unix, None)
+    }
+
+    /// [`Self::validate`] with the JOSE header's `typ` parameter, when present.
+    ///
+    /// # Errors
+    /// [`Rejection::Expired`] for an `exp` in the past, [`Rejection::Claims`] for every other failure.
+    pub(crate) fn validate_with_typ(
+        &self,
+        claims: &impl Claims,
+        now_unix: i64,
+        header_typ: Option<&str>,
+    ) -> Result<Identity, Rejection> {
+        if !self.id_token {
+            let media = header_typ.map(strip_application_media_prefix);
+            let is_non_access_typ = media.is_some_and(|t| {
+                t.eq_ignore_ascii_case("id_token")
+                    || t.eq_ignore_ascii_case("id+jwt")
+                    || t.eq_ignore_ascii_case("secevent+jwt")
+                    || t.eq_ignore_ascii_case("logout+jwt")
+            });
+            let has_hash_claim = ["at_hash", "c_hash", "s_hash"]
                 .iter()
-                .any(|c| claims.has(c) && !claims.is_null(c))
-        {
-            return Err(Rejection::Claims(
-                "ID token is not accepted as a bearer access token",
-            ));
+                .any(|c| claims.has(c) && !claims.is_null(c));
+            // OIDC hash claims (`at_hash`, `c_hash`, `s_hash`) and explicit ID/event `typ` values
+            // reliably identify non-access tokens on bearer verification. Do not reject `nonce` here,
+            // because some IdPs (e.g. Keycloak, PingFederate) copy `nonce` into `typ: "JWT"` access tokens.
+            if is_non_access_typ || has_hash_claim {
+                return Err(Rejection::Claims(
+                    "ID token is not accepted as a bearer access token",
+                ));
+            }
         }
         let single_audience = self.check_audience(claims)?;
         let exp = match claims.number("exp", f64::floor) {
@@ -292,6 +316,16 @@ impl Verifier {
             ));
         }
         Ok(single)
+    }
+}
+
+/// Strip the optional `application/` media-type prefix from a JOSE `typ` parameter (RFC 7515 §4.1.9).
+fn strip_application_media_prefix(typ: &str) -> &str {
+    let trimmed = typ.trim();
+    if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("application/") {
+        &trimmed[12..]
+    } else {
+        trimmed
     }
 }
 

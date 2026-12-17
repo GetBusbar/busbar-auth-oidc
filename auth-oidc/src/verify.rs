@@ -130,8 +130,10 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
         }
         Some(Checked::Valid) => {}
     }
+    let header_typ = parts.header.typ.as_deref().map(text);
+    let result = verifier.validate_with_typ(&claims, now, header_typ);
     drop(parts);
-    match verifier.validate(&claims, now) {
+    match result {
         Ok(identity) => Ok(Verdict::Identity(identity)),
         Err(Rejection::Expired) => Ok(Verdict::Rejected {
             code: Deny::Expired,

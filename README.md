@@ -57,10 +57,10 @@ identity-providers:
     # max_admin_scope: ...         # per-provider admin ceiling, enforced by core
 
 auth:
-  chain: [corp-oidc]               # OIDC only; adding built-in `keys` also needs `auth.signing_key`
+  chain: [corp-oidc]               # OIDC only; adding built-in `keys` also needs `auth.signing_key` and an admin mint path (e.g. `admin_auth: [admin-tokens]`)
   role_bindings:
     corp-oidc:
-      "<idp-group>": { allowed_decisions: [<model>] }
+      "<idp-group>": { allowed_pools: [<pool>] }
 ```
 
 For a verifier-only deployment you need just `issuer`, `audience` and any verification settings. Hosted browser
@@ -112,7 +112,11 @@ Settings validation:
     and passed to the next auth in the chain. The unverified `iss` only selects the provider, and no key is
     fetched for it.
   - A JWT naming this provider's `issuer` is verified in full: signature, the RS256/ES256 allow-list, `aud`, and
-    `exp`/`nbf` with a 60 s clock skew. Any failure refuses the token, is logged with the reason, and stops the
+    `exp`/`nbf` with a 60 s clock skew. Explicit ID/event `typ` headers (`id_token`, `id+jwt`, `secevent+jwt`,
+    `logout+jwt`) and OIDC identity hash claims (`at_hash`, `c_hash`, `s_hash`) are also rejected; `nonce` is
+    permitted because some IdPs copy it into `typ: JWT` access tokens (so authorization-code ID tokens that
+    omit hash claims and carry `typ: JWT` or no `typ` with a matching `aud` must still be separated by using
+    distinct `audience` values). Any failure refuses the token, is logged with the reason, and stops the
     chain.
   - A token that no provider claims is refused at the end of the chain.
 - **Algorithms.** Only `RS256` (RSA, a 2048–8192-bit modulus) and `ES256` (EC P-256) are accepted. The plugin
