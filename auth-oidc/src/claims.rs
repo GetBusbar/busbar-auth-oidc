@@ -154,6 +154,7 @@ impl Verifier {
     ///
     /// # Errors
     /// [`Rejection::Expired`] for an `exp` in the past, [`Rejection::Claims`] for every other failure.
+    #[cfg(test)]
     pub(crate) fn validate(
         &self,
         claims: &impl Claims,
@@ -162,7 +163,7 @@ impl Verifier {
         self.validate_with_typ(claims, now_unix, None)
     }
 
-    /// [`Self::validate`] with the JOSE header's `typ` parameter, when present.
+    /// Validate the claims of a token with the JOSE header's `typ` parameter, when present.
     ///
     /// # Errors
     /// [`Rejection::Expired`] for an `exp` in the past, [`Rejection::Claims`] for every other failure.
