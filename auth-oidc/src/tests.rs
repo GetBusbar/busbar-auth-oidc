@@ -542,6 +542,88 @@ fn an_id_token_requires_numeric_issued_at_without_an_age_limit() {
 }
 
 #[test]
+fn bearer_verification_rejects_id_token_claims_and_types_while_allowing_nulls_and_nonce() {
+    let now = 1_800_000_000;
+    let b = bearer();
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+
+    for claim in ["at_hash", "c_hash", "s_hash"] {
+        let raw = claims(&format!(r#","{claim}":"v","iat":1799999999"#));
+        let doc = value(&raw);
+        assert_eq!(
+            b.validate(&doc, now),
+            Err(Rejection::Claims(
+                "ID token is not accepted as a bearer access token"
+            )),
+            "bearer must reject non-null {claim}"
+        );
+        let tok = jwt(HEADER, &raw, GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&tok)),
+            Deny::BadCredential,
+            "judge must reject non-null {claim}"
+        );
+
+        let null_doc = value(&claims(&format!(r#","{claim}":null,"iat":1799999999"#)));
+        assert!(
+            b.validate(&null_doc, now).is_ok(),
+            "bearer must accept {claim}: null"
+        );
+    }
+
+    // `at_hash` must still be rejected even when `typ` is RFC 9068 `at+jwt`.
+    let at_hdr = r#"{"alg":"RS256","kid":"k1","typ":"at+jwt"}"#;
+    let at_hash_tok = jwt(
+        at_hdr,
+        &claims(r#","at_hash":"h-1","iat":1799999999"#),
+        GOOD_SIG,
+    );
+    assert_eq!(
+        rejected_code(judged(&at_hash_tok)),
+        Deny::BadCredential,
+        "bearer judge must reject at_hash even with typ=at+jwt"
+    );
+
+    // Login ID token verifier still accepts nonce and hash claims.
+    let id_doc = value(&claims(
+        r#","nonce":"n-1","at_hash":"h-1","iat":1799999999"#,
+    ));
+    assert!(login.validate(&id_doc, now).is_ok());
+
+    // IdPs may copy `nonce` into `typ: JWT` (or untyped / `at+jwt`) access tokens; accept those.
+    let nonce_payload = claims(r#","nonce":"n-1","iat":1799999999"#);
+    for hdr in [
+        HEADER.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":"at+jwt"}"#.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":"application/at+jwt"}"#.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":123}"#.to_owned(),
+    ] {
+        let tok = jwt(&hdr, &nonce_payload, GOOD_SIG);
+        assert!(
+            matches!(judged(&tok), Ok(Verdict::Identity(_))),
+            "header {hdr} with nonce must verify"
+        );
+    }
+    let clean_payload = claims("");
+    for id_typ in [
+        "id_token",
+        "id+jwt",
+        "application/id+jwt",
+        "secevent+jwt",
+        "logout+jwt",
+    ] {
+        let hdr = format!(r#"{{"alg":"RS256","kid":"k1","typ":"{id_typ}"}}"#);
+        let tok = jwt(&hdr, &clean_payload, GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&tok)),
+            Deny::BadCredential,
+            "bearer judge must reject typ={id_typ}"
+        );
+    }
+}
+
+#[test]
 fn an_id_token_requires_a_valid_subject_even_with_an_oid() {
     let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
     let oid_bearer = plugin(r#","subject_claim":"oid""#);
