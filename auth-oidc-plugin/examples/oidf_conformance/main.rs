@@ -44,18 +44,18 @@
 //! requests to `/oauth/consent`. The browser then presses Approve (Deny for
 //! `user-rejects-authentication`) exactly as the old rig's browser did.
 //!
-//! THE VERDICT: `pass` only when every module the runner listed FINISHED with result PASSED.
-//! SKIPPED, REVIEW, WARNING, FAILED, INTERRUPTED and a module missing from the export are not
-//! passes; each is named. The suite's export, the runner log and every process log stay in
-//! `$CONFORMANCE_OUT`.
+//! THE VERDICT: each listed module needs one FINISHED/PASSED result from this run's export.
+//! Only the documented refusal can turn a REVIEW into a pass. The suite's export stays in a
+//! fresh `export-*` directory beside the runner and process logs in `$CONFORMANCE_OUT`.
 
 #![allow(
     clippy::needless_borrows_for_generic_args,
     reason = "a rig driver: paths are passed by reference to Command builders throughout"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -65,6 +65,8 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 mod subject_digest;
+#[cfg(test)]
+mod tests;
 
 type Res<T> = Result<T, String>;
 
@@ -154,14 +156,20 @@ struct Proc {
 }
 
 impl Proc {
-    fn spawn(mut cmd: Command, what: &str, log: PathBuf) -> Res<Self> {
+    fn spawn<const N: usize>(
+        mut cmd: Command,
+        what: &str,
+        log: PathBuf,
+        ports: [TcpListener; N],
+    ) -> Res<Self> {
         let out = fs::File::create(&log)
             .map_err(|e| format!("{what}: no log at {}: {e}", log.display()))?;
         let err = out.try_clone().map_err(|e| format!("{what}: {e}"))?;
-        let child = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err))
+            .stderr(Stdio::from(err));
+        drop(ports);
+        let child = cmd
             .spawn()
             .map_err(|e| format!("{what} did not start: {e}"))?;
         Ok(Self {
@@ -191,14 +199,18 @@ impl Drop for Proc {
     }
 }
 
-/// The last few KiB of a log, cut at a character boundary.
+/// Read at most the last 4000 bytes, tolerating partial or invalid UTF-8.
 fn tail(log: &Path) -> String {
-    let text = fs::read_to_string(log).unwrap_or_default();
-    let start = text.len().saturating_sub(4000);
-    let start = (start..=text.len())
-        .find(|i| text.is_char_boundary(*i))
-        .unwrap_or(0);
-    text[start..].to_owned()
+    fn suffix(log: &Path) -> std::io::Result<String> {
+        const LIMIT: u64 = 4000;
+        let mut file = fs::File::open(log)?;
+        let start = file.metadata()?.len().saturating_sub(LIMIT);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+    suffix(log).unwrap_or_default()
 }
 
 /// Poll `ready` until it holds, `proc` still running, for at most `secs`.
@@ -207,7 +219,7 @@ fn wait_until(what: &str, secs: u64, proc: &mut Proc, mut ready: impl FnMut() ->
     loop {
         proc.alive()?;
         if ready() {
-            return Ok(());
+            return proc.alive();
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -260,15 +272,50 @@ fn capture(cmd: &mut Command, what: &str) -> Res<String> {
     }
 }
 
-fn free_port() -> Res<u16> {
-    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("no free port: {e}"))?;
-    l.local_addr()
-        .map(|a| a.port())
-        .map_err(|e| format!("no free port: {e}"))
+fn reserve_port() -> Res<(TcpListener, u16)> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("no free port: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("no free port: {e}"))?;
+    Ok((listener, addr.port()))
+}
+
+/// These children need their URLs before startup and bind their own sockets. Retry the
+/// narrow handoff race with fresh reservations, rebuilding every URL for the new ports.
+fn retry_bind<T>(mut start: impl FnMut() -> Res<T>) -> Res<T> {
+    for _ in 0..2 {
+        match start() {
+            Err(e) if address_in_use(&e) => say("port already in use, retrying startup"),
+            result => return result,
+        }
+    }
+    start()
+}
+
+fn address_in_use(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    text.contains("address already in use")
+        || text.contains("addrinuse")
+        || (text.contains("port ") && text.contains("already in use"))
 }
 
 fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Res<()> {
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Publish only a complete document. Keep the staging file on the destination filesystem.
+fn publish(path: &Path, text: &str) -> Res<()> {
+    let temp = path.with_extension(unique_name("tmp"));
+    let error = |e| format!("{}: {e}", path.display());
+    let mut file = fs::File::create_new(&temp).map_err(error)?;
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    result.and_then(|()| fs::rename(&temp, path)).map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        error(e)
+    })
 }
 
 fn mkdir(path: &Path) -> Res<()> {
@@ -337,18 +384,15 @@ fn fetcher(program: &str) -> Command {
     cmd
 }
 
-/// The run's work dir (keys, the subject's config and its allow_untrusted plugins dir): a NEW
-/// directory under the job's project dir (else beside `out`), created exclusively (an existing path
-/// is refused, never reused) and private to this user (0700). [`main`] removes it at exit.
-fn work_dir(out: &Path) -> Res<PathBuf> {
-    let base = std::env::var_os("CI_PROJECT_DIR")
-        .map(PathBuf::from)
-        .or_else(|| out.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| out.to_path_buf());
+fn unique_name(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let work = base.join(format!(".oidf-work-{}-{nanos}", std::process::id()));
+    format!("{prefix}-{}-{nanos}", std::process::id())
+}
+
+/// Never reuse a previous run's directory, even if the generated name collides.
+fn fresh_dir(path: &Path) -> Res<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -356,8 +400,20 @@ fn work_dir(out: &Path) -> Res<PathBuf> {
         builder.mode(0o700);
     }
     builder
-        .create(&work)
-        .map_err(|e| format!("{}: {e}", work.display()))?;
+        .create(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The run's private keys and subject config live under the project dir, else beside `out`.
+fn work_dir(out: &Path) -> Res<PathBuf> {
+    let base = std::env::var_os("CI_PROJECT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| out.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| out.to_path_buf());
+    let work = std::path::absolute(base)
+        .map_err(|e| format!("CI_PROJECT_DIR: {e}"))?
+        .join(unique_name(".oidf-work"));
+    fresh_dir(&work)?;
     let tmp = work.join("tmp");
     mkdir(&tmp)?;
     let _ = CHILD_TMP.set(tmp);
@@ -449,6 +505,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
         .ok_or_else(|| {
             "CONFORMANCE_PYTHON is unset: the gate provides the pinned Python".to_owned()
         })?;
+    let python = std::path::absolute(python).map_err(|e| format!("CONFORMANCE_PYTHON: {e}"))?;
     let (jdk_layer, mongo_sum, mongo_arch) = match std::env::consts::ARCH {
         "aarch64" => (JDK_LAYER_AARCH64, MONGO_AARCH64, "aarch64"),
         "x86_64" => (JDK_LAYER_X86_64, MONGO_X86_64, "x86_64"),
@@ -965,60 +1022,71 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
     )?;
     let db = work.join("mongodb");
     mkdir(&db)?;
-    let mongo_port = free_port()?;
-    let mut mongo_cmd = child(&i.mongod);
-    mongo_cmd
-        .arg("--dbpath")
-        .arg(&db)
-        .args([
-            "--bind_ip",
-            "127.0.0.1",
-            "--wiredTigerCacheSizeGB",
-            "0.25",
-            "--port",
-        ])
-        .arg(mongo_port.to_string());
-    let mut mongo = Proc::spawn(mongo_cmd, "mongod", work.join("mongod.log"))?;
-    wait_until("mongod listening", 120, &mut mongo, || {
-        std::net::TcpStream::connect(("127.0.0.1", mongo_port)).is_ok()
+    let (mongo, mongo_port) = retry_bind(|| {
+        let (socket, mongo_port) = reserve_port()?;
+        let mut mongo_cmd = child(&i.mongod);
+        mongo_cmd
+            .arg("--dbpath")
+            .arg(&db)
+            .args([
+                "--bind_ip",
+                "127.0.0.1",
+                "--wiredTigerCacheSizeGB",
+                "0.25",
+                "--port",
+            ])
+            .arg(mongo_port.to_string());
+        let mut mongo = Proc::spawn(mongo_cmd, "mongod", work.join("mongod.log"), [socket])?;
+        wait_until("mongod listening", 120, &mut mongo, || {
+            std::net::TcpStream::connect(("127.0.0.1", mongo_port)).is_ok()
+        })?;
+        Ok((mongo, mongo_port))
     })?;
 
-    let port = free_port()?;
-    let base = format!("https://localhost:{port}");
-    let mut java = child(i.java_home.join("bin/java"));
-    java.env("JAVA_HOME", &i.java_home)
-        .env("SPRING_PROFILES_ACTIVE", "dev")
-        .arg("-Xmx640m")
-        .arg("-Djava.net.preferIPv4Stack=true")
-        .arg(format!("-Djavax.net.ssl.trustStore={}", trust.display()))
-        .arg("-Djavax.net.ssl.trustStorePassword=changeit")
-        .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
-        .arg(format!("-Dfintechlabs.base_url={base}"))
-        .arg(format!("-Dfintechlabs.base_mtls_url={base}"))
-        .arg(format!(
-            "-Dspring.mongodb.uri=mongodb://127.0.0.1:{mongo_port}/test_suite"
-        ))
-        .arg(format!(
-            "-Dspring.data.mongodb.uri=mongodb://127.0.0.1:{mongo_port}/test_suite"
-        ))
-        .arg("-Dserver.address=127.0.0.1")
-        .arg(format!("-Dserver.port={port}"))
-        .arg("-Dserver.ssl.enabled=true")
-        .arg(format!(
-            "-Dserver.ssl.key-store=file:{}",
-            pki_dir.join("suite.p12").display()
-        ))
-        .arg("-Dserver.ssl.key-store-password=changeit")
-        .arg("-Dserver.ssl.key-store-type=PKCS12")
-        .arg("-Dserver.ssl.key-alias=suite")
-        .arg("-jar")
-        .arg(&i.jar)
-        .arg("-Djdk.tls.maxHandshakeMessageSize=65536");
-    let mut server = Proc::spawn(java, "the suite server", work.join("suite-server.log"))?;
-    let api = format!("{base}/api/runner/available");
-    let ca = pki_dir.join("ca.pem");
-    wait_until("the suite API answering", 600, &mut server, || {
-        status_of(&api, &ca) == Some(200)
+    let (server, base) = retry_bind(|| {
+        let (socket, port) = reserve_port()?;
+        let base = format!("https://localhost:{port}");
+        let mut java = child(i.java_home.join("bin/java"));
+        java.env("JAVA_HOME", &i.java_home)
+            .env("SPRING_PROFILES_ACTIVE", "dev")
+            .arg("-Xmx640m")
+            .arg("-Djava.net.preferIPv4Stack=true")
+            .arg(format!("-Djavax.net.ssl.trustStore={}", trust.display()))
+            .arg("-Djavax.net.ssl.trustStorePassword=changeit")
+            .arg("-Djavax.net.ssl.trustStoreType=PKCS12")
+            .arg(format!("-Dfintechlabs.base_url={base}"))
+            .arg(format!("-Dfintechlabs.base_mtls_url={base}"))
+            .arg(format!(
+                "-Dspring.mongodb.uri=mongodb://127.0.0.1:{mongo_port}/test_suite"
+            ))
+            .arg(format!(
+                "-Dspring.data.mongodb.uri=mongodb://127.0.0.1:{mongo_port}/test_suite"
+            ))
+            .arg("-Dserver.address=127.0.0.1")
+            .arg(format!("-Dserver.port={port}"))
+            .arg("-Dserver.ssl.enabled=true")
+            .arg(format!(
+                "-Dserver.ssl.key-store=file:{}",
+                pki_dir.join("suite.p12").display()
+            ))
+            .arg("-Dserver.ssl.key-store-password=changeit")
+            .arg("-Dserver.ssl.key-store-type=PKCS12")
+            .arg("-Dserver.ssl.key-alias=suite")
+            .arg("-Djdk.tls.maxHandshakeMessageSize=65536")
+            .arg("-jar")
+            .arg(&i.jar);
+        let mut server = Proc::spawn(
+            java,
+            "the suite server",
+            work.join("suite-server.log"),
+            [socket],
+        )?;
+        let api = format!("{base}/api/runner/available");
+        let ca = pki_dir.join("ca.pem");
+        wait_until("the suite API answering", 600, &mut server, || {
+            status_of(&api, &ca) == Some(200)
+        })?;
+        Ok((server, base))
     })?;
     say(&format!("suite: up at {base}"));
     Ok(Suite {
@@ -1268,28 +1336,27 @@ fn boot_subject(
         &jwks_dir.join("jwks"),
         json!({ "keys": [keys.as_key.public_jwk(AS_KID)] }).to_string(),
     )?;
-    let jwks_port = free_port()?;
-    let mut stub = child("openssl");
-    stub.args(["s_server", "-quiet", "-WWW", "-accept"])
-        .arg(format!("127.0.0.1:{jwks_port}"))
-        .arg("-cert")
-        .arg(pki_dir.join("leaf.pem"))
-        .arg("-key")
-        .arg(pki_dir.join("leaf.key"))
-        .arg("-cert_chain")
-        .arg(pki_dir.join("ca.pem"))
-        .current_dir(&jwks_dir);
-    let mut jwks = Proc::spawn(stub, "the JWKS stub", work.join("jwks-stub.log"))?;
-    let jwks_url = format!("https://127.0.0.1:{jwks_port}/jwks");
     let ca = pki_dir.join("ca.pem");
-    wait_until("the JWKS stub serving", 30, &mut jwks, || {
-        status_of(&jwks_url, &ca) == Some(200)
+    let (jwks, jwks_url) = retry_bind(|| {
+        let (socket, jwks_port) = reserve_port()?;
+        let mut stub = child("openssl");
+        stub.args(["s_server", "-quiet", "-WWW", "-accept"])
+            .arg(format!("127.0.0.1:{jwks_port}"))
+            .arg("-cert")
+            .arg(pki_dir.join("leaf.pem"))
+            .arg("-key")
+            .arg(pki_dir.join("leaf.key"))
+            .arg("-cert_chain")
+            .arg(pki_dir.join("ca.pem"))
+            .current_dir(&jwks_dir);
+        let mut jwks = Proc::spawn(stub, "the JWKS stub", work.join("jwks-stub.log"), [socket])?;
+        let jwks_url = format!("https://127.0.0.1:{jwks_port}/jwks");
+        wait_until("the JWKS stub serving", 30, &mut jwks, || {
+            status_of(&jwks_url, &ca) == Some(200)
+        })?;
+        Ok((jwks, jwks_url))
     })?;
 
-    let data = free_port()?;
-    let admin_port = free_port()?;
-    let issuer = format!("https://127.0.0.1:{data}");
-    let admin = format!("http://127.0.0.1:{admin_port}");
     let ca_pem = fs::read_to_string(&ca).map_err(|e| e.to_string())?;
     let clients: Vec<Value> = keys
         .clients
@@ -1303,94 +1370,106 @@ fn boot_subject(
             })
         })
         .collect();
-    let config = json!({
-        "config_version": 1,
-        "listen": format!("127.0.0.1:{data}"),
-        "tls": { "cert": { "file": pki_dir.join("chain.pem") }, "key": { "file": pki_dir.join("leaf.key") } },
-        "admin_listen": format!("127.0.0.1:{admin_port}"),
-        "admin_listen_insecure_transport": { "accept": ["plaintext"], "reason": "OIDF conformance rig: loopback admin plane" },
-        "public_url": issuer,
-        "secrets": { "file": { "module": "file" } },
-        "store": { "module": "sqlite", "settings": { "db_path": dir.join("store.db") } },
-        "providers": { RESOURCE_MODEL: { "api_key": "none" } },
-        "plugins": {
-            "enabled": true,
-            "dir": plugins,
-            // Only for the rig-only operator module (examples/oidf_operator.rs); every other pack is the
-            // gate's harness-signed pack.
-            "trust": { "allow_untrusted": true },
-            "fetch": fetch_pins,
-        },
-        "outbound": { "block_private_addresses": false },
-        "issuer": {
-            "default_grant": [SCOPE],
-            "fapi2": true,
-            "signing_key": { "file": as_b64 },
-            "key_id": AS_KID,
-            "clients": clients,
-        },
-        // The protected resource: the decisions plane's own model listing (route 5,
-        // `GET /busbar/decisions/v1/models`, answered by the plane with no upstream), bound to the
-        // issuer's origin (CC-53: core issues only for a plane route's audience).
-        "decisions": {
-            "routes": { RESOURCE_ROUTE: { "audience": issuer } },
-            "models": { RESOURCE_MODEL: { "provider": RESOURCE_MODEL } },
-        },
-        "auth": {
-            "chain": ["keys", "oauth-resource"],
-            "admin_auth": ["oidf-operator"],
-            "signing_key": { "file": signing_input },
-            "role_bindings": {
-                "issuer": { SCOPE: { "allowed_decisions": [RESOURCE_MODEL] } },
-                "oauth-resource": { SCOPE: { "allowed_decisions": [RESOURCE_MODEL] } },
-                "oidf-operator": { "operator": { "admin_scope": "full" } },
-            },
-        },
-        "identity-providers": {
-            "oauth-resource": {
-                "module": "oidc",
-                "settings": {
-                    "issuer": issuer,
-                    "audience": issuer,
-                    "jwks_url": jwks_url,
-                    "ca_cert_pem": ca_pem,
-                    "role_claim": "scope",
-                },
-            },
-            "oidf-operator": { "module": "oidf-operator", "settings": {}, "max_admin_scope": "full" },
-        },
-    });
     let config_path = dir.join("config.yaml");
-    write(
-        &config_path,
-        serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n",
-    )?;
     write(
         &dir.join("providers.yaml"),
         format!("{RESOURCE_MODEL}:\n  protocol: jev\n  base_url: \"https://127.0.0.1:9\"\n"),
     )?;
-    let mut cmd = child(&bin);
-    cmd.arg("-c")
-        .arg(&config_path)
-        .arg("--providers")
-        .arg(dir.join("providers.yaml"))
-        .current_dir(&dir);
-    match std::env::var("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY") {
-        Ok(key) if !key.trim().is_empty() => {
-            cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", key.trim());
+    let (busbar, issuer, admin, meta_url) = retry_bind(|| {
+        let (data_socket, data) = reserve_port()?;
+        let (admin_socket, admin_port) = reserve_port()?;
+        let issuer = format!("https://127.0.0.1:{data}");
+        let admin = format!("http://127.0.0.1:{admin_port}");
+        let config = json!({
+            "config_version": 1,
+            "listen": format!("127.0.0.1:{data}"),
+            "tls": { "cert": { "file": pki_dir.join("chain.pem") }, "key": { "file": pki_dir.join("leaf.key") } },
+            "admin_listen": format!("127.0.0.1:{admin_port}"),
+            "admin_listen_insecure_transport": { "accept": ["plaintext"], "reason": "OIDF conformance rig: loopback admin plane" },
+            "public_url": issuer,
+            "secrets": { "file": { "module": "file" } },
+            "store": { "module": "sqlite", "settings": { "db_path": dir.join("store.db") } },
+            "providers": { RESOURCE_MODEL: { "api_key": "none" } },
+            "plugins": {
+                "enabled": true,
+                "dir": plugins,
+                // Only for the rig-only operator module (examples/oidf_operator.rs); every other pack is the
+                // gate's harness-signed pack.
+                "trust": { "allow_untrusted": true },
+                "fetch": fetch_pins,
+            },
+            "outbound": { "block_private_addresses": false },
+            "issuer": {
+                "default_grant": [SCOPE],
+                "fapi2": true,
+                "signing_key": { "file": as_b64 },
+                "key_id": AS_KID,
+                "clients": clients,
+            },
+            // The protected resource: the decisions plane's own model listing (route 5,
+            // `GET /busbar/decisions/v1/models`, answered by the plane with no upstream), bound to the
+            // issuer's origin (CC-53: core issues only for a plane route's audience).
+            "decisions": {
+                "routes": { RESOURCE_ROUTE: { "audience": issuer } },
+                "models": { RESOURCE_MODEL: { "provider": RESOURCE_MODEL } },
+            },
+            "auth": {
+                "chain": ["keys", "oauth-resource"],
+                "admin_auth": ["oidf-operator"],
+                "signing_key": { "file": signing_input },
+                "role_bindings": {
+                    "issuer": { SCOPE: { "allowed_decisions": [RESOURCE_MODEL] } },
+                    "oauth-resource": { SCOPE: { "allowed_decisions": [RESOURCE_MODEL] } },
+                    "oidf-operator": { "operator": { "admin_scope": "full" } },
+                },
+            },
+            "identity-providers": {
+                "oauth-resource": {
+                    "module": "oidc",
+                    "settings": {
+                        "issuer": issuer,
+                        "audience": issuer,
+                        "jwks_url": jwks_url,
+                        "ca_cert_pem": ca_pem,
+                        "role_claim": "scope",
+                    },
+                },
+                "oidf-operator": { "module": "oidf-operator", "settings": {}, "max_admin_scope": "full" },
+            },
+        });
+        write(
+            &config_path,
+            serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n",
+        )?;
+        let mut cmd = child(&bin);
+        cmd.arg("-c")
+            .arg(&config_path)
+            .arg("--providers")
+            .arg(dir.join("providers.yaml"))
+            .current_dir(&dir);
+        match std::env::var("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY") {
+            Ok(key) if !key.trim().is_empty() => {
+                cmd.env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", key.trim());
+            }
+            _ => {
+                cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY");
+            }
         }
-        _ => {
-            cmd.env_remove("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY");
-        }
-    }
-    let mut busbar = Proc::spawn(cmd, "busbar", work.join("busbar.log"))?;
-    let meta_url = format!("{issuer}/.well-known/oauth-authorization-server");
-    wait_until(
-        "busbar serving its authorization-server metadata",
-        180,
-        &mut busbar,
-        || status_of(&meta_url, &ca) == Some(200),
-    )?;
+        let mut busbar = Proc::spawn(
+            cmd,
+            "busbar",
+            work.join("busbar.log"),
+            [data_socket, admin_socket],
+        )?;
+        let meta_url = format!("{issuer}/.well-known/oauth-authorization-server");
+        wait_until(
+            "busbar serving its authorization-server metadata",
+            180,
+            &mut busbar,
+            || status_of(&meta_url, &ca) == Some(200),
+        )?;
+        Ok((busbar, issuer, admin, meta_url))
+    })?;
     let meta: Value = serde_json::from_str(&body_of(&meta_url, &ca)?)
         .map_err(|e| format!("the AS metadata: {e}"))?;
     write(&work.join("as-metadata.json"), meta.to_string())?;
@@ -1478,7 +1557,7 @@ fn plan_config(subject: &Subject, suite_base: &str, keys: &Keys) -> Value {
 
 /// Run the release's runner over the plan; its exit status and log.
 fn run_plan(i: &Instrument, suite: &Suite, config: &Path, export: &Path, log: &Path) -> Res<i32> {
-    mkdir(export)?;
+    fresh_dir(export)?;
     let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut child = child(&i.python)
@@ -1573,45 +1652,46 @@ fn listed_module(line: &str) -> Option<String> {
 
 /// Every `test-log-*.json` of the plan export zips in `export`, unpacked with the pinned Python.
 fn exported(i: &Instrument, export: &Path, log: &Path) -> Res<Vec<Value>> {
+    // Address members by ZipInfo, not filename. Even two entries with the same
+    // archive path must reach judge separately instead of overwriting each other.
+    const UNPACK_LOGS: &str = r#"
+import pathlib, shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for n, entry in enumerate(archive.infolist()):
+        if not entry.is_dir() and pathlib.PurePosixPath(entry.filename).match("test-log-*.json"):
+            path = pathlib.Path(sys.argv[2]) / f"{n}.json"
+            with archive.open(entry) as src, path.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+"#;
     let unpacked = export.join("unpacked");
-    mkdir(&unpacked)?;
+    fresh_dir(&unpacked)?;
     let mut docs = Vec::new();
-    let mut zips: Vec<PathBuf> = fs::read_dir(export)
-        .map_err(|e| format!("{}: {e}", export.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "zip"))
-        .collect();
+    let mut zips = Vec::new();
+    for entry in fs::read_dir(export).map_err(|e| format!("{}: {e}", export.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|x| x == "zip") {
+            zips.push(path);
+        }
+    }
     zips.sort();
     for (n, zip) in zips.iter().enumerate() {
         let dest = unpacked.join(n.to_string());
-        mkdir(&dest)?;
+        fresh_dir(&dest)?;
         run(
             child(&i.python)
-                .args(["-I", "-m", "zipfile", "-e"])
+                .args(["-I", "-c", UNPACK_LOGS])
                 .arg(zip)
                 .arg(&dest),
             &format!("unpacking {}", zip.display()),
             log,
         )?;
-        collect_logs(&dest, &mut docs)?;
-    }
-    Ok(docs)
-}
-
-fn collect_logs(dir: &Path, docs: &mut Vec<Value>) -> Res<()> {
-    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
-            collect_logs(&path, docs)?;
-            continue;
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with("test-log-") && name.ends_with(".json") {
+        for entry in fs::read_dir(&dest).map_err(|e| format!("{}: {e}", dest.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             docs.push(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?);
         }
     }
-    Ok(())
+    Ok(docs)
 }
 
 /// One module's outcome, as the suite reports it.
@@ -1675,16 +1755,22 @@ fn spec_refusal(doc: &Value) -> Result<String, String> {
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
     let field = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let mut reviews = 0;
     for e in results {
         let r = field(e, "result");
         let src = field(e, "src");
         match r.as_str() {
-            "REVIEW" if src == "ExpectInvalidRequestUriErrorPage" => {}
+            "REVIEW" if src == "ExpectInvalidRequestUriErrorPage" => reviews += 1,
             "FAILURE" | "WARNING" | "REVIEW" | "SKIPPED" | "INTERRUPTED" => {
                 return Err(format!("{r} {src} besides the refusal"));
             }
             _ => {}
         }
+    }
+    if reviews != 1 {
+        return Err(format!(
+            "expected one ExpectInvalidRequestUriErrorPage REVIEW, found {reviews}"
+        ));
     }
     let client2 = format!("client_id={}", client_id(1));
     let (at, request) = results
@@ -1743,13 +1829,20 @@ fn spec_refusal(doc: &Value) -> Result<String, String> {
     Ok("REVIEW judged PASS by owner ruling 9 Dec (spec refusal: HTTP 400 text/html invalid_request_uri, no location, no redirect, no callback)".into())
 }
 
-fn judge(planned: &[String], mut docs: Vec<Value>) -> Vec<Outcome> {
+fn judge(planned: &[String], docs: &[Value]) -> Res<Vec<Outcome>> {
+    let mut by_name = BTreeMap::new();
+    for doc in docs {
+        let name = doc
+            .pointer("/testInfo/testName")
+            .and_then(Value::as_str)
+            .ok_or("exported result has no module name")?;
+        if by_name.insert(name, doc).is_some() {
+            return Err(format!("duplicate result for module {name}"));
+        }
+    }
     let mut rows = Vec::new();
     for module in planned {
-        let at = docs.iter().position(|d| {
-            d.pointer("/testInfo/testName").and_then(Value::as_str) == Some(module.as_str())
-        });
-        let Some(at) = at else {
+        let Some(doc) = by_name.remove(module.as_str()) else {
             rows.push(Outcome {
                 module: module.clone(),
                 status: "NO-EXPORT".to_owned(),
@@ -1758,7 +1851,6 @@ fn judge(planned: &[String], mut docs: Vec<Value>) -> Vec<Outcome> {
             });
             continue;
         };
-        let doc = docs.swap_remove(at);
         let text = |p: &str| {
             doc.pointer(p)
                 .and_then(Value::as_str)
@@ -1766,9 +1858,9 @@ fn judge(planned: &[String], mut docs: Vec<Value>) -> Vec<Outcome> {
                 .to_owned()
         };
         let (status, mut result) = (text("/testInfo/status"), text("/testInfo/result"));
-        let mut reason = why(&doc);
+        let mut reason = why(doc);
         if module == SPEC_REFUSAL_MODULE && status == "FINISHED" && result == "REVIEW" {
-            match spec_refusal(&doc) {
+            match spec_refusal(doc) {
                 Ok(judged) => {
                     say(&format!("module {module}: {judged}"));
                     "PASSED".clone_into(&mut result);
@@ -1784,7 +1876,10 @@ fn judge(planned: &[String], mut docs: Vec<Value>) -> Vec<Outcome> {
             why: reason,
         });
     }
-    rows
+    if let Some(name) = by_name.keys().next() {
+        return Err(format!("unexpected result for module {name}"));
+    }
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1826,16 +1921,16 @@ fn run_all(out: &Path, work: &Path) -> Res<Ran> {
         &config,
         serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,
     )?;
-    let export = out.join("export");
-    let runner_log = out.join("runner.log");
+    let export = out.join(unique_name("export"));
+    let runner_log = work.join("runner.log");
     say(&format!("runner: {PLAN}"));
     let runner_exit = run_plan(&instrument, &suite, &config, &export, &runner_log)?;
     say(&format!("runner: exited {runner_exit}"));
-    let text = fs::read_to_string(&runner_log).unwrap_or_default();
+    let text = fs::read_to_string(&runner_log).map_err(|e| format!("runner.log: {e}"))?;
     let planned = planned_modules(&text)?;
     let docs = exported(&instrument, &export, &log)?;
     Ok(Ran {
-        rows: judge(&planned, docs),
+        rows: judge(&planned, &docs)?,
         runner_exit,
     })
 }
@@ -1883,9 +1978,16 @@ fn verdict(status: &str, armed: bool, reason: &str) -> Value {
 }
 
 fn main() -> ExitCode {
-    let Some(out) = std::env::var_os("CONFORMANCE_OUT").map(PathBuf::from) else {
+    let Some(out) = std::env::var_os("CONFORMANCE_OUT") else {
         eprintln!("oidf: CONFORMANCE_OUT is unset");
         return ExitCode::FAILURE;
+    };
+    let out = match std::path::absolute(out) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("oidf: CONFORMANCE_OUT: {e}");
+            return ExitCode::FAILURE;
+        }
     };
     if let Err(e) = mkdir(&out) {
         eprintln!("oidf: {e}");
@@ -1898,11 +2000,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let ran = run_all(&out, &work);
+    let ran = run_all(&out, &work).and_then(|ran| {
+        publish(&out.join("report.json"), &report(&ran.rows).to_string())?;
+        Ok(ran)
+    });
     let (verdict_doc, pass) = match ran {
         Ok(ran) => {
-            let doc = report(&ran.rows);
-            let _ = write(&out.join("report.json"), doc.to_string());
             let bad: Vec<String> = ran
                 .rows
                 .iter()
@@ -1930,6 +2033,7 @@ fn main() -> ExitCode {
     };
     // Process logs beside the verdict, for diagnosis.
     for name in [
+        "runner.log",
         "busbar.log",
         "suite-server.log",
         "mongod.log",
@@ -1948,8 +2052,11 @@ fn main() -> ExitCode {
     );
     // The keys, the subject config and the allow_untrusted plugins dir go with the run.
     let _ = fs::remove_dir_all(&work);
-    let text = serde_json::to_string_pretty(&verdict_doc).unwrap_or_default();
-    let _ = write(&out.join("verdict.json"), &text);
+    let text = format!("{verdict_doc:#}");
+    if let Err(e) = publish(&out.join("verdict.json"), &text) {
+        eprintln!("oidf: {e}");
+        return ExitCode::FAILURE;
+    }
     println!("{text}");
     if pass {
         ExitCode::SUCCESS

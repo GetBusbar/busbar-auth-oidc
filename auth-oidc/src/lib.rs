@@ -79,7 +79,7 @@ use busbar_plugin_sdk::typed::{
 use crate::claims::{Identity, Verifier};
 use crate::io::{HostIo, Io};
 use crate::keys::Provider;
-use crate::verify::{judge, Verdict};
+use crate::verify::{judge_with, Verdict};
 
 pub use crate::http::{errors, ERRORS};
 
@@ -98,8 +98,6 @@ pub struct Oidc {
     verifier: Verifier,
     /// The canonical settings, when `open` converted an older shape.
     settled: Option<String>,
-    /// The authorization endpoint discovery named at open, when the settings name none (stated once, row 26).
-    authorization: Option<String>,
 }
 
 impl std::fmt::Debug for Oidc {
@@ -118,7 +116,6 @@ impl Oidc {
             provider: Provider::new(cfg),
             verifier,
             settled: settled.canonical,
-            authorization: None,
         }
     }
 
@@ -148,20 +145,6 @@ impl Oidc {
         Ok(())
     }
 
-    /// INTERFACE-MOVE row 26: when the operator gave no `authorization_endpoint` (the issuer alone), the endpoint
-    /// the discovery document named at open, stated once as the open answer's last record (AUTHORIZATION_ENDPOINT);
-    /// core pins its origin for the generation as the one origin a browser login may be sent to. Nothing when the
-    /// setting is present (core reads it at its browser-redirect position) or discovery named none. Never re-stated
-    /// at refresh: a reload opens, discovers and states again.
-    fn discovered_authorization(&self) -> Option<String> {
-        if self.provider.config().authorization_endpoint.is_some() {
-            return None;
-        }
-        self.provider
-            .discovered()
-            .and_then(|found| found.authorization_endpoint.clone())
-    }
-
     /// The `refresh` body over any host: the seconds until the next refresh.
     async fn refreshed<I: Io>(&self, io: &I) -> Result<u64, Fail> {
         self.provider.refresh(io).await?;
@@ -180,9 +163,8 @@ impl Plugin for Oidc {
         Ok(Oidc::over(settled))
     }
 
-    async fn opened(mut self, cx: Ctx<'static>) -> Result<Self, Fail> {
+    async fn opened(self, cx: Ctx<'static>) -> Result<Self, Fail> {
         self.warm(&HostIo(cx)).await?;
-        self.authorization = self.discovered_authorization();
         Ok(self)
     }
 
@@ -337,10 +319,10 @@ impl Auth for Oidc {
                 return Err(Deny::BadCredential.into());
             }
         };
-        let keys = self.provider.keys();
-        match judge(
+        // The key set is read only for a token naming this issuer (`judge_with`).
+        match judge_with(
             &HostIo(cx),
-            keys.as_deref(),
+            || self.provider.keys(),
             &self.verifier,
             token,
             req.now_s,
@@ -388,8 +370,9 @@ impl Auth for Oidc {
         Ok(())
     }
 
+    /// Core reads a configured endpoint directly, or pins this discovery origin for the generation.
     fn authorization_endpoint(&self) -> Option<&str> {
-        self.authorization.as_deref()
+        self.provider.discovered_authorization()
     }
 }
 

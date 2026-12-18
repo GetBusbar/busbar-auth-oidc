@@ -214,13 +214,21 @@ impl Config {
                 "settings.issuer: must not have surrounding whitespace",
             ));
         }
-        // Browser login state stores the issuer's UTF-8 length in a u16.
-        if issuer.len() > usize::from(u16::MAX) {
+        let audience = required(value, "audience")?;
+        // The smallest supported JWS has a 20-byte encoded {"alg":"ES256"} header,
+        // two dots and an 86-byte encoded P-256 signature. The remaining unpadded
+        // base64url payload also bounds the issuer below the login state's u16 limit.
+        const MAX_PAYLOAD: usize = (crate::jwt::MAX_JWT_BYTES - 20 - 2 - 86) * 3 / 4;
+        // Either subject claim (sub or oid) needs one character. Count JSON escaping
+        // in both configured strings, including their four surrounding quotes.
+        const CLAIMS: usize = r#"{"iss":"","aud":"","sub":"x","exp":9e9}"#.len() - 4;
+        if issuer.len() + audience.len() > MAX_PAYLOAD
+            || CLAIMS + quoted(issuer).len() + quoted(audience).len() > MAX_PAYLOAD
+        {
             return Err(config_refusal(
-                "settings.issuer: must be at most 65535 bytes in UTF-8",
+                "settings.issuer and settings.audience: required claims cannot fit in a compact JWT",
             ));
         }
-        let audience = required(value, "audience")?;
         let config = Config {
             issuer: issuer.to_owned(),
             audience: audience.to_owned(),

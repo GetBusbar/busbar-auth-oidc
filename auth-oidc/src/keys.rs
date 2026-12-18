@@ -15,7 +15,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 
 use busbar_plugin_sdk::fail::{failed, Fail};
 use busbar_plugin_sdk::host::level;
@@ -114,7 +114,8 @@ fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url)
         .map_err(|_| format!("the discovery document's {name} is not a URL"))?;
     if url.chars().any(char::is_control)
-        || (name == "authorization_endpoint" && parsed.fragment().is_some())
+        || (matches!(name, "authorization_endpoint" | "token_endpoint")
+            && parsed.fragment().is_some())
     {
         return Err(format!(
             "the discovery document's {name} carries control characters or a fragment"
@@ -243,8 +244,9 @@ impl KeyEpoch {
             generation: u64,
             keys: Option<Weak<JwkSet>>,
         }
+        // Keep a few providers per thread so a chain can alternate issuers without locking.
         thread_local! {
-            static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+            static SEEN: RefCell<[Option<Seen>; 4]> = const { RefCell::new([const { None }; 4]) };
         }
         // Loaded before the locked read: a publication in between only makes the next read look again.
         let generation = self.generation.load(Ordering::Acquire);
@@ -252,8 +254,11 @@ impl KeyEpoch {
             let Ok(mut seen) = seen.try_borrow_mut() else {
                 return locked();
             };
-            if let Some(entry) = seen.as_ref() {
-                if entry.id == self.id && entry.generation == generation {
+            let index = seen
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|e| e.id == self.id));
+            if let Some(entry) = index.and_then(|i| seen[i].as_ref()) {
+                if entry.generation == generation {
                     match &entry.keys {
                         None => return None,
                         Some(keys) => {
@@ -265,7 +270,11 @@ impl KeyEpoch {
                 }
             }
             let keys = locked();
-            *seen = Some(Seen {
+            let slot = index.unwrap_or_else(|| {
+                seen.rotate_right(1);
+                0
+            });
+            seen[slot] = Some(Seen {
                 id: self.id,
                 generation,
                 keys: keys.as_ref().map(Arc::downgrade),
@@ -278,6 +287,8 @@ impl KeyEpoch {
 /// The issuer's configuration, published documents and shared diagnostics.
 pub(crate) struct Provider {
     cfg: Config,
+    /// The endpoint stated to core at open. Refreshes may replace all other metadata.
+    authorization: OnceLock<String>,
     published: RwLock<Published>,
     epoch: KeyEpoch,
     reports: Reports,
@@ -288,6 +299,7 @@ impl Provider {
     pub(crate) fn new(cfg: Config) -> Self {
         Provider {
             cfg,
+            authorization: OnceLock::new(),
             published: RwLock::default(),
             epoch: KeyEpoch::new(),
             reports: Reports::default(),
@@ -347,6 +359,9 @@ impl Provider {
     /// The request's `Fail`, or FAILED `F_PROTOCOL` for a document that is not usable. What was held stays.
     pub(crate) async fn warm_discovery<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let found = self.fetch_discovery(io).await?;
+        if let Some(url) = &found.authorization_endpoint {
+            self.authorization.get_or_init(|| url.clone());
+        }
         self.published
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -405,18 +420,9 @@ impl Provider {
             .or_else(|| found.and_then(|found| found.jwks_uri.as_deref()))
     }
 
-    /// The IdP authorize endpoint: configured, else discovered; `None` when neither names one.
-    ///
-    /// # Errors
-    /// The discovery `Fail`.
-    pub(crate) async fn authorization_endpoint<I: Io>(
-        &self,
-        io: &I,
-    ) -> Result<Option<String>, Fail> {
-        if let Some(url) = &self.cfg.authorization_endpoint {
-            return Ok(Some(url.clone()));
-        }
-        Ok(self.endpoints(io).await?.authorization_endpoint.clone())
+    /// Only open can supply a discovered redirect. A change (including from absent) needs a reload.
+    pub(crate) fn discovered_authorization(&self) -> Option<&str> {
+        self.authorization.get().map(String::as_str)
     }
 
     /// The IdP token endpoint: configured, else discovered; `None` when neither names one.
