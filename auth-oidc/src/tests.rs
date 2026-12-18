@@ -1870,6 +1870,7 @@ fn begin_refuses_what_it_cannot_serve() {
         &[],
         r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys"}"#,
     );
+    block_on(bare.warm_discovery(&host)).unwrap();
     let declined = run_login(&host, &bare, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
     assert_eq!(
         (declined.status(), declined.code()),
@@ -2048,6 +2049,7 @@ fn begin_stops_before_redirect_when_discovery_has_no_token_endpoint() {
     let p = provider("");
     let host = Host::new();
     host.answer(200, &[], UPDATED_DISCOVERY);
+    block_on(p.warm_discovery(&host)).unwrap();
     let error = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap_fail();
     assert_eq!(
         (error.status(), error.code()),
@@ -2056,10 +2058,11 @@ fn begin_stops_before_redirect_when_discovery_has_no_token_endpoint() {
 }
 
 #[test]
-fn begin_discovers_the_authorize_endpoint_once_and_holds_it() {
+fn begin_uses_the_authorize_endpoint_discovered_at_open() {
     let p = provider("");
     let host = Host::new();
     host.answer(200, &[], DISCOVERY);
+    block_on(p.warm_discovery(&host)).unwrap();
     for _ in 0..2 {
         let reply = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap();
         assert!(
@@ -2599,6 +2602,26 @@ fn plugin(extra: &str) -> Oidc {
     Oidc::over(migrate::settle(text.as_bytes()).unwrap())
 }
 
+/// [`plugin`] with a configured key URL and both browser endpoints.
+fn keyed_plugin(extra: &str) -> Oidc {
+    plugin(&format!(
+        r#","jwks_url":"https://idp.example.com/keys"{extra}{WIRED}"#
+    ))
+}
+
+/// The verdict on a good bearer token against the key set `oidc` holds now.
+fn held_verdict(oidc: &Oidc) -> Verdict {
+    let held = oidc.provider.keys();
+    judge(
+        &Host::new(),
+        held.as_deref(),
+        &bearer(),
+        &good_token(""),
+        NOW,
+    )
+    .unwrap()
+}
+
 #[test]
 fn the_configured_role_claim_becomes_identity_groups() {
     let oidc = plugin(r#","role_claim":"roles""#);
@@ -2656,9 +2679,7 @@ fn key_fetch_negotiates_a_jwk_set_and_discovery_negotiates_json() {
 
 #[test]
 fn warming_with_a_configured_key_url_survives_an_unreachable_provider() {
-    let oidc = plugin(&format!(
-        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-    ));
+    let oidc = keyed_plugin("");
     let host = Host::new();
     host.unreachable(NeedErr::Unavailable);
     block_on(oidc.warm(&host))
@@ -2763,9 +2784,7 @@ fn missing_provider_metadata_is_an_outage_with_status_and_retry_after() {
     host.answer(404, &[("retry-after", "30")], "Not Found");
     let discovery = block_on(plugin("").warm(&host)).unwrap_fail();
 
-    let oidc = plugin(&format!(
-        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-    ));
+    let oidc = keyed_plugin("");
     host.answer(404, &[("retry-after", "60")], "Not Found");
     let jwks = block_on(oidc.refreshed(&host)).unwrap_fail();
 
@@ -2790,9 +2809,7 @@ fn a_redirect_from_discovery_or_the_key_set_is_a_failure_and_no_hop_is_followed(
     );
     let discovery = block_on(plugin("").warm(&host)).unwrap_fail();
 
-    let oidc = plugin(&format!(
-        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-    ));
+    let oidc = keyed_plugin("");
     host.answer(307, &[("location", "https://127.0.0.1/keys")], "");
     let jwks = block_on(oidc.refreshed(&host)).unwrap_fail();
 
@@ -2954,9 +2971,7 @@ fn a_discovery_document_naming_another_issuer_refuses_the_boot() {
 
 #[test]
 fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_held_set_on_failure() {
-    let oidc = plugin(&format!(
-        r#","jwks_url":"https://idp.example.com/keys","jwks_ttl_secs":900{WIRED}"#
-    ));
+    let oidc = keyed_plugin(r#","jwks_ttl_secs":900"#);
     oidc.provider.hold_keys(
         parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"old","n":"$modulus","e":"AQAB"}]}"#)
             .unwrap()
@@ -2992,9 +3007,7 @@ fn refresh_replaces_the_key_set_states_the_next_refresh_and_keeps_the_held_set_o
 
 #[test]
 fn a_named_unsupported_curve_can_replace_the_held_signing_keys() {
-    let oidc = plugin(&format!(
-        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-    ));
+    let oidc = keyed_plugin("");
     oidc.provider.hold_keys(keys());
     let host = Host::new();
     let coordinate = b64(&[1; 48]);
@@ -3074,19 +3087,19 @@ fn overlapping_cold_discoveries_keep_and_return_the_installed_endpoints() {
         ..Host::new()
     };
     first.answer(200, &[], DISCOVERY);
-    let mut lookup = std::pin::pin!(p.authorization_endpoint(&first));
+    let mut lookup = std::pin::pin!(p.token_endpoint(&first));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(lookup.as_mut().poll(&mut cx).is_pending());
 
     let winner = Host::new();
-    winner.answer(200, &[], UPDATED_DISCOVERY);
-    let endpoint = block_on(p.authorization_endpoint(&winner)).unwrap();
+    winner.answer(200, &[], &DISCOVERY.replace("/token", "/current-token"));
+    let endpoint = block_on(p.token_endpoint(&winner)).unwrap();
     assert_eq!(
         endpoint.as_deref(),
-        Some("https://idp.example.com/current-authorize")
+        Some("https://idp.example.com/current-token")
     );
     assert_eq!(block_on(lookup).unwrap(), endpoint);
-    assert_eq!(p.discovered().unwrap().authorization_endpoint, endpoint);
+    assert_eq!(p.discovered().unwrap().token_endpoint, endpoint);
 }
 
 mod custody;
@@ -3698,22 +3711,9 @@ fn the_skipped_key_notice_is_rate_limited_and_names_only_kid_and_kty() {
 
 #[test]
 fn a_provider_that_moves_to_eddsa_and_withdraws_its_rsa_keys_stops_verifying_with_them() {
-    let oidc = plugin(&format!(
-        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-    ));
+    let oidc = keyed_plugin("");
     oidc.provider.hold_keys(keys());
-    let verdict = |oidc: &Oidc| {
-        let held = oidc.provider.keys();
-        judge(
-            &Host::new(),
-            held.as_deref(),
-            &bearer(),
-            &good_token(""),
-            NOW,
-        )
-        .unwrap()
-    };
-    assert!(matches!(verdict(&oidc), Verdict::Identity(_)));
+    assert!(matches!(held_verdict(&oidc), Verdict::Identity(_)));
     let host = Host::new();
     host.answer(200, &[], &format!(r#"{{"keys":[{OKP_KEY}]}}"#));
     assert!(
@@ -3724,27 +3724,14 @@ fn a_provider_that_moves_to_eddsa_and_withdraws_its_rsa_keys_stops_verifying_wit
         .provider
         .keys()
         .is_some_and(|held| held.keys.is_empty()));
-    assert_eq!(verdict(&oidc), Verdict::KeysStale);
+    assert_eq!(held_verdict(&oidc), Verdict::KeysStale);
 }
 
 #[test]
 fn a_refresh_with_only_malformed_unsupported_keys_retains_the_active_key_set() {
-    let oidc = plugin(&format!(
-        r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-    ));
+    let oidc = keyed_plugin("");
     oidc.provider.hold_keys(keys());
-    let verdict = |oidc: &Oidc| {
-        let held = oidc.provider.keys();
-        judge(
-            &Host::new(),
-            held.as_deref(),
-            &bearer(),
-            &good_token(""),
-            NOW,
-        )
-        .unwrap()
-    };
-    assert!(matches!(verdict(&oidc), Verdict::Identity(_)));
+    assert!(matches!(held_verdict(&oidc), Verdict::Identity(_)));
     for malformed in [
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519"}]}"#,
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"Aw"}]}"#,
@@ -3766,7 +3753,7 @@ fn a_refresh_with_only_malformed_unsupported_keys_retains_the_active_key_set() {
             "{malformed}: working keys must stay active"
         );
         assert!(
-            matches!(verdict(&oidc), Verdict::Identity(_)),
+            matches!(held_verdict(&oidc), Verdict::Identity(_)),
             "{malformed}: valid sign-ins must keep working"
         );
     }
@@ -3788,8 +3775,10 @@ fn a_refresh_with_only_malformed_unsupported_keys_retains_the_active_key_set() {
 
 /// What the open answer states after its settled bag (the AUTHORIZATION_ENDPOINT `opened` keeps, once the instance
 /// warmed).
-fn stated_authorization(oidc: &Oidc) -> Vec<String> {
-    oidc.discovered_authorization().into_iter().collect()
+fn stated_authorization(oidc: &Oidc) -> Vec<&str> {
+    busbar_plugin_sdk::typed::auth::Auth::authorization_endpoint(oidc)
+        .into_iter()
+        .collect()
 }
 
 #[test]

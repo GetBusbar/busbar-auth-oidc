@@ -76,9 +76,7 @@ fn promise_redirect_hop__discovery_redirect_to_private_loopback_or_metadata_is_r
 fn promise_redirect_hop__key_set_redirect_to_private_loopback_or_metadata_is_refused_and_never_dialled(
 ) {
     for &target in FORBIDDEN_TARGETS {
-        let oidc = plugin(&format!(
-            r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-        ));
+        let oidc = keyed_plugin("");
         let host = Host::new();
         host.answer(302, &[("location", target)], "");
         let fail = block_on(oidc.refreshed(&host)).unwrap_fail();
@@ -91,9 +89,7 @@ fn promise_redirect_hop__key_set_redirect_to_private_loopback_or_metadata_is_ref
 fn promise_redirect_hop__a_redirect_status_of_any_kind_never_leads_to_a_second_request() {
     // 301, 302, 303, 307 and 308 all carry a Location; none of them is a hop the plugin takes to a metadata host.
     for status in [301_u16, 302, 303, 307, 308] {
-        let oidc = plugin(&format!(
-            r#","jwks_url":"https://idp.example.com/keys"{WIRED}"#
-        ));
+        let oidc = keyed_plugin("");
         let host = Host::new();
         host.answer(
             status,
