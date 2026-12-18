@@ -10,6 +10,7 @@
 //! core refreshes once and asks again; this module never refetches on its own.
 
 use std::borrow::Cow;
+use std::ops::Deref;
 
 use crate::credential_json::{text, Claims, Fields, Scratch, INLINE_JWT_SCRATCH};
 use busbar_plugin_sdk::fail::{failed, Fail};
@@ -56,6 +57,21 @@ fn rejected(why: impl Into<Cow<'static, str>>) -> Verdict {
 pub(crate) fn judge<C: Crypto + ?Sized>(
     crypto: &C,
     keys: Option<&JwkSet>,
+    verifier: &Verifier,
+    token: &str,
+    now_s: u64,
+) -> Result<Verdict, Fail> {
+    judge_with(crypto, || keys, verifier, token, now_s)
+}
+
+/// [`judge`], reading the key set through `keys` only once the token routes to this issuer and its header is
+/// usable: another issuer's token (the rest of an `auth.chain`) reads no keys at all.
+///
+/// # Errors
+/// As [`judge`].
+pub(crate) fn judge_with<C: Crypto + ?Sized, K: Deref<Target = JwkSet>>(
+    crypto: &C,
+    keys: impl FnOnce() -> Option<K>,
     verifier: &Verifier,
     token: &str,
     now_s: u64,
@@ -108,7 +124,8 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
             "the header names critical extensions this verifier does not implement",
         ));
     }
-    let Some(keys) = keys else {
+    let held = keys();
+    let Some(keys) = held.as_deref() else {
         return Ok(Verdict::KeysStale);
     };
     let kid = parts.header.kid.as_deref().map(text);

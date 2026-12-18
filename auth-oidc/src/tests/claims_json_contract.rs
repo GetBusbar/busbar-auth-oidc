@@ -103,3 +103,47 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
         Deny::BadCredential
     );
 }
+
+/// The ID-token rules login COMPLETE applies (numeric `iat`, `azp` naming the client, `aud` naming only it), through
+/// the production `Fields` reader as `judge` runs them in login, not only through the test `sonic_rs::Value` impl.
+#[test]
+fn id_token_rules_hold_through_the_production_claims_reader() {
+    let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
+    let judged_id = |tail: &str| {
+        let payload = format!(r#"{{"iss":"{ISSUER}","sub":"s","exp":1900000000,{tail}}}"#);
+        judge(
+            &Host::new(),
+            Some(&keys()),
+            &login,
+            &jwt(HEADER, &payload, GOOD_SIG),
+            NOW,
+        )
+    };
+    for tail in [
+        r#""aud":"api://busbar","iat":1799999999"#,
+        r#""aud":"api://busbar","iat":1.5"#,
+        r#""aud":["api://busbar"],"iat":1"#,
+        r#""aud":"api://busbar","azp":"api://busbar","iat":1"#,
+    ] {
+        assert!(
+            matches!(judged_id(tail), Ok(Verdict::Identity(_))),
+            "{tail}"
+        );
+    }
+    for tail in [
+        r#""aud":"api://busbar""#,
+        r#""aud":"api://busbar","iat":"1799999999""#,
+        r#""aud":"api://busbar","iat":null"#,
+        r#""aud":"api://busbar","iat":true"#,
+        r#""aud":"api://busbar","azp":"other","iat":1"#,
+        r#""aud":"api://busbar","azp":null,"iat":1"#,
+        r#""aud":["api://busbar","other"],"iat":1"#,
+        r#""aud":["api://busbar","other"],"azp":"api://busbar","iat":1"#,
+    ] {
+        assert_eq!(
+            rejected_code(judged_id(tail)),
+            Deny::BadCredential,
+            "{tail}"
+        );
+    }
+}

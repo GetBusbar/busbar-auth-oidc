@@ -323,10 +323,10 @@ impl Verifier {
 /// Strip the optional `application/` media-type prefix from a JOSE `typ` parameter (RFC 7515 §4.1.9).
 fn strip_application_media_prefix(typ: &str) -> &str {
     let trimmed = typ.trim();
-    if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("application/") {
-        &trimmed[12..]
-    } else {
-        trimmed
+    // `get`, not indexing: byte 12 of an untrusted `typ` need not be a char boundary.
+    match (trimmed.get(..12), trimmed.get(12..)) {
+        (Some(prefix), Some(rest)) if prefix.eq_ignore_ascii_case("application/") => rest,
+        _ => trimmed,
     }
 }
 

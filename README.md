@@ -65,9 +65,9 @@ auth:
 
 For a verifier-only deployment you need just `issuer`, `audience` and any verification settings. Hosted browser
 sign-in at `/auth/token` also needs a `browser_login` block on the provider, a top-level `public_url` (absolute
-`https`, or `http` on a loopback host) and `auth.signing_key`. Set `authorization_endpoint` explicitly to an
-absolute `https` URL (or `http` on a loopback host). Busbar binds hosted login's redirect origin only from the provider's settings, and leaves
-the login unserved when none is configured, even if discovery would find one. The flow also needs a usable token
+`https`, or `http` on a loopback host) and `auth.signing_key`. Busbar pins the redirect origin from the configured
+`authorization_endpoint` or the endpoint discovered at open. If neither supplies a usable URL, browser login
+stays unavailable until a reload supplies one. The flow also needs a usable token
 endpoint, configured or discovered. See
 [docs/configuration.md](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#auth) for the
 full `identity-providers:`, `auth.chain`, `auth.role_bindings` and `browser_login` reference.
@@ -76,7 +76,7 @@ full `identity-providers:`, `auth.chain`, `auth.role_bindings` and `browser_logi
 
 | Setting | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `issuer` | string (URL) | yes | — | The IdP's issuer, exact-matched against the JWT `iss`. Must be an `http`/`https` URL with no query, fragment, control characters or surrounding whitespace, and at most 65535 bytes of UTF-8. Blank is refused. |
+| `issuer` | string (URL) | yes | — | The IdP's issuer, exact-matched against the JWT `iss`. Must be a nonblank `http`/`https` URL with no query, fragment, control characters or surrounding whitespace. The issuer, audience and other required claims must fit a 65,536-byte compact JWT after JSON escaping and base64url encoding. Even a minimal ES256 token allows only 49,071 bytes of payload JSON. |
 | `audience` | string | yes | — | Must be one of the values in the bearer's `aud` claim. Other audiences may appear beside it (RFC 9068). Blank is refused. |
 | `jwks_url` | string (URL) | no | discovered | The JWKS endpoint (`http`/`https`). When omitted, it is resolved at `open` from `<issuer>/.well-known/openid-configuration`, and a discovery failure refuses the boot. |
 | `role_claim` | string | no | `groups` | The claim mapped onto the identity's groups. Use `roles` for Entra app roles. |
@@ -86,7 +86,7 @@ full `identity-providers:`, `auth.chain`, `auth.role_bindings` and `browser_logi
 | `client_id` | string | no | `audience` | The OAuth `client_id` for browser login. The login `id_token` must list it as its only audience and, if `azp` is present, match it there. |
 | `client_secret` | secret (bound by core) | no | — | Core binds it as a secret reference (`{"$secret": n}`). The plugin reads the value only for the token exchange's form body and wipes it afterward. Omit it for a public client. |
 | `scopes` | list of strings | no | `[]` | Extra scopes requested at browser login, in addition to `openid`, which is always sent. Each entry must be one RFC 6749 §3.3 scope token. `null` is not accepted. |
-| `authorization_endpoint` | string (URL) | no | discovered | The IdP authorize endpoint for browser login (`http`/`https`, no fragment). Hosted login is served only when it is set explicitly as an absolute `https` URL (or `http` on a loopback host). |
+| `authorization_endpoint` | string (URL) | no | discovered | The IdP authorize endpoint for browser login, fixed at open. Use an absolute `https` URL (or `http` on a loopback host) without a fragment. |
 | `token_endpoint` | string (URL) | no | discovered | The IdP token endpoint for the browser-login code exchange (`http`/`https`, no fragment). |
 
 Settings validation:
@@ -167,8 +167,9 @@ an earlier revocation.
 
   The initial key-set fetch is best effort; core retries it through `refresh`.
 - **On `refresh`.** The key set is fetched again, and so is discovery while any endpoint is omitted. The last good
-  document is kept if a fetch fails. The next refresh is scheduled from `jwks_ttl_secs`. Browser login also retries
-  discovery when it needs an omitted endpoint and holds no document.
+  document is kept if a fetch fails. The next refresh is scheduled from `jwks_ttl_secs`. Browser login uses the
+  authorization endpoint configured or discovered at open. Reload to pick up a new or changed redirect endpoint.
+  Login can still retry discovery for the token endpoint when it holds no document.
 - **Key withdrawal.** A successful `{"keys":[]}` response withdraws all signing keys. So does a set whose
   well-formed keys are all of a type the plugin cannot verify, such as `OKP` or `AKP`, which are structurally
   validated first.
@@ -177,8 +178,8 @@ an earlier revocation.
   or only malformed entries. A JWK with duplicate member names is a malformed entry, and its valid siblings can
   still be published. A key set containing private or symmetric key material is refused outright.
 - **Body limit.** Response bodies from the IdP are capped at 1 MiB.
-- **Unusable discovered endpoints.** A discovered login endpoint that is not a usable URL (not `http`/`https`, or
-  a plaintext authorization URL outside loopback) is ignored with a warning. Among endpoint members, only an
+- **Unusable discovered endpoints.** The plugin ignores a discovered login URL with a fragment, an unsupported
+  scheme or a plaintext authorization URL outside loopback and logs a warning. Among endpoint members, only an
   unusable `jwks_uri` makes the whole document unusable.
 
 ### Browser login
@@ -259,8 +260,8 @@ This repository is a two-crate Cargo workspace:
 - `auth-oidc-plugin/` (`busbar-auth-oidc-plugin`) is the `cdylib` adapter. With the `dropped-in` feature it
   exports the single `busbar_plugin` symbol that Busbar loads in-process (`dlopen`, not a separate process).
 
-The plugin implements `verify`, `login` and `refresh`, and holds only the last accepted key set and discovery
-document. Core owns the verdict cache, secret redaction, refresh scheduling, single-flight and rate limiting, and
+The plugin implements `verify`, `login` and `refresh`. It holds the last accepted key set and discovery document
+and the authorization endpoint from open. Core owns the verdict cache, secret redaction, refresh scheduling, single-flight and rate limiting, and
 the login outage page. The plugin stores no data of its own, so it has no data marker.
 
 ## Build

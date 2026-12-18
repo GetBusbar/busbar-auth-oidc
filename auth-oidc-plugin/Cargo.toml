@@ -38,6 +38,11 @@ base64 = { workspace = true }
 # The OIDF FAPI2 conformance driver (examples/oidf_conformance) reads and writes the suite's JSON.
 serde_json = { workspace = true }
 
+# Exercise the driver's verdict and startup logic in the ordinary test suite.
+[[example]]
+name = "oidf_conformance"
+test = true
+
 # RIG ONLY, never shipped: the OIDF conformance rig's operator module (examples/oidf_operator.rs). Declared a library
 # example so the workspace keeps exactly one cdylib (the plugin); the rig builds it as a cdylib itself
 # (`cargo rustc --example oidf_operator --crate-type cdylib`), packs it unsigned and loads it only into the subject config

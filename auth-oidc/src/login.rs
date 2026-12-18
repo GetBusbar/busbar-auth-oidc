@@ -227,7 +227,7 @@ fn security(what: &'static str) -> Fail {
 /// The IF's login outcomes, as the `Fail` the call answers.
 pub(crate) async fn login<I: Io>(io: &I, provider: &Provider, step: Step) -> Result<Outcome, Fail> {
     match step {
-        Step::Begin(input) => begin(io, provider, &input).await,
+        Step::Begin(input) => begin(io, provider, &input),
         Step::Complete(input) => complete(io, provider, input).await,
     }
 }
@@ -239,7 +239,7 @@ fn not_a_connection() -> Fail {
     )
 }
 
-async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Outcome, Fail> {
+fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Outcome, Fail> {
     if input.connect {
         return Err(not_a_connection());
     }
@@ -259,18 +259,22 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Outc
         .ok_or_else(|| {
             invalid("the login carries no L_NONCE, so its id_token could not be bound to it")
         })?;
-    let Some(endpoint) = provider.authorization_endpoint(io).await? else {
+    let cfg = provider.config();
+    let Some(endpoint) = cfg
+        .authorization_endpoint
+        .as_deref()
+        .or_else(|| provider.discovered_authorization())
+    else {
         io.log(
             level::WARN,
             0,
-            "no authorization_endpoint is configured and the discovery document names no usable one; browser login refused",
+            "no authorization_endpoint was configured or discovered at open; browser login refused",
         );
         return Err(Fail::refused_because(
             refused::R_DENIED,
             "no authorization_endpoint is configured or discovered",
         ));
     };
-    let cfg = provider.config();
     if cfg.token_endpoint.is_none()
         && provider
             .discovered()
@@ -287,7 +291,7 @@ async fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Outc
     let state = state_of(&cfg.issuer, &verifier)?;
     drop(verifier);
     let url = authorize_url(
-        &endpoint,
+        endpoint,
         cfg.client_id(),
         &scope_value(&cfg.scopes, &extra),
         redirect_uri,
