@@ -62,13 +62,21 @@ fn key_rotation_is_visible_at_once() {
 /// Two providers on one thread never see each other's keys.
 #[test]
 fn key_reads_do_not_cross_providers() {
-    let a = provider("");
-    let b = Provider::new(settings(""));
-    b.hold_keys(JwkSet::default());
-    for _ in 0..3 {
-        assert_eq!(a.keys().expect("held").keys.len(), 1);
-        assert_eq!(b.keys().expect("held").keys.len(), 0);
+    let a = (KeyEpoch::new(), Arc::new(keys()));
+    let b = (KeyEpoch::new(), Arc::new(JwkSet::default()));
+    let mut reads = 0;
+    for _ in 0..READS {
+        for (epoch, set) in [&a, &b] {
+            let observed = epoch
+                .read(|| {
+                    reads += 1;
+                    Some(Arc::clone(set))
+                })
+                .expect("held");
+            assert!(Arc::ptr_eq(&observed, set));
+        }
     }
+    assert_eq!(reads, 2, "one locked read per provider");
 }
 
 /// Key selection: every key sharing a `kid`, in document order; a kidless token gets the one usable key of its

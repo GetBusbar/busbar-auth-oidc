@@ -1349,6 +1349,7 @@ fn the_discovery_document_must_name_the_issuer_it_was_asked_for() {
     // A login member that is not a usable URL is left out with a note; the key-set URL still serves.
     for bad in [
         r#""token_endpoint":"ftp://x/t""#,
+        r#""token_endpoint":"https://x/t#frag""#,
         r#""token_endpoint":7"#,
         r#""authorization_endpoint":"https://x/a#frag""#,
         r#""authorization_endpoint":"https://x/a ""#,
@@ -1492,12 +1493,12 @@ fn config_read_rejects_token_endpoint_with_fragment() {
 }
 
 #[test]
-fn the_issuer_must_fit_the_login_state_length_prefix() {
+fn the_issuer_and_audience_must_fit_a_minimal_compact_jwt() {
     let prefix = "https://issuer.example/";
-    let limit = usize::from(u16::MAX);
-    let path = "é".repeat((limit - prefix.len()) / 2);
-    let issuer = format!("{prefix}{path}");
-    assert_eq!(issuer.len(), limit);
+    let issuer = format!("{prefix}{}x", "é".repeat(24_498));
+    let payload = format!(r#"{{"iss":"{issuer}","aud":"{AUDIENCE}","sub":"x","exp":9e9}}"#);
+    let token = jwt(r#"{"alg":"ES256"}"#, &payload, &[0; 64]);
+    assert_eq!(token.len(), crate::jwt::MAX_JWT_BYTES);
     let settings_json =
         |issuer: &str| format!(r#"{{"issuer":"{issuer}","audience":"{AUDIENCE}"}}"#);
     let config = migrate::settle(settings_json(&issuer).as_bytes())
@@ -1509,6 +1510,12 @@ fn the_issuer_must_fit_the_login_state_length_prefix() {
     let fail = migrate::settle(settings_json(&oversized).as_bytes()).unwrap_err();
     assert_eq!(fail.code(), refused::R_CONFIG);
     assert!(fail.text().contains("settings.issuer"));
+
+    let escaped = settings_json(&issuer).replace(AUDIENCE, r#"api://busba\""#);
+    assert_eq!(
+        migrate::settle(escaped.as_bytes()).unwrap_err().code(),
+        refused::R_CONFIG
+    );
 }
 
 #[test]
@@ -3785,6 +3792,34 @@ fn stated_authorization(oidc: &Oidc) -> Vec<String> {
     oidc.discovered_authorization().into_iter().collect()
 }
 
+#[test]
+fn a_new_authorization_origin_takes_effect_only_on_reload() {
+    let host = Host::new();
+    let changed = DISCOVERY.replace("idp.example.com/authorize", "login.example.com/authorize");
+    let oidc = plugin("");
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.warm(&host)).unwrap();
+    host.answer(200, &[], &changed).answer(200, &[], JWKS);
+    block_on(oidc.refreshed(&host)).unwrap();
+    let reloaded = plugin("");
+    host.answer(200, &[], &changed).answer(200, &[], JWKS);
+    block_on(reloaded.warm(&host)).unwrap();
+    for (instance, expected) in [
+        (&oidc, "https://idp.example.com/authorize"),
+        (&reloaded, "https://login.example.com/authorize"),
+    ] {
+        assert_eq!(stated_authorization(instance), [expected]);
+        let reply = run_login(
+            &host,
+            &instance.provider,
+            auth::LOGIN_BEGIN,
+            &begin_input(&[]),
+        )
+        .unwrap();
+        assert!(texts(&reply, auth::tag::REDIRECT)[0].starts_with(&format!("{expected}?")));
+    }
+}
+
 /// INTERFACE-MOVE row 26: the operator gave the issuer alone; the endpoint discovery named at open is stated once.
 #[test]
 fn an_issuer_only_instance_states_its_discovered_authorization_endpoint_once() {
@@ -3829,6 +3864,16 @@ fn nothing_is_stated_when_discovery_named_no_authorization_endpoint() {
         .answer(200, &[], JWKS);
     block_on(oidc.warm(&host)).unwrap();
     assert!(stated_authorization(&oidc).is_empty());
+
+    host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+    block_on(oidc.refreshed(&host)).unwrap();
+    assert!(stated_authorization(&oidc).is_empty());
+    assert_eq!(
+        run_login(&host, &oidc.provider, auth::LOGIN_BEGIN, &begin_input(&[]))
+            .unwrap_fail()
+            .code(),
+        refused::R_DENIED
+    );
 
     let unreached = plugin(r#","jwks_url":"https://idp.example.com/keys""#);
     let host = Host::new();

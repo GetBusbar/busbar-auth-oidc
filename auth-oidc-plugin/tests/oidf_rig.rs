@@ -310,3 +310,15 @@ fn the_refusal_request_matches_client_two_exactly() {
     assert!(driver.contains(".split(['?', '&'])"));
     assert!(driver.contains(".any(|param| param == client2)"));
 }
+
+/// A JVM option after `-jar <jar>` is an application argument: the suite server's TLS handshake
+/// limit must precede `-jar` to reach the JVM.
+#[test]
+fn the_suite_servers_jvm_options_precede_the_jar() {
+    let driver = read("auth-oidc-plugin/examples/oidf_conformance/main.rs");
+    let option = driver
+        .find(r#".arg("-Djdk.tls.maxHandshakeMessageSize=65536")"#)
+        .expect("the handshake size option");
+    let jar = driver.find(r#".arg("-jar")"#).expect("the -jar flag");
+    assert!(option < jar, "the -D option precedes -jar");
+}
