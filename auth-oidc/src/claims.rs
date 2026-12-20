@@ -175,11 +175,16 @@ impl Verifier {
     ) -> Result<Identity, Rejection> {
         if !self.id_token {
             let media = header_typ.map(strip_application_media_prefix);
-            let is_non_access_typ = media.is_some_and(|t| {
-                t.eq_ignore_ascii_case("id_token")
-                    || t.eq_ignore_ascii_case("id+jwt")
-                    || t.eq_ignore_ascii_case("secevent+jwt")
-                    || t.eq_ignore_ascii_case("logout+jwt")
+            let is_event_typ = media.is_some_and(|t| {
+                t.eq_ignore_ascii_case("secevent+jwt") || t.eq_ignore_ascii_case("logout+jwt")
+            });
+            if is_event_typ {
+                return Err(Rejection::Claims(
+                    "event or logout token is not accepted as a bearer access token",
+                ));
+            }
+            let is_id_typ = media.is_some_and(|t| {
+                t.eq_ignore_ascii_case("id_token") || t.eq_ignore_ascii_case("id+jwt")
             });
             let has_hash_claim = ["at_hash", "c_hash", "s_hash"]
                 .iter()
@@ -187,7 +192,7 @@ impl Verifier {
             // OIDC hash claims (`at_hash`, `c_hash`, `s_hash`) and explicit ID/event `typ` values
             // reliably identify non-access tokens on bearer verification. Do not reject `nonce` here,
             // because some IdPs (e.g. Keycloak, PingFederate) copy `nonce` into `typ: "JWT"` access tokens.
-            if is_non_access_typ || has_hash_claim {
+            if is_id_typ || has_hash_claim {
                 return Err(Rejection::Claims(
                     "ID token is not accepted as a bearer access token",
                 ));
@@ -289,8 +294,8 @@ impl Verifier {
     /// can list only the configured client ID. `Ok(true)` for a string or a list of one, `Ok(false)` for a longer list.
     fn check_audience(&self, claims: &impl Claims) -> Result<bool, Rejection> {
         let trusted = self.audience.as_ref();
-        let (listed, single) = if let Some(aud) = claims.string("aud") {
-            (&*aud == trusted, true)
+        let (listed, non_string_member, single) = if let Some(aud) = claims.string("aud") {
+            (&*aud == trusted, false, true)
         } else {
             let (mut strings_only, mut trusted_present, mut untrusted_extra) = (true, false, false);
             let mut count = 0_usize;
@@ -302,10 +307,12 @@ impl Verifier {
             });
             let listed =
                 list && strings_only && trusted_present && !(self.id_token && untrusted_extra);
-            (listed, count == 1)
+            (listed, list && !strings_only, count == 1)
         };
         if !listed {
-            return Err(Rejection::Claims(if self.id_token {
+            return Err(Rejection::Claims(if non_string_member {
+                "token 'aud' array contains a non-string member"
+            } else if self.id_token {
                 "ID token 'aud' must contain only the configured client ID"
             } else {
                 "token audience does not contain the configured audience"
