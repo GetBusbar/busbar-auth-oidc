@@ -76,6 +76,11 @@ pub(crate) fn judge_with<C: Crypto + ?Sized, K: Deref<Target = JwkSet>>(
     token: &str,
     now_s: u64,
 ) -> Result<Verdict, Fail> {
+    if token.len() > jwt::MAX_JWT_BYTES {
+        return Ok(Verdict::NotMine(Cow::Borrowed(
+            "the bearer exceeds the supported JWT size: not this provider's credential",
+        )));
+    }
     let Some(payload) = jwt::payload(token) else {
         return Ok(Verdict::NotMine(Cow::Borrowed(
             "the bearer is not a JWT: not this provider's credential",

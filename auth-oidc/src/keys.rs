@@ -194,12 +194,9 @@ pub(crate) fn skip_line(parsed: &Parsed, suppressed: u64) -> String {
     let names: Vec<String> = parsed
         .skipped
         .iter()
-        .map(|(kid, kty)| {
-            format!(
-                "kid={:?} kty={:?}",
-                kid.as_deref().map(log_name).unwrap_or_default(),
-                log_name(kty)
-            )
+        .map(|(kid, kty)| match kid.as_deref() {
+            Some(id) => format!("kid={:?} kty={:?}", log_name(id), log_name(kty)),
+            None => format!("kid=<absent> kty={:?}", log_name(kty)),
         })
         .collect();
     let accepted: Vec<&str> = VERIFIABLE.iter().map(|(kty, _)| *kty).collect();
