@@ -37,6 +37,17 @@ fn agree(cases: &[(Value, bool)]) {
 }
 
 #[test]
+fn the_subject_claim_description_explains_the_browser_login_requirement() {
+    let schema: Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema JSON");
+    let description = schema["properties"]["subject_claim"]["description"]
+        .as_str()
+        .expect("subject_claim description");
+    assert!(description.contains("Browser login"));
+    assert!(description.contains("requires a nonblank ASCII 'sub'"));
+    assert!(description.contains("even when 'oid' is pinned"));
+}
+
+#[test]
 fn the_schema_matches_the_settings_reader() {
     let minimal = json!({"issuer": "https://issuer.example", "audience": "api"});
     agree(&[
