@@ -592,10 +592,12 @@ fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
             failed::F_PROTOCOL,
             "the token endpoint's answer carries no id_token",
         )),
-        Some(v) if v.kind() == sonic_rs::JsonType::Null => Err(Fail::failed_because(
-            failed::F_PROTOCOL,
-            "the token endpoint's answer carries no id_token",
-        )),
+        Some(v) if v.kind() == busbar_plugin_sdk::json::JsonType::Null => {
+            Err(Fail::failed_because(
+                failed::F_PROTOCOL,
+                "the token endpoint's answer carries no id_token",
+            ))
+        }
         Some(v) => match credential_json::string(v) {
             Some(token) => Ok(token.into_wiped()),
             None => Err(Fail::failed_because(

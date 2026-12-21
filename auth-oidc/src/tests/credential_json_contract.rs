@@ -115,7 +115,7 @@ fn claims_route_by_last_issuer_and_keep_numeric_date_rounding() {
 #[test]
 fn nonce_and_header_unknown_contents_keep_native_depth_acceptance() {
     std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
+        .stack_size(8 * 1024 * 1024)
         .spawn(|| {
             for depth in [0, 1, 16, 252, 253, 254, 255, 256] {
                 let nested = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
