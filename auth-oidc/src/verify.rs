@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The full verification of one presented JWT: pure compute over the keys already fetched (IF §8.3 `verify`). Used
-//! by the bearer path and, with the `client_id` verifier, by the browser login's `id_token`.
-//!
-//! A token that is not a JWT, or whose (unverified) `iss` is not this provider's issuer, is not ours
-//! ([`Verdict::NotMine`], to the next auth in the chain); a JWT naming this provider's issuer is verified in full
-//! and any failure of the token is a refusal. A key id the held key set does not name is [`Verdict::KeysStale`]:
-//! core refreshes once and asks again; this module never refetches on its own.
+//! Synchronous JWT verification over held JWKS keys (shared by bearer verify and login `id_token`).
+//! Non-JWTs or other issuers return `NotMine`; unknown key IDs return `KeysStale` for core to refresh.
 
 use std::borrow::Cow;
 use std::ops::Deref;
@@ -23,22 +18,15 @@ use crate::io::Crypto;
 use crate::jwks::JwkSet;
 use crate::jwt::{self, Checked};
 
-/// What the verification of one token comes to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// Verified: the identity.
     Identity(Identity),
-    /// Not this provider's credential, and the words a debug line gives it.
     NotMine(Cow<'static, str>),
-    /// This provider's credential, and it fails: the refusal code (`BAD_CREDENTIAL` or `EXPIRED`) and the words a
-    /// log line gives it.
     Rejected {
-        /// The auth refusal.
         code: Deny,
-        /// Why, for a log line (never a token).
+        /// Safe log reason (never includes token material).
         why: Cow<'static, str>,
     },
-    /// The token names a key the held key set does not.
     KeysStale,
 }
 
@@ -49,11 +37,6 @@ fn rejected(why: impl Into<Cow<'static, str>>) -> Verdict {
     }
 }
 
-/// Judge `token` at `now_s` against `keys`, under `verifier`'s policy.
-///
-/// # Errors
-/// FAILED `F_UNAVAILABLE` when the clock cannot be trusted (an outage, never a verdict on the token), and the host's
-/// crypto failure. If the header is supported and no key set is held, [`Verdict::KeysStale`] asks the host to fetch one.
 pub(crate) fn judge<C: Crypto + ?Sized>(
     crypto: &C,
     keys: Option<&JwkSet>,
@@ -64,11 +47,7 @@ pub(crate) fn judge<C: Crypto + ?Sized>(
     judge_with(crypto, || keys, verifier, token, now_s)
 }
 
-/// [`judge`], reading the key set through `keys` only once the token routes to this issuer and its header is
-/// usable: another issuer's token (the rest of an `auth.chain`) reads no keys at all.
-///
-/// # Errors
-/// As [`judge`].
+/// Like [`judge`], but fetches keys lazily only after issuer routing and JOSE header validation pass.
 pub(crate) fn judge_with<C: Crypto + ?Sized, K: Deref<Target = JwkSet>>(
     crypto: &C,
     keys: impl FnOnce() -> Option<K>,
@@ -134,7 +113,6 @@ pub(crate) fn judge_with<C: Crypto + ?Sized, K: Deref<Target = JwkSet>>(
         return Ok(Verdict::KeysStale);
     };
     let kid = parts.header.kid.as_deref().map(text);
-    // What the last key tried made of the token. An empty selection asks the host to refresh the set.
     let mut checked = None;
     for key in keys.select(kid, alg) {
         checked = Some(jwt::verify_signature(crypto, &parts, key)?);

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! JWKS (JSON Web Key Set) model and verifying-key extraction. Pure data, no I/O (the fetch is [`crate::keys`]). A
-//! JWKS is the provider's set of PUBLIC signing keys, each tagged by `kid`; a JWT header's `kid` selects which one
-//! verified it. The key material is decoded once, when the set is parsed (once per refresh), never per request.
+//! JWKS parsing and verifying-key extraction; key material is decoded once per refresh.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,14 +10,11 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::jwt::{Why, ALG_ES256, ALG_RS256};
 
-/// The ONE list of key shapes this plugin can verify: JWK `kty` paired with the JWS `alg` it verifies. Parsing
-/// (which keys are admitted), key fitness and the kidless lone-key slots, and the verifier gate all derive from
-/// it, so they cannot drift. A JWK of any other `kty` (`OKP`, `AKP`, ...) is skipped at parse time.
+/// Single source of truth for verifiable `(kty, alg)` pairs; all other `kty` values are skipped at parse.
 pub(crate) const VERIFIABLE: [(&str, &str); 2] = [("RSA", ALG_RS256), ("EC", ALG_ES256)];
 
 const _: () = assert!(VERIFIABLE.len() == 2);
 
-/// The [`VERIFIABLE`] slot of `alg`, `None` when no admitted key shape verifies it.
 fn slot_for(alg: &str) -> Option<usize> {
     if alg == VERIFIABLE[0].1 {
         Some(0)
@@ -30,12 +25,10 @@ fn slot_for(alg: &str) -> Option<usize> {
     }
 }
 
-/// The `kty` that verifies `alg`, `None` when no admitted key shape does.
 pub(crate) fn kty_for(alg: &str) -> Option<&'static str> {
     slot_for(alg).map(|slot| VERIFIABLE[slot].0)
 }
 
-/// Whether `alg` is one this plugin can verify.
 pub(crate) fn supports_alg(alg: &str) -> bool {
     kty_for(alg).is_some()
 }
@@ -44,54 +37,36 @@ fn supports_kty(kty: &str) -> bool {
     VERIFIABLE.iter().any(|(k, _)| *k == kty)
 }
 
-/// Most skipped entries one [`Parsed`] remembers by name; the count is exact.
 const SKIPPED_SAMPLE: usize = 8;
-/// Maximum number of entries permitted in a JWKS `keys` array.
 pub(crate) const MAX_JWKS_KEYS: usize = 256;
 
-/// The decoded key material of one [`Jwk`]. `Unusable` preserves the reason for an unsupported key type or
-/// malformed material, including for a malformed entry retained alongside valid keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Material {
-    /// RSA modulus and public exponent, big-endian (from `n` and `e`).
+    /// Big-endian RSA modulus and public exponent.
     Rsa {
-        /// The modulus.
         n: Vec<u8>,
-        /// The public exponent.
         e: Vec<u8>,
     },
-    /// An EC public point in uncompressed SEC1 form `0x04 || X || Y` (from `x` and `y`).
+    /// Uncompressed SEC1 EC point (`0x04 || X || Y`).
     Ec {
-        /// `0x04 || X || Y`.
         point: Vec<u8>,
     },
-    /// The key material cannot be decoded.
     Unusable(&'static str),
 }
 
-/// One JSON Web Key, the subset this plugin's algorithms need. Unknown members (`x5c`, ...) are ignored.
 #[derive(Debug, Clone)]
 pub(crate) struct Jwk {
-    /// Key type: only the types in [`VERIFIABLE`] are admitted.
     pub kty: String,
-    /// Key id, matched exactly when the JWT header includes a `kid`.
     pub kid: Option<String>,
-    /// EC curve name (`P-256` for ES256).
     pub crv: Option<String>,
-    /// Public key use (RFC 7517 §4.2): a key marked `enc` never verifies a signature.
     pub key_use: Option<String>,
-    /// The one algorithm the key is for (RFC 7517 §4.4), when it names one.
     pub alg: Option<String>,
-    /// Whether key_ops permits verification, decided once when the key is parsed.
     pub verifies: bool,
-    /// The decoded material.
     pub material: Material,
 }
 
 impl Jwk {
-    /// Why this key may not verify a token signed with `alg`, `None` when it may: not encryption-only, an `alg`
-    /// absent or equal to it, `key_ops` absent or naming `verify`, and the key type `alg` needs (`RS256`: RSA,
-    /// `ES256`: EC on P-256; no other algorithm fits any key).
+    /// Returns the reason this key cannot verify `alg` (RFC 7517 §§4.2-4.4), or `None` if usable.
     pub(crate) fn unfit(&self, alg: &str) -> Option<Why> {
         if self.key_use.as_deref() == Some("enc") {
             return Some(Why::EncryptionOnly);
@@ -109,38 +84,26 @@ impl Jwk {
     }
 }
 
-/// A parsed JWKS: the provider's current set of signing keys.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JwkSet {
-    /// The parsed entries of the document's `keys` array.
     pub keys: Vec<Jwk>,
     by_kid: HashMap<String, Vec<usize>>,
-    /// The single usable signing key per [`VERIFIABLE`] entry, for kidless tokens.
+    /// Lone usable signing key per [`VERIFIABLE`] slot, used when a JWT omits `kid`.
     lone: [Option<usize>; VERIFIABLE.len()],
 }
 
-/// The keys a JWKS document holds, how many entries were malformed, and which were skipped for a key type this
-/// plugin cannot verify.
 #[derive(Debug)]
 pub(crate) struct Parsed {
-    /// The set.
     pub set: JwkSet,
-    /// Structurally malformed entries, including retained named keys with unusable material.
     pub malformed: usize,
-    /// Entries skipped because their `kty` is not in [`VERIFIABLE`] (never admitted to the set).
     pub unsupported: usize,
-    /// Up to a few of those, as (`kid`, `kty`): names only, never key material.
+    /// Sampled `(kid, kty)` pairs for skipped unsupported keys (names only, never key material).
     pub skipped: Vec<(Option<String>, String)>,
 }
 
 impl JwkSet {
-    /// Parse a JWKS document (the body of a `jwks_uri` GET). An empty array, one whose admitted keys cannot
-    /// sign, or one whose keys are all of a type this plugin cannot verify (not in [`VERIFIABLE`], skipped and
-    /// counted in [`Parsed::unsupported`]) withdraws the provider's signing keys. A nonempty array containing only
-    /// malformed entries is an error.
-    ///
-    /// # Errors
-    /// Text naming why the document is not a key set (never echoing it).
+    /// Parse a JWKS JSON body. A nonempty array of solely malformed entries is rejected; well-formed
+    /// unsupported key types or an empty array cleanly withdraw active signing keys.
     pub(crate) fn parse(body: &[u8]) -> Result<Parsed, &'static str> {
         let value: Value =
             sonic_rs::from_slice(body).map_err(|_| "the key set is not a JSON document")?;
@@ -194,9 +157,7 @@ impl JwkSet {
                 .iter()
                 .filter(|key| matches!(key.material, Material::Unusable(_)))
                 .count();
-        // Keys of a type this plugin cannot verify are a provider's well-formed keys, not malformed entries: a set
-        // of only those (a provider that moved to EdDSA and withdrew its RSA keys) withdraws the signing keys held,
-        // so the withdrawn keys stop verifying. Only a set that is nothing but malformed entries is refused.
+        // Well-formed unsupported keys (e.g. rollover to EdDSA) withdraw active keys; reject only if all malformed.
         if seen > 0 && seen == malformed {
             return Err("the key set holds only malformed entries");
         }
@@ -211,9 +172,7 @@ impl JwkSet {
         })
     }
 
-    /// The keys a token naming `kid`, signed with `alg`, is tried against: every key whose `kid` matches (RFC 7517
-    /// §4.5 lets more than one share one); for a token naming no kid, the set's single usable signing key for
-    /// `alg` if there is exactly one, else none.
+    /// Keys matching `kid` (RFC 7517 §4.5 allows duplicates), or the lone usable key for `alg` when `kid` is absent.
     pub(crate) fn select<'a>(
         &'a self,
         kid: Option<&'a str>,
@@ -232,7 +191,6 @@ impl JwkSet {
     }
 }
 
-/// A kidless token needs exactly one compatible signing key, fixed for each published snapshot.
 fn lone_signing_key(keys: &[Jwk], alg: &str) -> Option<usize> {
     let mut usable = keys.iter().enumerate().filter(|(_, key)| {
         key.unfit(alg).is_none() && !matches!(key.material, Material::Unusable(_))
@@ -252,9 +210,7 @@ fn contains_private_key(entry: &Value) -> bool {
     private.iter().any(|&name| entry.get(name).is_some())
 }
 
-/// Validate an unsupported public JWK entry (RFC 8037 §2 `OKP`, RFC 9881 `AKP`) before it may be
-/// counted as a legitimate rollover or authorize withdrawal of active signing keys. Returns
-/// `Some(kid)` when structurally well-formed, or `None` when malformed.
+// Validate unsupported public JWK types (RFC 8037 §2 OKP, RFC 9881 AKP) before counting them as a valid rollover.
 fn unsupported_public_jwk(entry: &Value, kty: &str) -> Option<Option<String>> {
     if !unique_names(entry.as_object()?) {
         return None;
@@ -289,8 +245,7 @@ fn unsupported_public_jwk(entry: &Value, kty: &str) -> Option<Option<String>> {
     }
 }
 
-/// Parse `key_ops` (RFC 7517 §4.3): absent or `null` is `Ok(None)`, an array of unique strings is
-/// `Ok(Some(ops))`, any other shape is `Err(())`.
+// RFC 7517 §4.3: `key_ops` must be absent, null, or an array of unique strings.
 fn parse_key_ops(entry: &Value) -> Result<Option<Vec<String>>, ()> {
     match entry.get("key_ops") {
         None => Ok(None),
@@ -310,14 +265,12 @@ fn parse_key_ops(entry: &Value) -> Result<Option<Vec<String>>, ()> {
     }
 }
 
-/// One `keys` entry as a [`Jwk`]; `None` when it is not a usable key.
 fn jwk(entry: &Value) -> Option<Jwk> {
     if !unique_names(entry.as_object()?) {
         return None;
     }
     let kty = entry.get("kty")?.as_str()?.to_owned();
     if kty.is_empty() || kty == "oct" {
-        // Discovery publishes public keys. A symmetric key cannot be published here.
         return None;
     }
     let kid = text(entry, "kid").ok()?;
@@ -329,7 +282,7 @@ fn jwk(entry: &Value) -> Option<Jwk> {
         .as_ref()
         .is_none_or(|ops| ops.iter().any(|op| op == "verify"));
     let mut material = material(entry, &kty, crv.as_deref());
-    // The host's RS256 verifier accepts 2048–8192-bit moduli.
+    // The host's RS256 verifier accepts 2048-8192-bit moduli.
     if let Material::Rsa { n, .. } = &material {
         let signing = key_use.as_deref() != Some("enc")
             && alg.as_deref().is_none_or(|name| name == ALG_RS256)
@@ -350,13 +303,12 @@ fn jwk(entry: &Value) -> Option<Jwk> {
     })
 }
 
-/// RFC 7517 §§5 and 5.1 permit a reader to reject duplicate names in a key or key set.
+// RFC 7517 §§5 and 5.1 permit rejecting duplicate member names in a key or key set.
 fn unique_names(object: &sonic_rs::Object) -> bool {
     let mut seen = HashSet::with_capacity(object.len());
     object.iter().all(|(name, _)| seen.insert(name))
 }
 
-/// A string member: absent or `null` is `Ok(None)`, any other type is `Err`.
 fn text(entry: &Value, name: &str) -> Result<Option<String>, ()> {
     match entry.get(name) {
         None => Ok(None),
@@ -365,14 +317,13 @@ fn text(entry: &Value, name: &str) -> Result<Option<String>, ()> {
     }
 }
 
-/// Decode one mandatory unpadded base64url JWK parameter.
 fn base64url_field(entry: &Value, name: &str, what: &'static str) -> Result<Vec<u8>, &'static str> {
     let encoded = text(entry, name)
         .ok()
         .flatten()
         .filter(|encoded| !encoded.is_empty())
         .ok_or(what)?;
-    // Unpadded base64url only: the sdk codec also reads a padded value, so padding is refused here.
+    // Refuse padding explicitly because the SDK base64url codec also accepts padded input.
     if encoded.contains('=') {
         return Err("a key member is not base64url");
     }
@@ -381,7 +332,6 @@ fn base64url_field(entry: &Value, name: &str, what: &'static str) -> Result<Vec<
         .ok_or("a key member is not base64url")
 }
 
-/// The key material `kty` names, decoded from the entry's base64url members.
 fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
     match kty {
         "RSA" => {
@@ -419,7 +369,7 @@ fn material(entry: &Value, kty: &str, crv: Option<&str>) -> Material {
                 Ok(y) => y,
                 Err(why) => return Material::Unusable(why),
             };
-            // RFC 7518 §§6.2.1.2–3: coordinates have the full width of the curve.
+            // RFC 7518 §§6.2.1.2-3: coordinates have the full width of the curve.
             let size = match crv {
                 "P-256" | "secp256k1" => Some(32),
                 "P-384" => Some(48),

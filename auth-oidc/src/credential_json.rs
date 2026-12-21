@@ -13,13 +13,10 @@ use sonic_rs::{
     from_slice_borrowed, from_slice_borrowed_native, BorrowedError, BorrowedRaw, JsonType,
 };
 
-/// Inline scratch size for JWT payload JSON decoding: covers typical ID and access tokens without
-/// a heap allocation, while bounding stack usage. Larger payloads spill to [`SecureVec`].
+/// Stack scratch size for typical JWT payloads; larger inputs spill to [`SecureVec`].
 pub(crate) const INLINE_JWT_SCRATCH: usize = 2048;
 
-/// Bounded, zeroizing scratch for borrowed JSON decoding: holds up to `N` bytes inline on the
-/// stack and falls back to [`SecureVec`] for larger inputs. Only the inline prefix lent to the
-/// decoder is wiped on drop (`SecureVec` wipes its own live extent on drop).
+/// Zeroizing decode scratch: inline up to `N` bytes on the stack, else spilled to [`SecureVec`].
 pub(crate) struct Scratch<const N: usize> {
     inline: [u8; N],
     used: usize,
@@ -27,7 +24,6 @@ pub(crate) struct Scratch<const N: usize> {
 }
 
 impl<const N: usize> Scratch<N> {
-    /// Allocate zeroed scratch of `len` bytes: inline when `len <= N`, else in [`SecureVec`].
     pub(crate) fn zeroed(len: usize) -> Self {
         if len <= N {
             Self {
@@ -44,7 +40,6 @@ impl<const N: usize> Scratch<N> {
         }
     }
 
-    /// The mutable scratch slice of the exact requested length.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         if self.spill.is_empty() {
             &mut self.inline[..self.used]
@@ -83,7 +78,7 @@ impl<'de> Deserialize<'de> for Fields<'de> {
                 f.write_str("a JSON object")
             }
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                // Room for eight members at once: a first push took room for four, and a fifth copied them.
+                // Pre-size for typical JWT claim counts to avoid the 4 -> 8 growth reallocation.
                 let mut members = Vec::with_capacity(map.size_hint().unwrap_or(8));
                 while let Some(key) = map.next_key::<&'de str>()? {
                     members.push((key, map.next_value::<BorrowedRaw<'de>>()?));
@@ -99,10 +94,8 @@ impl<'de> Deserialize<'de> for Fields<'de> {
 }
 
 impl<'de> Fields<'de> {
-    /// Read fields in document order, so the first match has the native JSON selection behavior.
+    /// Validate the full JSON document natively and read top-level object members in document order.
     pub(crate) fn read(input: &'de [u8], decoded: &'de mut [u8]) -> Result<Self, BorrowedError> {
-        // Complete native validation precedes any selection, even for unknown fields and scalars. A valid
-        // document whose first byte after JSON whitespace is `{` is an object; any other valid one has no members.
         let first = input
             .iter()
             .find(|b| !matches!(**b, b' ' | b'\t' | b'\n' | b'\r'));
@@ -113,8 +106,7 @@ impl<'de> Fields<'de> {
         }
     }
 
-    /// Select the last occurrence of each top-level name in JWT claims and JOSE headers
-    /// (RFC 7519 §4 and RFC 7515 §4).
+    /// Read top-level members in reverse order so `get` selects the last occurrence (RFC 7519 §4, RFC 7515 §4).
     pub(crate) fn read_jwt(
         input: &'de [u8],
         decoded: &'de mut [u8],
@@ -129,7 +121,6 @@ impl<'de> Fields<'de> {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<BorrowedRaw<'de>> {
-        // The reader orders the members. Select before interpreting the value's type.
         self.members
             .iter()
             .find(|(name, _)| *name == key)
@@ -137,8 +128,7 @@ impl<'de> Fields<'de> {
     }
 }
 
-/// A string value of a validated document: the document's own bytes when the value holds no escape (no copy is
-/// made), else the decoded text in a wiped buffer.
+/// Borrowed unescaped JSON string, or unescaped copy in a zeroizing buffer.
 pub(crate) enum Text<'a> {
     Plain(&'a str),
     Decoded(SecureVec),
@@ -155,7 +145,6 @@ impl Deref for Text<'_> {
 }
 
 impl Text<'_> {
-    /// The text in a wiped buffer of its own.
     pub(crate) fn into_wiped(self) -> SecureVec {
         match self {
             Text::Plain(plain) => SecureVec::from(plain.as_bytes()),
@@ -164,8 +153,6 @@ impl Text<'_> {
     }
 }
 
-/// The string `raw` is, `None` when it is not one. `raw` is a span of a document [`Fields::read`] validated, so a
-/// string holding no backslash is its own text between the quotes.
 pub(crate) fn string(raw: BorrowedRaw<'_>) -> Option<Text<'_>> {
     if raw.kind() != JsonType::String {
         return None;
@@ -185,8 +172,6 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("shared decoder returned UTF-8")
 }
 
-/// Hands `each` every element of the array `raw` is, in order: its text, or `None` for one that is not a string.
-/// `false` when `raw` is not an array.
 pub(crate) fn each_string(raw: BorrowedRaw<'_>, each: &mut dyn FnMut(Option<&str>)) -> bool {
     if raw.kind() != JsonType::Array {
         return false;
@@ -203,15 +188,12 @@ pub(crate) fn each_string(raw: BorrowedRaw<'_>, each: &mut dyn FnMut(Option<&str
     true
 }
 
-/// Policy accessors shared with the existing synthetic Value fixtures. Production implements
-/// them with borrowed spans, and only final verified identity facts become ordinary Strings.
 pub(crate) trait Claims {
     fn has(&self, key: &str) -> bool;
     fn is_null(&self, key: &str) -> bool;
     fn is_true(&self, key: &str) -> bool;
     fn is_number(&self, key: &str) -> bool;
     fn string(&self, key: &str) -> Option<Text<'_>>;
-    /// [`each_string`] over the array at `key`; `false` when `key` is absent or not an array.
     fn strings(&self, key: &str, each: &mut dyn FnMut(Option<&str>)) -> bool;
     fn number(&self, key: &str, round: fn(f64) -> f64) -> Option<i64>;
     fn object_has(&self, key: &str, child: &str) -> bool;
@@ -242,8 +224,7 @@ impl Claims for Fields<'_> {
             return None;
         }
         let input = raw.as_json().as_bytes();
-        // The decoder asks for scratch as long as its input. A date is no credential and a NumericDate is short,
-        // so the scratch is the stack's unless the number is longer than any date.
+        // Use stack scratch for normal NumericDate lengths; spill only for unusually long numbers.
         let (mut short, mut long) = ([0u8; 32], Vec::new());
         let decoded: &mut [u8] = match short.get_mut(..input.len()) {
             Some(scratch) => scratch,
@@ -252,8 +233,7 @@ impl Claims for Fields<'_> {
                 &mut long
             }
         };
-        // Value::as_number uses Sonic's native numeric conversion too. Do not substitute
-        // Rust's decimal parser or accept numeric strings through a coercing schema.
+        // Match Sonic's native numeric parsing (no decimal fallback or string coercion).
         from_slice_borrowed::<i64>(input, decoded).ok().or_else(|| {
             from_slice_borrowed::<f64>(input, decoded)
                 .ok()

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! What every request to the identity provider has in common: its error numbers, how an unreached destination and a
-//! non-2xx answer become a `Fail`, and the `Retry-After` the provider states.
-//!
-//! No secret reaches a Fail text or a log line: a refusal names the endpoint's role, the status and (for a token
-//! endpoint) its RFC 6749 `error` code as a short plain word, never a body, a URL path or a query.
+//! Shared HTTP constants, outage/refusal mapping, and `Retry-After` parsing for IdP requests.
+//! Failures name endpoint role, status, and allowlisted RFC 6749 error codes only (never bodies or paths).
 
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
@@ -20,40 +17,31 @@ use time::{Date, Month, Time, UtcDateTime};
 
 use crate::io::{Answer, Io};
 
-/// The error numbers this plugin's Fails and log lines carry (D_ERRORS, PLUGIN-ERROR-CODES r4); their docs text is
-/// `docs/diagnostics.json` (C-ERRORS). The number is the one the 1.5.5 diagnostic already had.
+/// Diagnostic error numbers emitted by this plugin.
 pub const ERRORS: &[u16] = &[errors::DESTINATION_REFUSED];
 
-/// The numbers in [`ERRORS`], by name.
+/// Named diagnostic error codes.
 pub mod errors {
-    /// An OIDC discovery, key-set or token endpoint was refused by the host's destination guard.
+    /// An OIDC discovery, key-set, or token endpoint was refused by the host destination guard.
     pub const DESTINATION_REFUSED: u16 = 4031;
 }
 
-/// The headers of a discovery request.
 pub(crate) const JSON_HEADERS: &[(&str, &[u8])] = &[("accept", b"application/json")];
 
-/// A JWKS can use its registered media type or ordinary JSON.
 pub(crate) const JWKS_HEADERS: &[(&str, &[u8])] =
     &[("accept", b"application/jwk-set+json, application/json")];
 
-/// The headers of the token request: a form body, a JSON answer.
 pub(crate) const FORM_HEADERS: &[(&str, &[u8])] = &[
     ("content-type", b"application/x-www-form-urlencoded"),
     ("accept", b"application/json"),
 ];
 
-/// The largest body any of these requests may answer.
 pub(crate) const MAX_BODY: u64 = 1 << 20;
 
-/// The roles of the provider endpoints this plugin calls.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Endpoint {
-    /// OpenID provider metadata.
     Discovery,
-    /// The provider's JSON Web Key Set.
     KeySet,
-    /// The token exchange.
     Token,
 }
 
@@ -67,14 +55,13 @@ impl Endpoint {
     }
 }
 
-/// Which endpoint roles have already raised a destination refusal in this instance.
+/// Deduplicates `DESTINATION_REFUSED` warning logs per endpoint role.
 #[derive(Default)]
 pub(crate) struct Reports {
     raised: Mutex<HashSet<Endpoint>>,
 }
 
 impl Reports {
-    /// Whether this is the first refusal for the endpoint's role.
     fn first(&self, endpoint: Endpoint) -> bool {
         self.raised
             .lock()
@@ -82,8 +69,6 @@ impl Reports {
             .insert(endpoint)
     }
 
-    /// The Fail for a request whose destination was not reached (or that the host refused to reach). The first
-    /// guard refusal for each endpoint role also raises the declared diagnostic, naming that destination's host.
     pub(crate) fn unreached<I: Io>(
         &self,
         io: &I,
@@ -108,8 +93,6 @@ impl Reports {
     }
 }
 
-/// The provider not serving: FAILED `F_UPSTREAM` with the provider's status as `FACT_BACKEND_STATUS` and its
-/// `Retry-After`, when it sent one, as `FACT_RETRY_AFTER_S` (core clamps and shows it, IF section 8.3 login outcomes).
 pub(crate) fn outage(endpoint: Endpoint, answer: &Answer, code: Option<&str>, now_s: u64) -> Fail {
     let name = endpoint.name();
     let fail = Fail::failed_because(
@@ -123,7 +106,6 @@ pub(crate) fn outage(endpoint: Endpoint, answer: &Answer, code: Option<&str>, no
     with_retry_after(fail, answer, now_s)
 }
 
-/// Carry a provider's delay on failed protocol responses as well as failed HTTP status codes.
 pub(crate) fn with_retry_after(mut fail: Fail, answer: &Answer, now_s: u64) -> Fail {
     let retry_after = answer
         .headers
@@ -139,7 +121,6 @@ pub(crate) fn with_retry_after(mut fail: Fail, answer: &Answer, now_s: u64) -> F
     fail
 }
 
-/// The status and any supplied error code as a Fail text names them.
 fn named(answer: &Answer, code: Option<&str>) -> String {
     match code {
         Some(c) => format!("status {}, error {c}", answer.status),
@@ -147,8 +128,7 @@ fn named(answer: &Answer, code: Option<&str>) -> String {
     }
 }
 
-/// A `Retry-After` header (RFC 9110 §10.2.3) as seconds from `now_s`: `delay-seconds` as stated, or the
-/// HTTP date's distance from now, floored at zero.
+/// Parse `Retry-After` (RFC 9110 §10.2.3) as delay-seconds or seconds from `now_s` (floored at 0).
 pub(crate) fn retry_after_at(value: &[u8], now_s: Option<u64>) -> Option<u64> {
     let text = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
@@ -159,7 +139,7 @@ pub(crate) fn retry_after_at(value: &[u8], now_s: Option<u64>) -> Option<u64> {
     Some(u64::try_from(at).unwrap_or(0).saturating_sub(now_s))
 }
 
-/// The three HTTP date forms in RFC 9110 §5.6.7, as Unix seconds.
+// RFC 9110 §5.6.7 HTTP-date formats as Unix seconds.
 fn http_date(text: &str, now_s: u64) -> Option<i64> {
     // The fixed widths keep the four-digit year unsigned.
     let format: &[BorrowedFormatItem<'_>] = match text.as_bytes() {

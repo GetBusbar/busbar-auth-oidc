@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE PROVIDER: what this instance holds of its identity provider between requests, and the two cold paths that
-//! fill it: the issuer's discovery document (`<issuer>/.well-known/openid-configuration`) and its key set (JWKS).
-//!
-//! Both are fetched in `open` and again in `refresh` (core schedules it on `F_NEXT_REFRESH_S`, and once after a
-//! KEYS_STALE verify), through the FETCH Need: never from `verify`, which is pure compute over the keys held here.
-//! Core owns the single-flight, the rate limit and the failure window of a refresh (IF §8.3); this module keeps no
-//! timer, no backoff, no ticket and no rate floor.
-//!
-//! The discovery document's own `issuer` must equal the issuer it was requested from (RFC 8414 §3.3).
-//! A failed refresh keeps serving the keys already held. A browser login can fetch keys for its own retry.
-//! Only `open` and core's `refresh` publish the keys used by subsequent requests.
+//! Provider discovery metadata and JWKS snapshot management.
+//! Discovery `issuer` must match the configured issuer (RFC 8414 §3.3); failed refreshes retain active keys,
+//! and only `open` and host-scheduled `refresh` publish keys for subsequent requests.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,27 +21,15 @@ use crate::http::{
 use crate::io::{Call, Io};
 use crate::jwks::{JwkSet, Parsed, VERIFIABLE};
 
-/// The endpoints the issuer's discovery document names, as far as this plugin reads them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Discovered {
-    /// The key-set URL.
     pub jwks_uri: Option<String>,
-    /// Where the browser is sent to log in.
     pub authorization_endpoint: Option<String>,
-    /// Where the authorization code is exchanged.
     pub token_endpoint: Option<String>,
 }
 
-/// Read a discovery document requested from `issuer`, and one note per login endpoint member it ignores.
-///
-/// Only the key-set URL can make the document unusable: `verify` depends on it. A browser-login member
-/// (`authorization_endpoint`, `token_endpoint`) that is not a usable URL is left out with a note, as if the document
-/// named none, so a provider whose login metadata is bad still serves bearer verification and no login is sent to
-/// it.
-///
-/// # Errors
-/// Text naming why the document is not usable (never echoing it): not a JSON object, an `issuer` that is not the
-/// issuer asked, a `jwks_uri` that is not a URL string.
+/// Parse discovery metadata (RFC 8414 §3.3). Invalid login endpoints are ignored with notes so bearer
+/// verification stays operational; invalid `issuer` or `jwks_uri` rejects the document.
 pub(crate) fn parse_discovery(
     body: &[u8],
     cfg: &Config,
@@ -103,8 +83,6 @@ pub(crate) fn parse_discovery(
     Ok((found, notes))
 }
 
-/// Validate the HTTP(S) endpoint and apply HTTPS outside loopback to the browser redirect.
-/// The host destination guard checks the addresses used for server-side requests.
 fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
     if url.trim() != url {
         return Err(format!(
@@ -146,28 +124,22 @@ fn endpoint_url(name: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Published together when a refresh changes the source of the keys. Readers clone the relevant `Arc`s
-/// and release the lock before verification or I/O.
+// Published atomically under one write lock so readers clone `Arc`s and drop the lock before I/O or crypto.
 #[derive(Default)]
 struct Published {
     keys: Option<Arc<JwkSet>>,
     found: Option<Arc<Discovered>>,
 }
 
-/// Seconds between two "skipped keys" log lines; a provider that keeps publishing them is counted, not repeated.
 const SKIP_LOG_INTERVAL_S: u64 = 300;
 
-/// Rate limiter for the skipped-key log line.
 #[derive(Default)]
 pub(crate) struct SkipLog {
-    /// Second of the last line written, 0 before the first.
     last_s: AtomicU64,
-    /// Lines withheld since that one.
     suppressed: AtomicU64,
 }
 
 impl SkipLog {
-    /// `Some(lines withheld since the last one)` when a line may be written at `now_s`, `None` when it is withheld.
     pub(crate) fn admit(&self, now_s: u64) -> Option<u64> {
         let last = self.last_s.load(Ordering::Relaxed);
         let due = last == 0 || now_s.saturating_sub(last) >= SKIP_LOG_INTERVAL_S;
@@ -184,12 +156,10 @@ impl SkipLog {
     }
 }
 
-/// A provider-supplied name made safe for one log line: no control characters, at most 64 characters.
 fn log_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
-/// The log line for skipped keys: `kid` and `kty` only, never key material.
 pub(crate) fn skip_line(parsed: &Parsed, suppressed: u64) -> String {
     let names: Vec<String> = parsed
         .skipped
@@ -389,13 +359,11 @@ impl Provider {
         Ok(Arc::new(found))
     }
 
-    /// Fill an empty discovery slot on demand. A concurrent publication wins even if this fetch failed.
     async fn endpoints<I: Io>(&self, io: &I) -> Result<Arc<Discovered>, Fail> {
         if let Some(found) = self.discovered() {
             return Ok(found);
         }
-        // Each suspended plugin call must own a pending host Need. Concurrent cold
-        // lookups issue their own GET and use whichever metadata was published first.
+        // Each suspended call must own a pending host Need; concurrent cold lookups race and keep first published.
         let fetched = self.fetch_discovery(io).await;
         let mut published = self
             .published
@@ -409,7 +377,6 @@ impl Provider {
         Ok(found)
     }
 
-    /// The key-set URL: the configured `jwks_url`, else the discovery document's `jwks_uri`.
     fn key_source<'a>(&'a self, found: Option<&'a Discovered>) -> Option<&'a str> {
         self.cfg
             .jwks_url
@@ -417,15 +384,10 @@ impl Provider {
             .or_else(|| found.and_then(|found| found.jwks_uri.as_deref()))
     }
 
-    /// Only open can supply a discovered redirect. A change (including from absent) needs a reload.
     pub(crate) fn discovered_authorization(&self) -> Option<&str> {
         self.authorization.get().map(String::as_str)
     }
 
-    /// The IdP token endpoint: configured, else discovered; `None` when neither names one.
-    ///
-    /// # Errors
-    /// The discovery `Fail`.
     pub(crate) async fn token_endpoint<I: Io>(&self, io: &I) -> Result<Option<String>, Fail> {
         if let Some(url) = &self.cfg.token_endpoint {
             return Ok(Some(url.clone()));
@@ -433,10 +395,6 @@ impl Provider {
         Ok(self.endpoints(io).await?.token_endpoint.clone())
     }
 
-    /// Install the key set at open. Discovery is already loaded if it was required.
-    ///
-    /// # Errors
-    /// The request's `Fail`, or FAILED `F_PROTOCOL` for a document that is not a key set.
     pub(crate) async fn warm_keys<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let found = self.discovered();
         let url = required_key_source(self.key_source(found.as_deref()))?;
@@ -444,11 +402,7 @@ impl Provider {
         Ok(())
     }
 
-    /// Re-fetch discovery and keys for the host. A changed source takes effect with its validated key set.
-    ///
-    /// # Errors
-    /// The failed discovery request when no prior document or configured JWKS URL can supply a source,
-    /// or the failure to identify, fetch or parse the key set.
+    /// Re-fetch discovery and keys; a changed key source commits atomically with its validated key set.
     pub(crate) async fn refresh<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let mut staged = None;
         if self.cfg.needs_discovery() {
@@ -488,11 +442,7 @@ impl Provider {
         Ok(())
     }
 
-    /// Select the keys for a browser login's retry. Any keys published since its first check win,
-    /// including an explicitly empty JWKS. Fetched keys belong to this login alone.
-    ///
-    /// # Errors
-    /// Source or key-fetch failures when no concurrent publication can serve the retry.
+    /// Fetch keys for a browser login retry without publishing them; concurrent refreshes take precedence.
     pub(crate) async fn login_keys<I: Io>(
         &self,
         io: &I,
@@ -533,7 +483,6 @@ impl Provider {
         fetched.map(|set| Some(Arc::new(set)))
     }
 
-    /// Fetch and parse a key set without publishing it.
     async fn fetch_keys<I: Io>(&self, io: &I, url: &str) -> Result<JwkSet, Fail> {
         let answer = self.get(io, url, Endpoint::KeySet).await?;
         let parsed = JwkSet::parse(&answer.body).map_err(|why| {
@@ -561,10 +510,6 @@ impl Provider {
         Ok(parsed.set)
     }
 
-    /// One GET of a document the issuer serves: discovery or the key set. At an origin the operator wrote it states
-    /// OPERATOR_INFRASTRUCTURE (`Config::egress_for`, declared at `check`); elsewhere the issuer class
-    /// (`Config::issuer_egress`: OPEN_WEB with the public roots only, or DEFAULT carrying the operator CA, its only
-    /// root, when the settings name one). Any non-2xx response means the provider failed to serve the document.
     async fn get<I: Io>(
         &self,
         io: &I,
@@ -595,7 +540,6 @@ impl Provider {
         Ok(answer)
     }
 
-    /// The destination-refusal reports, shared with the login's token call.
     pub(crate) fn reports(&self) -> &Reports {
         &self.reports
     }

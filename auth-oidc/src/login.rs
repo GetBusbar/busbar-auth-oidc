@@ -1,30 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The browser login: the OIDC authorization-code flow with PKCE (IF §8.3 `login`, `FB_LOGIN_REDIRECT`).
-//!
-//! **BEGIN** mints the login's PKCE pair (RFC 7636): 32 bytes from the host's DRBG, base64url without padding, are
-//! the `code_verifier` (43 characters, §4.1), and base64url-no-pad of its SHA-256 through the host's `digest` is the
-//! `code_challenge` (§4.2, S256). A DRBG or digest error is FAILED, never a fallback. It answers REDIRECT, the
-//! issuer's authorize URL (`response_type=code`, `client_id`, `redirect_uri`, `scope`, `state` = core's
-//! L_STATE_KEY, that `code_challenge` with `code_challenge_method=S256`, `nonce` = core's L_NONCE), and STATE, the
-//! issuer asked and the verifier, which core seals server side and hands back to COMPLETE.
-//!
-//! **STATE layout** (this plugin's own; core treats it as opaque bytes):
-//! `issuer length (2 bytes, big-endian) ‖ issuer (UTF-8) ‖ code_verifier (exactly 43 bytes, base64url alphabet)`.
-//! The length prefix makes the split unambiguous whatever bytes the issuer holds.
-//!
-//! **COMPLETE** takes the verifier from STATE only: a STATE that does not parse in that layout, carries no verifier,
-//! or names an issuer other than the configured one is REFUSED SECURITY_CHECK. It exchanges the callback's `code` at
-//! the token endpoint (`grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, the STATE's verifier as
-//! `code_verifier`, and the client secret when core bound one), binds the answer's `id_token` to core's L_NONCE,
-//! verifies it against the provider's keys with the `client_id` as its audience, and answers the identity.
-//!
-//! Core mints the state key and the nonce; core's L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase 2) are
-//! never read. The outcomes are the IF's (round 21): the provider not reached or answering an error is FAILED
-//! (F_UNAVAILABLE, F_TIMEOUT or F_UPSTREAM) with the provider's `Retry-After` as `FACT_RETRY_AFTER_S` when it sent
-//! one; a state, nonce or issuer check that fails is REFUSED SECURITY_CHECK; the provider declining the user is any
-//! other REFUSED. The plugin never chooses the page, the status or the delay core shows.
+//! OIDC browser login: authorization-code flow with S256 PKCE (RFC 7636).
+//! Sealed `STATE` layout (opaque to core): `u16_be(issuer.len()) || issuer_utf8 || 43-byte base64url verifier`.
 
 use crate::credential_json::{self, Claims, Fields};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -42,7 +20,7 @@ use crate::jwt;
 use crate::keys::Provider;
 use crate::verify::{judge, Verdict};
 
-/// Authorization callback error codes safe to name in logs (RFC 6749 §4.1.2.1 and OIDC Core §3.1.2.6).
+// Allowlisted callback error codes (RFC 6749 §4.1.2.1, OIDC Core 1.0 §3.1.2.6).
 const CALLBACK_ERRORS: &[&str] = &[
     "invalid_request",
     "unauthorized_client",
@@ -62,7 +40,7 @@ const CALLBACK_ERRORS: &[&str] = &[
     "registration_not_supported",
 ];
 
-/// The RFC 6749 §5.2 error codes a token endpoint answers a refused exchange with.
+// RFC 6749 §5.2 token endpoint error codes.
 const OAUTH_ERRORS: &[&str] = &[
     "invalid_request",
     "invalid_client",
@@ -72,14 +50,11 @@ const OAUTH_ERRORS: &[&str] = &[
     "invalid_scope",
 ];
 
-/// The random bytes a PKCE verifier is drawn from (RFC 7636 §4.1: a 32-octet sequence).
+// RFC 7636 §4.1: 32 random octets -> 43 unpadded base64url chars.
 const VERIFIER_OCTETS: usize = 32;
-/// The verifier's length: base64url without padding of [`VERIFIER_OCTETS`] bytes.
 pub(crate) const VERIFIER_LEN: usize = 43;
-/// The STATE's issuer-length prefix, in bytes (big-endian).
 const STATE_ISSUER_LEN: usize = 2;
 
-/// BEGIN's inputs.
 #[derive(Debug)]
 pub(crate) struct Begin {
     pub(crate) connect: bool,
@@ -89,45 +64,25 @@ pub(crate) struct Begin {
     pub(crate) scope: Option<String>,
 }
 
-/// COMPLETE's inputs.
 pub(crate) struct Complete {
     pub(crate) connect: bool,
     pub(crate) callback_query: Option<SecureVec>,
-    /// The STATE BEGIN answered (it holds the verifier), in a wiped holder.
     pub(crate) state: Option<SecureVec>,
     pub(crate) redirect_uri: Option<String>,
     pub(crate) nonce: Option<String>,
 }
 
-/// One login step's input.
 pub(crate) enum Step {
-    /// The redirect to the provider.
     Begin(Begin),
-    /// The callback from it.
     Complete(Complete),
 }
 
 impl Step {
-    /// The inputs of `step` as core sent them, read through `LoginIn::records`. A step other than BEGIN and
-    /// COMPLETE (a username and password) is not served. L_CODE_CHALLENGE and L_CODE_VERIFIER (retired, E01 phase
-    /// 2) are never read: the PKCE pair is this plugin's own, never core's.
-    ///
-    /// # Errors
-    /// `R_UNSUPPORTED` for another step, `R_INVALID` for records that do not frame or are not text.
     pub(crate) fn of(step: auth::Step, i: LoginIn<'_>) -> Result<Step, Fail> {
         Step::from_records(step, i.records())
     }
 
-    /// The inputs of `step` from core's L_* records in order, as the legacy record walk read them: every record is
-    /// judged before the step is, so a request that does not frame (`Malformed`) or an L_REDIRECT_URI,
-    /// L_STATE_KEY, L_NONCE, L_SCOPE or L_CALLBACK_QUERY that is not UTF-8 is `R_INVALID` whatever the step.
-    /// L_STATE is raw bytes and L_CONNECT is present whatever its body; a record read twice keeps the last.
-    /// L_RETURN_TO, L_USERNAME, L_PASSWORD and records a login does not name are not read. L_CHALLENGE and
-    /// L_PRIOR_GRANT (auth revision 2) are inputs of a caller-connection login only (a STYLE_CHALLENGE style), so
-    /// either one, whatever its body, makes the login a caller connection, which BEGIN and COMPLETE refuse.
-    ///
-    /// # Errors
-    /// `R_INVALID` for records that do not frame or are not text, then `R_UNSUPPORTED` for another step.
+    // Validate record framing and UTF-8 text records before checking the step so malformed input always yields R_INVALID.
     pub(crate) fn from_records<'a>(
         step: auth::Step,
         records: impl IntoIterator<Item = LoginRecord<'a>>,
@@ -151,9 +106,7 @@ impl Step {
                 }
                 LoginRecord::State(body) => state = Some(SecureVec::from(body)),
                 LoginRecord::Malformed => return Err(not_records()),
-                // Auth revision 2: only a caller connection of a STYLE_CHALLENGE style carries these. This plugin
-                // states no such style and serves redirect logins only, so the login is refused as a caller
-                // connection rather than served as if the records were not there.
+                // Challenge/prior-grant records belong to caller-connection flows; refuse rather than ignore.
                 LoginRecord::Challenge(_) | LoginRecord::PriorGrant(_) => connect = true,
                 LoginRecord::ReturnTo(_)
                 | LoginRecord::Username(_)
@@ -181,18 +134,14 @@ impl Step {
     }
 }
 
-/// The refusal of login records that do not frame or a text record that is not UTF-8: REFUSED R_INVALID with no
-/// text, what the legacy walk's `RecErr` answered.
 fn not_records() -> Fail {
     Fail::refused(refused::R_INVALID)
 }
 
-/// A text record's body, or `not_records`.
 fn text(body: &[u8]) -> Result<&str, Fail> {
     core::str::from_utf8(body).map_err(|_| not_records())
 }
 
-/// The refusal of a step this plugin does not serve (a username and password).
 pub(crate) fn not_served() -> Fail {
     Fail::refused_because(
         refused::R_UNSUPPORTED,
@@ -200,16 +149,12 @@ pub(crate) fn not_served() -> Fail {
     )
 }
 
-/// What one login step answers: BEGIN's redirect, or COMPLETE's verified identity.
 pub(crate) enum Outcome {
-    /// Send the browser to `url`; core seals `state` and hands it back to COMPLETE.
     Redirect {
-        /// The authorize URL.
         url: String,
-        /// The STATE, in this plugin's layout.
+        /// Sealed `STATE` bytes in this plugin's length-prefixed layout.
         state: SecureVec,
     },
-    /// The user logged in.
     Admit(Identity),
 }
 
@@ -221,10 +166,6 @@ fn security(what: &'static str) -> Fail {
     Deny::SecurityCheck.because(what)
 }
 
-/// One login step.
-///
-/// # Errors
-/// The IF's login outcomes, as the `Fail` the call answers.
 pub(crate) async fn login<I: Io>(io: &I, provider: &Provider, step: Step) -> Result<Outcome, Fail> {
     match step {
         Step::Begin(input) => begin(io, provider, &input),
@@ -302,12 +243,7 @@ fn begin<I: Io>(io: &I, provider: &Provider, input: &Begin) -> Result<Outcome, F
     Ok(Outcome::Redirect { url, state })
 }
 
-/// A fresh PKCE pair (RFC 7636 §4.1, §4.2): the `code_verifier`, base64url without padding of
-/// [`VERIFIER_OCTETS`] bytes from the host's DRBG ([`VERIFIER_LEN`] characters, in a wiped holder), and its S256
-/// `code_challenge`, base64url-no-pad of the verifier's SHA-256 through the host's `digest`.
-///
-/// # Errors
-/// FAILED F_UNAVAILABLE when the host's DRBG or digest fails: a login is never begun on a fallback.
+/// Generate an S256 PKCE `(verifier, challenge)` pair (RFC 7636 §§4.1-4.2) using host DRBG and SHA-256.
 pub(crate) fn pkce_pair<I: Io>(io: &I) -> Result<(SecureVec, String), Fail> {
     let mut octets = SecureVec::zeroed(VERIFIER_OCTETS);
     if io.random_into(&mut octets).is_err() {
@@ -349,11 +285,6 @@ pub(crate) fn pkce_pair<I: Io>(io: &I) -> Result<(SecureVec, String), Fail> {
     Ok((verifier, challenge))
 }
 
-/// The STATE BEGIN answers, in this plugin's layout (module docs): the issuer's length (2 bytes, big-endian), the
-/// issuer, then the verifier.
-///
-/// # Errors
-/// FAILED F_INTERNAL for an issuer longer than the length prefix can state.
 fn state_of(issuer: &str, verifier: &[u8]) -> Result<SecureVec, Fail> {
     let issuer = issuer.as_bytes();
     let len = u16::try_from(issuer.len()).map_err(|_| {
@@ -371,9 +302,6 @@ fn state_of(issuer: &str, verifier: &[u8]) -> Result<SecureVec, Fail> {
     Ok(state)
 }
 
-/// The issuer and the `code_verifier` a STATE in this plugin's layout holds; `None` for bytes in any other shape
-/// (no length prefix, a prefix past the end, or a tail that is not one [`VERIFIER_LEN`]-character base64url
-/// verifier).
 pub(crate) fn split_state(state: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = state.split_first_chunk::<STATE_ISSUER_LEN>()?;
     let (issuer, verifier) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
@@ -397,8 +325,6 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         );
         return Err(security("the login carries no nonce"));
     };
-    // The verifier comes from the STATE BEGIN answered, never from core: no STATE, one in another layout or one
-    // without a verifier is a failed state check, as is one begun for another issuer.
     let Some((issuer, verifier)) = input.state.as_deref().and_then(split_state) else {
         io.log(
             level::WARN,
@@ -501,7 +427,6 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
         max_body: MAX_BODY,
         trust: cfg.trust(),
         cert: None,
-        // G4-PRIVATE-IDP: the operator-infrastructure class at an origin the operator wrote, else 1.5.5's DEFAULT.
         egress: cfg.egress_for(&token_url, egress::DEFAULT),
     };
     let answer = io.call(&call).await.map_err(|e| {
@@ -603,8 +528,7 @@ fn missing_token_endpoint<I: Io>(io: &I) -> Fail {
     )
 }
 
-/// What a non-2xx token answer is: a 400 or 401 carrying an RFC 6749 §5.2 error code is the provider declining the
-/// login (REFUSED); anything else is the provider not serving (FAILED, with its Retry-After).
+// 400/401 with an allowlisted RFC 6749 §5.2 error declines the login; everything else is an outage.
 fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
     if matches!(answer.status, 400 | 401) {
         if let Some(code) = oauth_error(&answer.body) {
@@ -642,8 +566,6 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
     outage(Endpoint::Token, answer, None, io.now_s())
 }
 
-/// The RFC 6749 §5.2 error a token-endpoint `body` carries: the allow-listed code; `None` for any other string, or
-/// a body that is not a JSON object with a string `error`.
 fn oauth_error(body: &[u8]) -> Option<&'static str> {
     let mut decoded = SecureVec::zeroed(body.len());
     let value = Fields::read(body, &mut decoded).ok()?;
@@ -651,7 +573,6 @@ fn oauth_error(body: &[u8]) -> Option<&'static str> {
     OAUTH_ERRORS.iter().find(|c| ***c == *code).copied()
 }
 
-/// The `id_token` of a successful token answer, in a wiped holder.
 fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
     let mut decoded = SecureVec::zeroed(body.len());
     let value = Fields::read(body, &mut decoded).map_err(|_| {
@@ -685,9 +606,7 @@ fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
     }
 }
 
-/// The nonce binding: `Some(true)` when the id_token's (unverified) payload names `nonce` as its `nonce` claim, compared
-/// in constant time. The binding is checked before the signature only because it is cheap; the signature check
-/// then covers the claim. An unreadable compact payload or claims object yields `None`.
+/// Constant-time pre-check of the unverified `nonce` claim; signature verification follows and covers it.
 pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> Option<bool> {
     let payload = jwt::payload(id_token)?;
     let mut decoded = SecureVec::zeroed(payload.len());
@@ -700,8 +619,6 @@ pub(crate) fn nonce_binds(id_token: &str, nonce: &str) -> Option<bool> {
     })
 }
 
-/// The space-delimited `scope` value: always `openid` first, then the configured scopes and the login's `extra`
-/// ones, deduped (each entry as given). A blank entry is left out: a scope-token is never empty (RFC 6749 §3.3).
 pub(crate) fn scope_value(configured: &[String], extra: &[&str]) -> String {
     let mut scopes = String::from("openid");
     let mut seen = std::collections::HashSet::new();
@@ -718,8 +635,6 @@ pub(crate) fn scope_value(configured: &[String], extra: &[&str]) -> String {
     scopes
 }
 
-/// The OAuth authorization-code request URL at a validated, fragment-free `endpoint`. The generated parameters
-/// replace any values for the same names in the endpoint query. All other parameters retain their original encoding.
 pub(crate) fn authorize_url(
     endpoint: &str,
     client_id: &str,
