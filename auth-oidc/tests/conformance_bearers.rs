@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/// The runner creates each signed bearer from a named case specification at test time.
-/// Keep all of the plugin's signed authentication requests on that path.
 #[test]
 fn conformance_requests_use_runtime_bearers() {
     let cases = include_str!("../../testing/conformance/cases.toml");
@@ -13,7 +11,6 @@ fn conformance_requests_use_runtime_bearers() {
         for bearer in line.split("\"Bearer ").skip(1) {
             let (value, _) = bearer.split_once('"').expect("end of bearer header");
             if value == "not-a-jwt" {
-                // This rejection case deliberately sends a malformed bearer.
                 continue;
             }
             assert!(
@@ -26,12 +23,10 @@ fn conformance_requests_use_runtime_bearers() {
     assert!(count > 0, "the OIDC suite must send signed requests");
 }
 
-/// No signed token and no provider key is committed, in a header or in a provider's answer: the runner mints every
-/// token and serves every key set for the run.
 #[test]
 fn no_signed_token_or_key_is_committed_in_the_cases() {
     let cases = include_str!("../../testing/conformance/cases.toml");
-    // The base64url of `{"`, how every JOSE header starts.
+    // Base64url prefix of `{"`, how every JOSE header starts.
     let jose = concat!("ey", "J");
     for (at, line) in cases.lines().enumerate() {
         assert!(

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The embedded schema (what core validates the bound settings against before `check` and `open`) and the plugin's
-//! own settings reader agree on representative settings: each document is accepted by both or refused by both.
-//! The reader also checks URL validity and the issuer UTF-8 byte limit.
+//! Verifies parity between `settings.schema.json` and `Config::read`.
 
 use serde_json::{json, Value};
 

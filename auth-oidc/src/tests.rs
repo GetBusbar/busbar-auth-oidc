@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Unit tests over a scripted host: the claims rules, the JWKS and discovery readers, the settings shapes, the
-//! verify path (with a fake signature check, since the real one is the host's), the login and the refresh. The
-//! host-driven cases (describe, open, the real signature check) are `testing/conformance/cases.toml`.
-//!
-//! The scripted [`Host`] answers each request from a queue, records what was sent (the method, URL, body, egress
-//! class and trust handle) and every log line, and accepts a signature iff it is [`GOOD_SIG`]. Its requests can
-//! yield once to let a test interleave two operations.
+//! Unit tests over a scripted host covering claims, JWKS, discovery, settings, verify, login, and refresh.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -37,8 +31,7 @@ use crate::login::{self, authorize_url, nonce_binds, scope_value, split_state};
 use crate::verify::{judge, Verdict};
 use crate::{migrate, Oidc};
 
-/// `Result::unwrap_err` needs `T: Debug`, and the record `Reply` deliberately has no `Debug` (it may
-/// hold secrets). This takes the failure without ever formatting the success value.
+// `Reply` deliberately omits `Debug` because it can carry secrets.
 trait UnwrapFail {
     fn unwrap_fail(self) -> Fail;
 }
@@ -74,20 +67,16 @@ const MALFORMED_JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"incomplete"},{"kty"
 const DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/keys","authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token"}"#;
 const UPDATED_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com","jwks_uri":"https://idp.example.com/current-keys","authorization_endpoint":"https://idp.example.com/current-authorize"}"#;
 const SPARSE_DISCOVERY: &str = r#"{"issuer":"https://idp.example.com"}"#;
-/// A public provider whose key set is served on another host than the issuer (as Google's).
 const OFF_ORIGIN_DISCOVERY: &str =
     r#"{"issuer":"https://idp.example.com","jwks_uri":"https://keys.idp-cdn.example/certs"}"#;
 const OFF_ORIGIN_JWKS: &str = "https://keys.idp-cdn.example/certs";
-/// RFC 7636 Appendix B: the 32 octets the scripted DRBG answers, their base64url-no-pad verifier, and that
-/// verifier's S256 challenge.
+// RFC 7636 Appendix B PKCE test vector.
 const RFC_OCTETS: [u8; 32] = [
     116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77,
     105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
 ];
 const RFC_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const RFC_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-
-// ---------------------------------------------------------------------------------------------- the scripted host
 
 #[derive(Clone, Debug)]
 struct Sent {
@@ -107,22 +96,14 @@ struct Host {
     logs: Mutex<Vec<(u32, u16, String)>>,
     pause_calls: bool,
     pause_secret: bool,
-    /// What the DRBG answers (repeated to fill the buffer); `None` is a failed DRBG.
     rng: Option<[u8; 32]>,
-    /// A failing digest service.
     digest_fails: bool,
-    /// Every input the digest was asked to hash.
     digested: Mutex<Vec<Vec<u8>>>,
-    /// When set, the signature check accepts [`GOOD_SIG`] only under the RSA key with this modulus.
     only_rsa_n: Option<Vec<u8>>,
-    /// Every signature check the host was asked for: the algorithm and the key it was handed.
     checks: Mutex<Vec<(Sig, SeenKey)>>,
-    /// When set, core's destination rules for a FETCH (G4-PRIVATE-IDP), over the URLs `check` declared in the
-    /// operator-infrastructure class: see [`Host::guard_refuses`].
     guard: Option<Vec<String>>,
 }
 
-/// The key a scripted signature check was handed, owned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SeenKey {
     Rsa { n: Vec<u8>, e: Vec<u8> },
@@ -149,12 +130,7 @@ impl Host {
         }
     }
 
-    /// Whether core refuses `call` before any answer (`guard` set). An operator-infrastructure FETCH is admitted only
-    /// at the origin of a URL `check` declared in that class (busbar-kernel plugin_config/binder.rs `admit_network`:
-    /// the frozen CHECK endpoint, itself admitted only when the operator wrote its host and port at a declared
-    /// `fetch` position, plugin-loader instance/operator_hosts.rs). In the other classes this plugin states
-    /// (DEFAULT, OPEN_WEB) a private address is refused and a public one is not (busbar-core-connector guard.rs
-    /// `PRIVATE_REFUSED_IN`, `judge_address`).
+    // Mirrors host destination policy: OPERATOR_INFRASTRUCTURE requires declared origin; other classes refuse private IPs.
     fn guard_refuses(&self, call: &Call<'_>) -> bool {
         let Some(declared) = &self.guard else {
             return false;
@@ -263,8 +239,6 @@ impl Io for Host {
         Ok(())
     }
 
-    /// The scripted host knows one SHA-256, RFC 7636 Appendix B's (the real digest is the host's): any other
-    /// input or algorithm is a test bug, not an answer.
     fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec, CryptoErr> {
         if self.digest_fails {
             return Err(CryptoErr::Rng);
@@ -335,7 +309,6 @@ impl Io for Host {
     }
 }
 
-/// A URL's (scheme, host, port), the port its scheme's default when it states none.
 fn origin(url: &str) -> Option<(String, String, u16)> {
     let parsed = url::Url::parse(url).ok()?;
     Some((
@@ -345,7 +318,6 @@ fn origin(url: &str) -> Option<(String, String, u16)> {
     ))
 }
 
-/// Whether `url` names a private, loopback or link-local address literal (the scripted host resolves no name).
 fn private_address(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -383,13 +355,10 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-// ------------------------------------------------------------------------------------------------------ fixtures
-
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// A compact JWS over `header` and `payload` JSON, signed with `signature`.
 fn jwt(header: &str, payload: &str, signature: &[u8]) -> String {
     format!(
         "{}.{}.{}",
@@ -448,8 +417,6 @@ fn rejected_code(verdict: Result<Verdict, Fail>) -> Deny {
         other => panic!("expected a rejection, got {other:?}"),
     }
 }
-
-// ------------------------------------------------------------------------------------------------------- claims
 
 #[test]
 fn a_token_for_this_issuer_and_audience_is_an_identity_with_its_expiry() {
@@ -952,8 +919,6 @@ fn an_entra_groups_overage_is_refused_for_groups_and_not_for_roles() {
         .is_ok());
 }
 
-// ---------------------------------------------------------------------------------------------------- the verify
-
 #[test]
 fn a_token_that_is_not_ours_is_not_mine() {
     for token in [
@@ -1123,8 +1088,6 @@ fn a_key_that_cannot_sign_never_verifies() {
         assert_eq!(rejected_code(outcome), Deny::BadCredential, "{key}");
     }
 }
-
-// ----------------------------------------------------------------------------------------- the JWKS and discovery
 
 #[test]
 fn key_selection_distinguishes_an_absent_id_from_an_explicit_empty_id() {
@@ -1401,8 +1364,6 @@ fn overridden_discovery_fields_do_not_block_the_configured_endpoints() {
     assert!(found.authorization_endpoint.is_none() && found.token_endpoint.is_none());
 }
 
-// ------------------------------------------------------------------------------------------------- the settings
-
 #[test]
 fn the_retired_refetch_setting_and_nulls_are_dropped_and_the_canonical_form_is_a_fixed_point() {
     let old = format!(
@@ -1535,9 +1496,6 @@ fn discovery_matters_only_while_an_endpoint_is_unnamed() {
     );
 }
 
-// ------------------------------------------------------------------------------------------------------- the login
-
-/// One input record, its body coerced to a slice.
 fn rec(record: u16, body: &[u8]) -> (u16, &[u8]) {
     (record, body)
 }
@@ -1561,8 +1519,6 @@ fn begin_input(extra: &[(u16, &[u8])]) -> Vec<u8> {
     input(&all)
 }
 
-/// A STATE in the plugin's layout, built independently of it: the issuer's length (2 bytes, big-endian), the
-/// issuer, the verifier.
 fn sealed(issuer: &str, verifier: &str) -> Vec<u8> {
     let mut state = u16::try_from(issuer.len())
         .expect("short issuer")
@@ -1573,7 +1529,6 @@ fn sealed(issuer: &str, verifier: &str) -> Vec<u8> {
     state
 }
 
-/// COMPLETE's input with `state` as the STATE BEGIN answered.
 fn complete_with_state(query: &[u8], nonce: &[u8], state: &[u8]) -> Vec<u8> {
     input(&[
         rec(auth::tag::L_CALLBACK_QUERY, query),
@@ -1583,12 +1538,10 @@ fn complete_with_state(query: &[u8], nonce: &[u8], state: &[u8]) -> Vec<u8> {
     ])
 }
 
-/// COMPLETE's input for a login BEGIN started against `issuer` with the RFC 7636 verifier.
 fn complete_input(query: &[u8], nonce: &[u8], issuer: &str) -> Vec<u8> {
     complete_with_state(query, nonce, &sealed(issuer, RFC_VERIFIER))
 }
 
-/// The raw bodies of the `wanted` records.
 fn bodies(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<Vec<u8>> {
     Records::new(reply.as_bytes())
         .filter_map(Result::ok)
@@ -1597,8 +1550,6 @@ fn bodies(reply: &busbar_plugin_sdk::records::Reply, wanted: u16) -> Vec<Vec<u8>
         .collect()
 }
 
-/// The login records of `bytes` as the SDK's `LoginIn::records` walks them: every record in order, duplicates
-/// included, `Malformed` once where the framing breaks (the walk ends there).
 fn login_records(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
     let mut out = Vec::new();
     for rec in Records::new(bytes) {
@@ -1626,9 +1577,6 @@ fn login_records(bytes: &[u8]) -> Vec<LoginRecord<'_>> {
     out
 }
 
-/// The plugin's own step from core's L_* records, through the plugin's `Step::from_records` over the records the
-/// SDK's `LoginIn::records` walks (tests cannot construct a `LoginIn`). A step core does not define is refused
-/// R_UNSUPPORTED before the records are read, as the SDK's adapter does.
 fn parse_step(step: u32, bytes: &[u8]) -> Result<login::Step, Fail> {
     let step = match step {
         auth::LOGIN_BEGIN => TypedStep::Begin,
@@ -1639,8 +1587,6 @@ fn parse_step(step: u32, bytes: &[u8]) -> Result<login::Step, Fail> {
     login::Step::from_records(step, login_records(bytes))
 }
 
-/// A login outcome as the answer records the plugin's `login` writes: REDIRECT and STATE, or ID_SUBJECT, ID_GROUP*
-/// and ID_CLAIM(name)?.
 fn login_answer(outcome: login::Outcome) -> Reply {
     let mut reply = Reply::new();
     match outcome {
@@ -1658,7 +1604,6 @@ fn login_answer(outcome: login::Outcome) -> Reply {
     reply
 }
 
-/// ID_GROUP* and ID_CLAIM(name)? of an admitted identity.
 fn identity_records(reply: &mut Reply, identity: &Identity) -> Result<(), Full> {
     for group in &identity.groups {
         reply.put_text(tag::ID_GROUP, group)?;
@@ -1669,8 +1614,6 @@ fn identity_records(reply: &mut Reply, identity: &Identity) -> Result<(), Full> 
     Ok(())
 }
 
-/// The records of the plugin's verify answer for `identity` (its `verdict_answer`, after the subject the sink
-/// writes): the groups and name, F_EXPIRES_AT_S, VF_LIVE_UNTIL and the plugin's `stated_audience`.
 fn verdict_answer(reply: &mut Reply, identity: &Identity) -> Result<(), Full> {
     reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
     identity_records(reply, identity)?;
@@ -1878,11 +1821,6 @@ fn begin_refuses_what_it_cannot_serve() {
     );
 }
 
-/// Auth revision 2's L_CHALLENGE and L_PRIOR_GRANT belong only to a caller connection of a STYLE_CHALLENGE style,
-/// which this plugin does not state. Either one, whatever its body and without L_CONNECT, makes BEGIN and COMPLETE
-/// refuse the login with the released caller-connection refusal (REFUSED R_UNSUPPORTED and its text) before
-/// anything is sent; it is never served as a browser login that ignored them. A username-and-password step stays
-/// the released not-served refusal.
 #[test]
 fn challenge_and_prior_grant_are_refused_as_caller_connections_not_ignored() {
     let p = provider(WIRED);
@@ -1941,10 +1879,6 @@ fn challenge_and_prior_grant_are_refused_as_caller_connections_not_ignored() {
     assert!(run_login(&Host::new(), &p, auth::LOGIN_BEGIN, &begin_input(&[])).is_ok());
 }
 
-/// The login input is judged as the legacy record walk judged it: records that do not frame, or a text record
-/// (L_REDIRECT_URI, L_STATE_KEY, L_NONCE, L_SCOPE, L_CALLBACK_QUERY) that is not UTF-8, are REFUSED R_INVALID with
-/// no text, whatever the step and before the step is judged; L_STATE is raw bytes, L_CONNECT is present whatever
-/// its body, the records a login does not read are never judged, and a record sent twice keeps the last.
 #[test]
 fn login_input_refuses_malformed_records_and_non_text_as_the_legacy_walk_did() {
     let refused_invalid = |step: u32, bytes: &[u8], what: &str| {
@@ -2075,7 +2009,6 @@ fn begin_uses_the_authorize_endpoint_discovered_at_open() {
         sent[0].url,
         "https://idp.example.com/.well-known/openid-configuration"
     );
-    // G4-PRIVATE-IDP: the discovery document is served at the issuer's origin, the one the operator wrote.
     assert_eq!(sent[0].egress, egress::OPERATOR_INFRASTRUCTURE);
 }
 
@@ -2122,7 +2055,6 @@ fn complete_exchanges_the_code_and_answers_the_verified_identity() {
         (sent[0].method.as_str(), sent[0].url.as_str()),
         ("POST", "https://idp.example.com/token")
     );
-    // G4-PRIVATE-IDP: the token endpoint the operator wrote goes out in the class `check` declared it in.
     assert_eq!(
         (sent[0].egress, sent[0].trust),
         (egress::OPERATOR_INFRASTRUCTURE, 4)
@@ -2274,7 +2206,6 @@ fn complete_refuses_a_state_without_a_verifier_as_security_check_even_beside_cor
     let issuer_len = u16::try_from(rest.len() + 1).expect("short test state");
     prefix.copy_from_slice(&issuer_len.to_be_bytes());
     let states: [(&str, Vec<u8>); 7] = [
-        // The pre-phase-2 STATE: the issuer alone, no verifier.
         ("issuer only", ISSUER.as_bytes().to_vec()),
         ("layout without a verifier", sealed(ISSUER, "")),
         ("verifier cut short", sealed(ISSUER, &RFC_VERIFIER[..42])),
@@ -2595,21 +2526,17 @@ fn an_unknown_key_at_login_is_retried_without_publishing_the_fetched_keys() {
     assert!(Arc::ptr_eq(&p.keys().unwrap(), &held));
 }
 
-// --------------------------------------------------------------------------------------- configured instances
-
 fn plugin(extra: &str) -> Oidc {
     let text = format!(r#"{{"issuer":"{ISSUER}","audience":"{AUDIENCE}"{extra}}}"#);
     Oidc::over(migrate::settle(text.as_bytes()).unwrap())
 }
 
-/// [`plugin`] with a configured key URL and both browser endpoints.
 fn keyed_plugin(extra: &str) -> Oidc {
     plugin(&format!(
         r#","jwks_url":"https://idp.example.com/keys"{extra}{WIRED}"#
     ))
 }
 
-/// The verdict on a good bearer token against the key set `oidc` holds now.
 fn held_verdict(oidc: &Oidc) -> Verdict {
     let held = oidc.provider.keys();
     judge(
@@ -2701,8 +2628,6 @@ fn warming_with_no_key_url_needs_the_discovery_document() {
         (fail.status(), fail.code()),
         (Status::FAILED, failed::F_UNAVAILABLE)
     );
-    // Served: discovery names the key set, the key set is fetched and held, in that order, both at the issuer's
-    // origin the operator wrote, so both OPERATOR_INFRASTRUCTURE (G4-PRIVATE-IDP).
     let host = Host::new();
     host.answer(200, &[], DISCOVERY);
     host.answer(200, &[], JWKS);
@@ -2746,9 +2671,6 @@ fn warming_accepts_sparse_discovery_with_a_configured_key_url() {
     assert_eq!(oidc.provider.keys().map(|k| k.keys.len()), Some(1));
 }
 
-/// Bad login metadata never stops bearer verification: a discovery document with a usable key-set URL and a
-/// plaintext non-loopback authorize endpoint boots with keys held, logs why the endpoint is ignored, and a
-/// browser login is declined instead of being redirected there.
 #[test]
 fn a_bad_login_endpoint_in_discovery_still_boots_and_no_login_is_sent_there() {
     let oidc = plugin("");
@@ -2830,12 +2752,7 @@ fn a_redirect_from_discovery_or_the_key_set_is_a_failure_and_no_hop_is_followed(
 
 #[test]
 fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
-    // Rule 37: an issuer with ca_cert_pem is a pinned destination. Core's open-web class trusts the public roots only
-    // and denies a Need adding an anchor, so an operator CA must never ride OPEN_WEB: discovery and the key set go
-    // out in the default class carrying the CA, which core makes the dial's only root (busbar-core-connector
-    // tls::store a_need_carrying_its_own_ca_trusts_that_ca_alone); without a CA they stay open web, trust 0.
-    // G4-PRIVATE-IDP: at the issuer's own origin (the operator's) both go out OPERATOR_INFRASTRUCTURE, which takes
-    // an added anchor; a key set the document names on another origin rides the default class, never OPEN_WEB.
+    // OPEN_WEB rejects added trust anchors; operator-CA fetches use OPERATOR_INFRASTRUCTURE on written origins and DEFAULT off-origin.
     let oidc = plugin(r#","ca_cert_pem":{"$trust":7}"#);
     let host = Host::new();
     host.answer(200, &[], DISCOVERY);
@@ -2870,9 +2787,6 @@ fn an_operator_ca_takes_the_issuer_documents_out_of_the_open_web_class() {
     assert_eq!(without.config.issuer_egress(), egress::OPEN_WEB);
 }
 
-/// G4-PRIVATE-IDP (a): operator-named reach only adds. A public provider whose key set is served on another host than
-/// the issuer (as Google's) keeps 1.5.5's reach: the discovered key set goes out in the ordinary open-web class,
-/// which core lets reach a public address, and is fetched and held. Only the issuer's own origin is the operator's.
 #[test]
 fn a_discovered_public_key_set_on_another_host_is_fetched_under_the_ordinary_rules() {
     let oidc = plugin("");
@@ -2905,11 +2819,6 @@ fn a_discovered_public_key_set_on_another_host_is_fetched_under_the_ordinary_rul
     );
 }
 
-/// G4-PRIVATE-IDP (b): a discovered endpoint is the provider's, never the operator's. A key set the discovery
-/// document places at a private address the operator did not write goes out in the ordinary class, where core
-/// refuses a private address: it is not fetched and the refusal is the declared diagnostic. The same address written
-/// at `/jwks_url` is the operator's: `check` declares it in the operator-infrastructure class, the key set goes out
-/// in it and is fetched.
 #[test]
 fn a_private_key_set_is_reached_only_at_an_origin_the_operator_wrote() {
     const PRIVATE_DISCOVERY: &str =
@@ -3109,12 +3018,8 @@ mod rc1_promises;
 mod claims_json_contract;
 mod credential_json_contract;
 
-// -------------------------------------------------------------------------------------------- verdict facts (E01)
-
-/// The (key, value) facts and (key, text) text facts of a verify answer.
 type VerdictFacts = (Vec<(u32, u64)>, Vec<(u32, String)>);
 
-/// The FACT and FACT_TEXT records of a verify answer: (key, value) and (key, text).
 fn verdict_facts(reply: &busbar_plugin_sdk::records::Reply) -> VerdictFacts {
     let (mut facts, mut texts) = (Vec::new(), Vec::new());
     for rec in Records::new(reply.as_bytes()).filter_map(Result::ok) {
@@ -3130,7 +3035,6 @@ fn verdict_facts(reply: &busbar_plugin_sdk::records::Reply) -> VerdictFacts {
     (facts, texts)
 }
 
-/// The verify answer for a bearer whose `aud` is `aud` (JSON), as the plugin writes it.
 fn answered_for(aud: &str) -> busbar_plugin_sdk::records::Reply {
     let identity = bearer()
         .validate(
@@ -3193,8 +3097,6 @@ fn the_identity_names_its_one_audience_only_for_a_single_audience_token() {
         .unwrap();
     assert_eq!(several.audience, None);
 }
-
-// ------------------------------------------------------------------------------------------ the Bearer header
 
 fn assert_presented(lines: &[(&str, &str)], expected: crate::Presented<'_>) {
     let headers = lines.iter().map(|&(name, value)| Header {
@@ -3325,8 +3227,6 @@ fn the_request_presents_one_bearer_none_or_several() {
     );
 }
 
-// ------------------------------------------------------------------------------- the token endpoint's refusals
-
 #[test]
 fn only_a_400_or_401_carrying_an_oauth_error_declines_the_login_every_other_answer_is_an_outage() {
     let p = provider(WIRED);
@@ -3386,8 +3286,6 @@ fn an_empty_client_secret_sends_no_client_secret_pair() {
     assert!(body.contains("code_verifier="), "{body}");
 }
 
-// ----------------------------------------------------------------------------------- the settings, fully set
-
 #[test]
 fn settings_with_every_key_and_a_retired_one_settle_to_an_equal_canonical_config() {
     let bag = r#"{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","role_claim":"roles","jwks_ttl_secs":900,"ca_cert_pem":{"$trust":1},"client_id":"browser-client","scopes":["profile","email"],"authorization_endpoint":"https://idp.example.com/authorize","token_endpoint":"https://idp.example.com/token","client_secret":{"$secret":2},"jwks_min_refetch_secs":60}"#;
@@ -3422,8 +3320,6 @@ fn the_jwks_lifetime_defaults_to_an_hour_and_is_at_least_one_second() {
     assert_eq!(settings(r#","jwks_ttl_secs":1"#).jwks_ttl_secs(), 1);
     assert_eq!(settings(r#","jwks_ttl_secs":900"#).jwks_ttl_secs(), 900);
 }
-
-// ------------------------------------------------------------------------------------- key and algorithm routing
 
 fn ec_key_set(kid: &str, crv: &str, coordinate: &[u8]) -> JwkSet {
     let c = b64(coordinate);
@@ -3490,9 +3386,6 @@ fn a_key_of_the_wrong_type_or_curve_is_refused_before_any_host_call() {
     }
 }
 
-// ------------------------------------------------------------------------------------------------ key rollover
-
-/// The fixture modulus with its last bits changed: another odd 2048-bit modulus.
 fn rollover_modulus() -> String {
     format!(
         "{}Q",
@@ -3557,8 +3450,6 @@ fn keys_sharing_a_kid_are_each_tried_in_order_until_one_verifies() {
     assert_eq!(host.checks(), [asked(&n1), asked(&n2)]);
 }
 
-// --------------------------------------------------------------------- discovery's plaintext authorize endpoint
-
 #[test]
 fn a_plaintext_authorization_endpoint_is_accepted_for_loopback_hosts_only() {
     let cfg = settings("");
@@ -3599,8 +3490,6 @@ fn a_plaintext_authorization_endpoint_is_accepted_for_loopback_hosts_only() {
     }
 }
 
-// ------------------------------------------------------------------------------------- VF_AUDIENCE's length cap
-
 fn answered_for_audience_of_len(len: usize) -> busbar_plugin_sdk::records::Reply {
     let audience = "a".repeat(len);
     let identity = Verifier::new(ISSUER, &audience, "groups")
@@ -3626,8 +3515,6 @@ fn an_audience_longer_than_512_bytes_states_no_vf_audience() {
     assert!(texts.iter().all(|(key, _)| *key != auth::VF_AUDIENCE));
     assert!(facts.contains(&(auth::VF_LIVE_UNTIL, 1_900_000_000)));
 }
-
-// ------------------------------------------------------------------------------- key shapes the plugin can verify
 
 const OKP_KEY: &str =
     r#"{"kty":"OKP","crv":"Ed25519","kid":"ed","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
@@ -3771,10 +3658,6 @@ fn a_refresh_with_only_malformed_unsupported_keys_retains_the_active_key_set() {
     assert_eq!(mixed.set.select(Some("bad"), ALG_RS256).count(), 0);
 }
 
-// ------------------------------------------------------------- the stated authorization endpoint (move row 26)
-
-/// What the open answer states after its settled bag (the AUTHORIZATION_ENDPOINT `opened` keeps, once the instance
-/// warmed).
 fn stated_authorization(oidc: &Oidc) -> Vec<&str> {
     busbar_plugin_sdk::typed::auth::Auth::authorization_endpoint(oidc)
         .into_iter()
@@ -3809,7 +3692,6 @@ fn a_new_authorization_origin_takes_effect_only_on_reload() {
     }
 }
 
-/// INTERFACE-MOVE row 26: the operator gave the issuer alone; the endpoint discovery named at open is stated once.
 #[test]
 fn an_issuer_only_instance_states_its_discovered_authorization_endpoint_once() {
     let oidc = plugin("");
@@ -3820,12 +3702,9 @@ fn an_issuer_only_instance_states_its_discovered_authorization_endpoint_once() {
         stated_authorization(&oidc),
         ["https://idp.example.com/authorize"]
     );
-    // The statement is the open's: nothing fetches anything to make it.
     assert_eq!(host.sent().len(), 2, "discovery and the key set, as before");
 }
 
-/// The operator's `authorization_endpoint` is core's to read at its browser-redirect position: the plugin states
-/// nothing beside it, whatever discovery names.
 #[test]
 fn a_configured_authorization_endpoint_is_not_stated() {
     let oidc = plugin(r#","authorization_endpoint":"https://idp.example.com/authorize""#);
@@ -3843,8 +3722,6 @@ fn a_configured_authorization_endpoint_is_not_stated() {
     assert!(stated_authorization(&wired).is_empty());
 }
 
-/// Discovery that names no authorization endpoint, or that could not be fetched at open, leaves nothing to state:
-/// core then serves no browser login for the instance (refused at bind), and bearer verification is unchanged.
 #[test]
 fn nothing_is_stated_when_discovery_named_no_authorization_endpoint() {
     let oidc = plugin(r#","jwks_url":"https://idp.example.com/keys""#);

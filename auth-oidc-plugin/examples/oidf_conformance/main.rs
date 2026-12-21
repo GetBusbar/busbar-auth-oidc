@@ -1,52 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE `fapi2` CONFORMANCE SUITE (`testing/conformance/suites.tsv`): the OpenID Foundation
-//! conformance suite, `fapi2-security-profile-final-test-plan` (OP), judging core's OAuth 2.0 /
-//! FAPI 2.0 authorization server with this repository's OIDC module verifying its tokens on the
-//! protected resource ("tests engine OAuth2/FAPI2 authorization server via auth-oidc",
-//! docs/CONFORMANCE-PLACEMENT.md in busbar-release). It is the Rust port of the deleted
-//! `busbar/testing/oidf-conformance/oidf.py` rig. It writes `$CONFORMANCE_OUT/verdict.json` and
-//! `$CONFORMANCE_OUT/report.json` (busbar.conformance.report/1); the counts are the suite's own.
-//!
-//! THE INSTRUMENT, upstream's and unmodified, at release-v5.3.3 ([`SUITE_COMMIT`]):
-//!   * the server: `/server/fapi-test-suite.jar` from the release image
-//!     (registry.gitlab.com/openid/conformance-suite, index [`SERVER_INDEX`]), taken from its layer
-//!     blob by digest, and run on the JDK of the same image (its JDK layer, by digest);
-//!   * MongoDB 6.0.13 (the version the suite's own compose file names), the official archive by
-//!     the sha256 MongoDB publishes;
-//!   * the runner: the release's own `scripts/run-test-plan.py` (+ `conformance.py`,
-//!     `test_plan_parser.py`, `certs-keys/`), fetched by commit id, on the gate's pinned Python
-//!     (`CONFORMANCE_PYTHON`) with its dependency closure (httpx, pyparsing) as wheels by sha256.
-//!
-//! Everything is fetched by digest at run time ([`stage`]); a mismatch fails closed. When the
-//! busbar-release instruments row for `fapi2` provides `/opt/busbar-conformance/oidf`, that bundle
-//! is used instead (same layout). The suite's nginx front is not used: the server terminates TLS
-//! itself with the run's throwaway leaf (the plan uses DPoP, not mTLS, so the front's mTLS
-//! listener has nothing to carry).
-//!
-//! THE PLAN: `[openid=plain_oauth][client_auth_type=private_key_jwt][sender_constrain=dpop]
-//! [fapi_profile=plain_fapi]`, every module, as the runner lists it. `oidf-oauth2` in the registry
-//! is the same run (the suite has no plain OAuth2 server plan).
-//!
-//! THE SUBJECT: `BUSBAR_CONFORMANCE_SUBJECT` (engine-green's test-harness core on an MR or dev)
-//! with `BUSBAR_CONFORMANCE_SUBJECT_PLUGIN` (this repository's pack, module `oidc`) dropped in,
-//! beside the companions of `testing/conformance/plugins` ([`COMPANIONS`]): the `file` secret
-//! source, the SQLite store, the HTTP transport and busbar-plane-decisions, whose model listing is
-//! the protected resource (core issues only for a plane route's audience, CC-53). Booted with `issuer: {fapi2: true}` on a TLS data
-//! listener whose `public_url` is the issuer. The resource's auth chain is `[keys, oidc]`; the OIDC
-//! module trusts the issuer's ES256 key through a loopback JWKS (a node's connector refuses its own
-//! ports).
-//!
-//! THE RESOURCE OWNER: core's consent page is on the admin listener. The suite's in-JVM browser
-//! cannot present an admin bearer, so the rig-only `oidf_operator` module (examples/oidf_operator.rs,
-//! built and packed unsigned here, never shipped) is the admin chain: it admits only loopback
-//! requests to `/oauth/consent`. The browser then presses Approve (Deny for
-//! `user-rejects-authentication`) exactly as the old rig's browser did.
-//!
-//! THE VERDICT: each listed module needs one FINISHED/PASSED result from this run's export.
-//! Only the documented refusal can turn a REVIEW into a pass. The suite's export stays in a
-//! fresh `export-*` directory beside the runner and process logs in `$CONFORMANCE_OUT`.
+//! OIDF FAPI 2.0 conformance driver (`fapi2-security-profile-final-test-plan`, OP).
+//! Stages the pinned upstream suite by SHA-256 (or uses `/opt/busbar-conformance/oidf`), boots the
+//! Busbar subject with `busbar-auth-oidc`, and writes `$CONFORMANCE_OUT/{verdict,report}.json`.
 
 #![allow(
     clippy::needless_borrows_for_generic_args,
@@ -70,29 +27,20 @@ mod tests;
 
 type Res<T> = Result<T, String>;
 
-// ---------------------------------------------------------------------------------------------
-// PINS
-// ---------------------------------------------------------------------------------------------
-
 const SUITE_REPO: &str = "https://gitlab.com/openid/conformance-suite.git";
 const SUITE_TAG: &str = "release-v5.3.3";
 const SUITE_COMMIT: &str = "7d420f716e49d44f8a6b04f0a3e240ad6d68ab55";
-/// The release image's index (amd64 and arm64 manifests); the blobs below are its layers.
 const SERVER_INDEX: &str =
     "sha256:377ab51f011d821c4b6f7729053e85adf062d691e51a3615f40507fd900a2436";
 const REGISTRY: &str = "https://registry.gitlab.com/v2/openid/conformance-suite/blobs/";
 const REGISTRY_TOKEN: &str =
     "https://gitlab.com/jwt/auth?service=container_registry&scope=repository:openid/conformance-suite:pull";
-/// `COPY target/fapi-test-suite.jar /server/`: the same layer in both architectures' manifests.
 const JAR_LAYER: &str = "eb374031072c24da2f6606d221f608609f60ef75e7fe566beeab9272730894e6";
-/// The image's JDK (Temurin jdk-21.0.12.1+1 at /opt/java/openjdk), per architecture.
 const JDK_LAYER_AARCH64: &str = "c8537097331f4921359f6968475d40ea5623d60da4a2dc36f7c2d49c19360cf2";
 const JDK_LAYER_X86_64: &str = "4411437139e9ca69460255dfb3dfc7a92fdb38dc8aa6f93dc99ab7380e7b5781";
-/// MongoDB 6.0.13 (the suite's compose file names mongo:6.0.13), MongoDB's published sha256.
 const MONGO_VERSION: &str = "6.0.13";
 const MONGO_AARCH64: &str = "52c1ba56942ebeaf9fec7bab9be2fbeb02177fe8ae43ea06a34c1839c0392410";
 const MONGO_X86_64: &str = "1d5bedefdaa86a473c153ee8ee04e0b9c21a6c8ecb49081907684ba290aca4df";
-/// The runner's dependencies (scripts/requirements.txt: httpx, pyparsing), the closure, by PyPI sha256.
 const WHEELS: &[(&str, &str)] = &[
     ("https://files.pythonhosted.org/packages/12/b8/4bd346e22b28902df4d651910f5242c28d84e4a5c2435ca5c3f797ed7e2e/anyio-4.15.1-py3-none-any.whl",
      "6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101"),
@@ -111,12 +59,7 @@ const WHEELS: &[(&str, &str)] = &[
     ("https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
      "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"),
 ];
-/// A bundle the busbar-release instruments row provides, used in place of the run-time fetch.
 const BUNDLE: &str = "/opt/busbar-conformance/oidf";
-
-// ---------------------------------------------------------------------------------------------
-// THE PLAN
-// ---------------------------------------------------------------------------------------------
 
 const PLAN: &str = "fapi2-security-profile-final-test-plan[openid=plain_oauth][client_auth_type=private_key_jwt][sender_constrain=dpop][fapi_profile=plain_fapi]";
 const STANDARD: &str = "OpenID Foundation conformance suite: FAPI 2.0 Security Profile Final (tests engine OAuth2/FAPI2 authorization server via auth-oidc)";
@@ -124,17 +67,11 @@ const ALIAS: &str = "busbar-oidf";
 const SCOPE: &str = "conformance";
 const AS_KID: &str = "busbar-oidf-as";
 const PLAN_BUDGET: Duration = Duration::from_secs(3 * 3600);
-/// The protected resource the suite calls: the decisions plane's own model listing (its route 5),
-/// answered by the plane with no upstream.
+// Protected resource: decisions plane model listing (answered locally with no upstream dial).
 const RESOURCE_PATH: &str = "/busbar/decisions/v1/models";
 const RESOURCE_ROUTE: &str = "5";
-/// The one decisions model the token roles are granted, so the listing (the resource) reaches a
-/// member: core answers a caller whose grant reaches none 403 insufficient_scope. Its provider is a
-/// jev entry the listing never dials.
+// Granted to token roles so the listing succeeds instead of returning 403 insufficient_scope.
 const RESOURCE_MODEL: &str = "oidf-resource";
-/// The other plugins the subject loads (`testing/conformance/plugins`, each harness-signed by the gate):
-/// the `file` secret source, the SQLite store, the HTTP transport (core links none of them) and the
-/// plane whose route is the protected resource.
 const COMPANIONS: [&str; 4] = [
     "busbar-secret-file",
     "busbar-store-sqlite",
@@ -144,11 +81,7 @@ const COMPANIONS: [&str; 4] = [
 
 const REPORT_SCHEMA: &str = "busbar.conformance.report/1";
 
-// ---------------------------------------------------------------------------------------------
-// PROCESSES
-// ---------------------------------------------------------------------------------------------
-
-/// A child process, killed and reaped when it drops.
+/// Child process killed and reaped on drop.
 struct Proc {
     child: Child,
     what: String,
@@ -199,7 +132,6 @@ impl Drop for Proc {
     }
 }
 
-/// Read at most the last 4000 bytes, tolerating partial or invalid UTF-8.
 fn tail(log: &Path) -> String {
     fn suffix(log: &Path) -> std::io::Result<String> {
         const LIMIT: u64 = 4000;
@@ -213,7 +145,6 @@ fn tail(log: &Path) -> String {
     suffix(log).unwrap_or_default()
 }
 
-/// Poll `ready` until it holds, `proc` still running, for at most `secs`.
 fn wait_until(what: &str, secs: u64, proc: &mut Proc, mut ready: impl FnMut() -> bool) -> Res<()> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -231,7 +162,6 @@ fn wait_until(what: &str, secs: u64, proc: &mut Proc, mut ready: impl FnMut() ->
     }
 }
 
-/// Run `cmd` to completion, its output appended to `log`; a non-zero exit is an error naming `what`.
 fn run(cmd: &mut Command, what: &str, log: &Path) -> Res<()> {
     let out = fs::OpenOptions::new()
         .create(true)
@@ -252,7 +182,6 @@ fn run(cmd: &mut Command, what: &str, log: &Path) -> Res<()> {
     }
 }
 
-/// `cmd`'s stdout, when it exits 0.
 fn capture(cmd: &mut Command, what: &str) -> Res<String> {
     let out = cmd
         .stdin(Stdio::null())
@@ -280,8 +209,7 @@ fn reserve_port() -> Res<(TcpListener, u16)> {
     Ok((listener, addr.port()))
 }
 
-/// These children need their URLs before startup and bind their own sockets. Retry the
-/// narrow handoff race with fresh reservations, rebuilding every URL for the new ports.
+/// Retry the narrow port-reservation handoff race with fresh ports and rebuilt URLs.
 fn retry_bind<T>(mut start: impl FnMut() -> Res<T>) -> Res<T> {
     for _ in 0..2 {
         match start() {
@@ -303,7 +231,7 @@ fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Res<()> {
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Publish only a complete document. Keep the staging file on the destination filesystem.
+/// Atomic same-filesystem replacement via exclusive temp file + fsync + rename.
 fn publish(path: &Path, text: &str) -> Res<()> {
     let temp = path.with_extension(unique_name("tmp"));
     let error = |e| format!("{}: {e}", path.display());
@@ -327,9 +255,7 @@ fn say(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
-/// The environment a child process is given: these variables as the job has them, and nothing else
-/// (no CI_* variable, no job token). The engine loading the unsigned rig operator additionally gets
-/// only the harness's first-party key ([`boot_subject`]).
+// Minimal environment allowlist for child processes (no CI_* vars or job tokens).
 const CHILD_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -350,14 +276,11 @@ const CHILD_ENV: &[&str] = &[
     "AR",
 ];
 
-/// The proxy variables, given only to the instrument fetchers ([`fetcher`]): every other child talks to
-/// loopback alone and gets none, so loopback traffic never meets a proxy.
+// Passed only to external instrument fetchers so loopback children never traverse a proxy.
 const PROXY_ENV: &[&str] = &["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"];
 
-/// This run's private temporary directory (inside the work dir), the children's `TMPDIR`.
 static CHILD_TMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Every child process is built here: a cleared environment, then [`CHILD_ENV`] and `TMPDIR`.
 fn child(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
@@ -372,8 +295,6 @@ fn child(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
-/// A [`child`] that fetches the instrument from outside (the registry, the archives, the runner's git):
-/// it also gets [`PROXY_ENV`].
 fn fetcher(program: &str) -> Command {
     let mut cmd = child(program);
     for name in PROXY_ENV {
@@ -391,7 +312,7 @@ fn unique_name(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
 
-/// Never reuse a previous run's directory, even if the generated name collides.
+/// Create an exclusive mode-0700 directory so pre-existing paths cannot be reused.
 fn fresh_dir(path: &Path) -> Res<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -404,7 +325,6 @@ fn fresh_dir(path: &Path) -> Res<()> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The run's private keys and subject config live under the project dir, else beside `out`.
 fn work_dir(out: &Path) -> Res<PathBuf> {
     let base = std::env::var_os("CI_PROJECT_DIR")
         .map(PathBuf::from)
@@ -420,11 +340,6 @@ fn work_dir(out: &Path) -> Res<PathBuf> {
     Ok(work)
 }
 
-// ---------------------------------------------------------------------------------------------
-// DIGESTS AND FETCHES
-// ---------------------------------------------------------------------------------------------
-
-/// The sha256 of `path`, by the runner's `sha256sum`.
 fn sha256_file(path: &Path) -> Res<String> {
     let text = capture(child("sha256sum").arg(path), "sha256sum")?;
     let digest = text.split_whitespace().next().unwrap_or("").to_owned();
@@ -438,7 +353,6 @@ fn sha256_file(path: &Path) -> Res<String> {
     }
 }
 
-/// `url` into `dest`, held to `sha256` (an existing file that already matches is kept).
 fn fetch(url: &str, dest: &Path, sha256: &str, bearer: Option<&str>, log: &Path) -> Res<()> {
     if dest.is_file() && sha256_file(dest)? == sha256 {
         return Ok(());
@@ -468,7 +382,6 @@ fn fetch(url: &str, dest: &Path, sha256: &str, bearer: Option<&str>, log: &Path)
     }
 }
 
-/// An anonymous pull token for the suite's public image repository.
 fn registry_token() -> Res<String> {
     let text = capture(
         fetcher("curl").args(["-fsSL", "--max-time", "60", REGISTRY_TOKEN]),
@@ -482,22 +395,15 @@ fn registry_token() -> Res<String> {
         .ok_or_else(|| "the registry gave no pull token".to_owned())
 }
 
-// ---------------------------------------------------------------------------------------------
-// THE INSTRUMENT
-// ---------------------------------------------------------------------------------------------
-
 struct Instrument {
     jar: PathBuf,
     java_home: PathBuf,
     mongod: PathBuf,
-    /// The release's `scripts/` directory.
     scripts: PathBuf,
-    /// The runner's dependency closure, unpacked (its PYTHONPATH).
     deps: PathBuf,
     python: PathBuf,
 }
 
-/// The instrument: the release-row bundle when the runner has one, else fetched by digest into `dir`.
 fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
     let python = std::env::var_os("CONFORMANCE_PYTHON")
         .map(PathBuf::from)
@@ -589,7 +495,6 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             let name = url.rsplit('/').next().unwrap_or("wheel.whl");
             fetch(url, &root.join("wheels").join(name), sum, None, log)?;
         }
-        // The release's runner, by commit id (git checks the object ids): only scripts/ is checked out.
         let src = root.join("src");
         mkdir(&src)?;
         run(
@@ -597,7 +502,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
             "git init",
             log,
         )?;
-        // A named remote, so the partial clone's promisor fetches the blobs scripts/ needs at checkout.
+        // Named remote required so the blobless partial clone's promisor fetches `scripts/` at checkout.
         run(
             fetcher("git")
                 .arg("-C")
@@ -660,7 +565,7 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
         if sha256_file(&wheel)? != *sum {
             return Err(format!("runner wheel {name} is not the pinned one"));
         }
-        // A wheel is a zip; the pinned Python's own zipfile unpacks it (no pip, no network).
+        // Wheels are zips; unpack via stdlib zipfile without invoking pip or network.
         run(
             child(&python)
                 .args(["-I", "-m", "zipfile", "-e"])
@@ -694,10 +599,6 @@ fn stage(dir: &Path, log: &Path) -> Res<Instrument> {
     Ok(i)
 }
 
-// ---------------------------------------------------------------------------------------------
-// KEYS (openssl, every one generated for this run and thrown away with it)
-// ---------------------------------------------------------------------------------------------
-
 fn openssl(dir: &Path, args: &[&str], log: &Path) -> Res<()> {
     run(
         child("openssl").args(args).current_dir(dir),
@@ -706,8 +607,6 @@ fn openssl(dir: &Path, args: &[&str], log: &Path) -> Res<()> {
     )
 }
 
-/// The run's PKI in `dir`: `ca.pem`, `leaf.pem`/`leaf.key` (DNS:localhost, IP:127.0.0.1),
-/// `chain.pem` and `suite.p12` (the suite server's TLS identity).
 fn pki(dir: &Path, log: &Path) -> Res<()> {
     write(
         &dir.join("leaf.ext"),
@@ -803,7 +702,6 @@ fn pki(dir: &Path, log: &Path) -> Res<()> {
     )
 }
 
-/// The colon-separated hex block after `label` in `openssl ec -text` output.
 fn hex_block(text: &str, label: &str) -> Option<Vec<u8>> {
     let mut lines = text.lines().skip_while(|l| l.trim() != label);
     lines.next()?;
@@ -828,7 +726,6 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// A P-256 key: its PEM file and its JWK coordinates.
 struct EcKey {
     pem: PathBuf,
     x: String,
@@ -891,7 +788,6 @@ impl EcKey {
     }
 }
 
-/// An RSA-2048 key for PS256 (FAPI 2.0's other client-authentication algorithm): its JWK members.
 struct RsaKey {
     n: String,
     e: String,
@@ -934,7 +830,7 @@ impl RsaKey {
         {
             return Err(format!("{name}: openssl printed no public exponent 65537"));
         }
-        // Big-endian unsigned integers, without the sign byte openssl prints before a high bit.
+        // Strip OpenSSL's leading zero sign byte from big-endian unsigned integers.
         let member = |label: &str| -> Res<String> {
             let bytes = hex_block(&text, label)
                 .filter(|b| !b.is_empty())
@@ -966,8 +862,7 @@ impl RsaKey {
     }
 }
 
-/// A client's signing key: client 1 signs with PS256 (so the suite runs its RS256-refusal module,
-/// which it skips for an ES256 client), client 2 with ES256.
+/// Client 1 uses PS256 (so the suite runs its RS256-refusal module instead of skipping); client 2 uses ES256.
 enum ClientKey {
     Rsa(RsaKey),
     Ec(EcKey),
@@ -989,10 +884,6 @@ impl ClientKey {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// THE SUITE: MongoDB and the server, on loopback
-// ---------------------------------------------------------------------------------------------
-
 struct Suite {
     base: String,
     _mongo: Proc,
@@ -1000,8 +891,7 @@ struct Suite {
 }
 
 fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<Suite> {
-    // The suite's in-process browser (HtmlUnit) verifies the subject's TLS: a trust store of the run's
-    // CA alone (every party the suite reaches is on loopback under that CA).
+    // HtmlUnit verifies loopback TLS against a truststore containing only the run's ephemeral CA.
     let trust = work.join("java-truststore.p12");
     run(
         child(i.java_home.join("bin/keytool"))
@@ -1096,7 +986,6 @@ fn start_suite(i: &Instrument, work: &Path, pki_dir: &Path, log: &Path) -> Res<S
     })
 }
 
-/// The HTTP status of a GET of `url` (verifying against `ca`), or none when nothing answered.
 fn status_of(url: &str, ca: &Path) -> Option<u16> {
     let out = child("curl")
         .args([
@@ -1121,7 +1010,6 @@ fn status_of(url: &str, ca: &Path) -> Option<u16> {
         .filter(|c| *c != 0)
 }
 
-/// The body of a GET of `url` (verifying against `ca`).
 fn body_of(url: &str, ca: &Path) -> Res<String> {
     capture(
         child("curl")
@@ -1132,11 +1020,6 @@ fn body_of(url: &str, ca: &Path) -> Res<String> {
     )
 }
 
-// ---------------------------------------------------------------------------------------------
-// THE SUBJECT
-// ---------------------------------------------------------------------------------------------
-
-/// A named file the gate provides; unset or missing is a failure.
 fn named(var: &str) -> Res<PathBuf> {
     let path = std::env::var_os(var)
         .map(PathBuf::from)
@@ -1158,18 +1041,14 @@ struct Subject {
     _jwks: Proc,
 }
 
-/// The rig-only operator module: built from this repository's example and packed unsigned.
 fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace = root.parent().map(Path::to_path_buf).unwrap_or(root);
-    // The workspace's own target directory, so the gate's release build of the dependencies is reused
-    // (`cargo run` replaced itself with this driver, so it holds no lock on it).
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace.join("target"));
     run(
         child(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            // A library example (Cargo.toml), built here as the cdylib it is loaded as.
             .args([
                 "rustc",
                 "--locked",
@@ -1193,7 +1072,6 @@ fn operator_pack(plugins: &Path, work: &Path, log: &Path) -> Res<PathBuf> {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
-    // The uplifted name, else the hashed one cargo leaves beside it.
     let lib = if exact.is_file() {
         exact
     } else {
@@ -1260,8 +1138,7 @@ fn boot_subject(
     let dir = work.join("subject");
     let plugins = dir.join("plugins");
     mkdir(&plugins)?;
-    // The engine and this repository's pack are each copied into the stage, then held to the sha256 the gate named
-    // beside them, and only the copies boot: what was hashed is what runs.
+    // Copy into private stage before hashing and running to prevent TOCTOU swap on runner paths.
     let bin = dir.join("busbar");
     fs::copy(named("BUSBAR_CONFORMANCE_SUBJECT")?, &bin).map_err(|e| format!("the engine: {e}"))?;
     subject_digest::held_to_named(
@@ -1301,8 +1178,6 @@ fn boot_subject(
         fetch_pins.push(json!({ "url": format!("https://plugins.example/{name}.tar.gz"), "sha256": sha256_file(path)? }));
     }
 
-    // The AS signing key (base64 PKCS#8 DER, read through the `file` secret source) and the
-    // deployment's signing input (core's at-rest key derives from it).
     let as_der = dir.join("as.key.der");
     run(
         child("openssl")
@@ -1329,7 +1204,7 @@ fn boot_subject(
         .trim(),
     )?;
 
-    // The issuer's key set on a loopback TLS port of its own, for the OIDC module.
+    // Loopback TLS JWKS stub on a separate port so the OIDC connector does not dial its own listener.
     let jwks_dir = dir.join("jwks");
     mkdir(&jwks_dir)?;
     write(
@@ -1393,8 +1268,7 @@ fn boot_subject(
             "plugins": {
                 "enabled": true,
                 "dir": plugins,
-                // Only for the rig-only operator module (examples/oidf_operator.rs); every other pack is the
-                // gate's harness-signed pack.
+                // Required only for the unsigned rig-only operator module; all other packs are signed.
                 "trust": { "allow_untrusted": true },
                 "fetch": fetch_pins,
             },
@@ -1406,9 +1280,6 @@ fn boot_subject(
                 "key_id": AS_KID,
                 "clients": clients,
             },
-            // The protected resource: the decisions plane's own model listing (route 5,
-            // `GET /busbar/decisions/v1/models`, answered by the plane with no upstream), bound to the
-            // issuer's origin (CC-53: core issues only for a plane route's audience).
             "decisions": {
                 "routes": { RESOURCE_ROUTE: { "audience": issuer } },
                 "models": { RESOURCE_MODEL: { "provider": RESOURCE_MODEL } },
@@ -1493,10 +1364,6 @@ fn boot_subject(
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// THE PLAN CONFIG AND THE RUNNER
-// ---------------------------------------------------------------------------------------------
-
 fn browser(subject: &Subject, suite_base: &str, click: Value) -> Value {
     let callback = json!({
         "task": "The AS redirected to the suite's callback",
@@ -1516,9 +1383,7 @@ fn browser(subject: &Subject, suite_base: &str, click: Value) -> Value {
         "optional": true,
         "commands": [click],
     });
-    // One entry, matched by the URL the browser starts at (the authorization endpoint); its tasks are
-    // matched page by page as the browser follows the redirects (to the admin origin's consent page,
-    // then back through the authorization endpoint to the suite's callback).
+    // Single entry matched at the authorize URL; tasks trigger as redirects cross to consent and callback.
     json!([{ "match": format!("{}/*", subject.issuer), "tasks": [consent, error_page, callback] }])
 }
 
@@ -1546,8 +1411,7 @@ fn plan_config(subject: &Subject, suite_base: &str, keys: &Keys) -> Value {
             "fapi2-security-profile-final-user-rejects-authentication": {
                 "browser": browser(subject, suite_base, json!(["click", "id", "deny"])),
             },
-            // Nobody approves on the first showing; the repeat showing of the same pushed request
-            // carries id="revisit", and only then is Approve pressed.
+            // Approve only on the repeat showing of the same pushed request (marked id="revisit").
             "fapi2-security-profile-final-par-ensure-reused-request-uri-prior-to-auth-completion-succeeds": {
                 "browser": browser(subject, suite_base, json!(["click", "xpath", "//*[@id='revisit']/following::button[@id='approve']", "optional"])),
             },
@@ -1555,7 +1419,6 @@ fn plan_config(subject: &Subject, suite_base: &str, keys: &Keys) -> Value {
     })
 }
 
-/// Run the release's runner over the plan; its exit status and log.
 fn run_plan(i: &Instrument, suite: &Suite, config: &Path, export: &Path, log: &Path) -> Res<i32> {
     fresh_dir(export)?;
     let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
@@ -1597,11 +1460,6 @@ fn run_plan(i: &Instrument, suite: &Suite, config: &Path, export: &Path, log: &P
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// READING THE SUITE'S OWN RESULTS
-// ---------------------------------------------------------------------------------------------
-
-/// Every module the runner listed under `N modules to test:` (`  [p:i] <module>`).
 fn planned_modules(log: &str) -> Res<Vec<String>> {
     let lines: Vec<&str> = log.lines().collect();
     let mut modules = Vec::new();
@@ -1639,7 +1497,6 @@ fn planned_modules(log: &str) -> Res<Vec<String>> {
     Ok(modules)
 }
 
-/// The module of one `  [p:i] <module>` line.
 fn listed_module(line: &str) -> Option<String> {
     let open = line.find('[')?;
     let (index, module) = line[open + 1..].split_once("] ")?;
@@ -1694,7 +1551,6 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     Ok(docs)
 }
 
-/// One module's outcome, as the suite reports it.
 struct Outcome {
     module: String,
     status: String,
@@ -1702,7 +1558,6 @@ struct Outcome {
     why: String,
 }
 
-/// The suite's own words for anything but a clean pass.
 fn why(doc: &Value) -> String {
     let mut seen: Vec<String> = Vec::new();
     for e in doc
@@ -1735,20 +1590,16 @@ fn why(doc: &Value) -> String {
     seen.join(" / ")
 }
 
-/// OWNER RULING (MAIN, 9 Dec 2026: "if it matches spec it's a pass"), for this ONE module: client 2
-/// presents a request_uri pushed by client 1. RFC 9126 s4 / RFC 6749 s4.1.2.1 let the server refuse
-/// it with an error page and no redirect; the suite then records REVIEW (its browser captured the
-/// page). [`spec_refusal`] checks the captured response mechanically and only then is the module a
-/// PASS. Every other REVIEW stays a fail.
+/// Refusal-check target: client 2 presents a `request_uri` pushed by client 1.
+/// RFC 9126 s4 and RFC 6749 s4.1.2.1 permit refusing with an error page and no redirect;
+/// the suite records REVIEW when its browser captures that page.
+/// [`spec_refusal`] mechanically verifies the captured response before promoting to PASS.
+/// Every other REVIEW remains a failure.
 const SPEC_REFUSAL_MODULE: &str =
     "fapi2-security-profile-final-par-attempt-to-use-request_uri-for-different-client";
 
-/// [`SPEC_REFUSAL_MODULE`]: its REVIEW is the spec's refusal, from the suite's own log alone: the only non-success
-/// condition is the suite's `ExpectInvalidRequestUriErrorPage` REVIEW; the browser's request to the
-/// authorization endpoint as client 2 with a request_uri was answered HTTP 400, `text/html`, naming
-/// `invalid_request_uri`, carrying no `location` header (when the log records headers); the browser
-/// completed on that same authorization URL (no redirect followed); and the suite's callback was
-/// never reached after it. `Err` names the first check that fails.
+/// Verify [`SPEC_REFUSAL_MODULE`]'s REVIEW matches the RFC refusal: single `ExpectInvalidRequestUriErrorPage`,
+/// HTTP 400 `text/html` naming `invalid_request_uri`, no `location` header, no redirect or callback.
 fn spec_refusal(doc: &Value) -> Result<String, String> {
     let results: &[Value] = doc
         .get("results")
@@ -1882,10 +1733,6 @@ fn judge(planned: &[String], docs: &[Value]) -> Res<Vec<Outcome>> {
     Ok(rows)
 }
 
-// ---------------------------------------------------------------------------------------------
-// THE RUN
-// ---------------------------------------------------------------------------------------------
-
 struct Ran {
     rows: Vec<Outcome>,
     runner_exit: i32,
@@ -1955,8 +1802,6 @@ fn report(rows: &[Outcome]) -> Value {
     })
 }
 
-/// The row the gate ran (`CONFORMANCE_SUITE`, the suites.tsv id): `fapi2`, or `oidf-oauth2`, the
-/// registry's label for the same plan and run (the suite has no plain OAuth2 server plan).
 fn row() -> &'static str {
     match std::env::var("CONFORMANCE_SUITE").as_deref() {
         Ok("oidf-oauth2") => "oidf-oauth2",
@@ -2031,7 +1876,6 @@ fn main() -> ExitCode {
         }
         Err(e) => (verdict("fail", true, &e), false),
     };
-    // Process logs beside the verdict, for diagnosis.
     for name in [
         "runner.log",
         "busbar.log",
@@ -2050,7 +1894,6 @@ fn main() -> ExitCode {
         work.join("subject/config.yaml"),
         out.join("subject-config.yaml"),
     );
-    // The keys, the subject config and the allow_untrusted plugins dir go with the run.
     let _ = fs::remove_dir_all(&work);
     let text = format!("{verdict_doc:#}");
     if let Err(e) = publish(&out.join("verdict.json"), &text) {

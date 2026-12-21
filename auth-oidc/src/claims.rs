@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The pure claims verifier: the configured policy (issuer, audience, role claim) and the claims of a token whose
-//! signature has ALREADY verified, judged at the time the request carries. No state, no I/O: the whole check, the
-//! signature aside, is unit testable with plain claim documents.
-//!
-//! The plugin asserts identity only, never policy: core's role bindings resolve the groups it reports to grants and
-//! admin scope. And it keeps no verdict cache: core owns it (IF §12.28), keyed on the credential bytes, and bounds
-//! it by the `F_EXPIRES_AT_S` this verdict states.
+//! Pure JWT claims verification for tokens whose signature has already verified.
 
 use std::fmt::{self, Write};
 use std::sync::Arc;
@@ -16,27 +10,18 @@ use crate::credential_json::{Claims, Text};
 
 use crate::config::{SubjectClaim, DEFAULT_ROLE_CLAIM};
 
-/// Small clock-skew tolerance applied to `exp` and `nbf` (seconds): standard practice, so a few seconds of drift
-/// between busbar and the IdP does not spuriously reject a just-issued or near-expiry token.
 pub(crate) const CLOCK_SKEW_SECS: i64 = 60;
 
-/// A clock reading before this instant means the clock cannot be trusted at all (2026-01-01): a dead RTC booting a
-/// host at the epoch would otherwise make `exp` checks pass for virtually any real token. [`clock_or_fail_closed`]
-/// maps such a reading to `i64::MAX`, which no token is judged at.
+// Fail-closed clock floor (2026-01-01): a dead RTC near epoch must not make `exp` checks pass.
 pub(crate) const CLOCK_SANITY_FLOOR_UNIX: i64 = 1_767_225_600;
 
-/// Why no token can be judged while the clock reads `i64::MAX` ([`clock_or_fail_closed`]).
 pub(crate) const CLOCK_UNREADABLE: &str =
     "the host clock reads before 2026-01-01 (the clock sanity floor), so no token can be judged; fix the host clock";
 
-/// The prefix of every identity id this plugin issues, ahead of the issuer namespace.
 pub(crate) const PRINCIPAL_PREFIX: &str = "oidc-v2:";
 
-/// The longest far-end or attacker string a log line repeats, in characters.
 const UNTRUSTED_MAX: usize = 64;
 
-/// The fail-closed mapping every clock reading takes: a reading at or above [`CLOCK_SANITY_FLOOR_UNIX`] passes
-/// through, anything below becomes `i64::MAX`.
 pub(crate) fn clock_or_fail_closed(t: i64) -> i64 {
     if t >= CLOCK_SANITY_FLOOR_UNIX {
         t
@@ -45,8 +30,7 @@ pub(crate) fn clock_or_fail_closed(t: i64) -> i64 {
     }
 }
 
-/// A FAR-END string (a discovery document's `issuer`) or an ATTACKER one (a token's `alg`,
-/// `iss`) as a log line repeats it: escaped and capped at [`UNTRUSTED_MAX`] characters, then `…` (U+2026).
+/// Escape and cap untrusted strings at [`UNTRUSTED_MAX`] chars before logging.
 pub(crate) fn untrusted(s: &str) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| {
         let mut chars = s.chars();
@@ -60,36 +44,25 @@ pub(crate) fn untrusted(s: &str) -> impl fmt::Display + '_ {
     })
 }
 
-/// The identity a verified token comes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Identity {
-    /// `oidc-v2:` + base64url(issuer) + `:` + the token's pinned subject claim (`sub` or `oid`).
+    /// `oidc-v2:<base64url(issuer)>:<pinned subject claim>`.
     pub subject: String,
-    /// The display name: the first nonblank of `name`, `preferred_username`, `upn` and `email`.
     pub name: Option<String>,
-    /// The role claim's strings.
     pub groups: Vec<String>,
-    /// The token's `exp`, whole seconds since the epoch.
     pub expires_at: u64,
-    /// The one audience the token is bound to, when its `aud` names exactly one (a string, or a list of one): the
-    /// configured audience, which the `aud` rule proved it is. `None` for a token naming several: which of them a
-    /// route wants is core's to judge, so none is stated (E01 VF_AUDIENCE, phase 1).
+    /// Present only for single-audience tokens; multi-audience tokens leave route matching to core.
     pub audience: Option<Arc<str>>,
-    /// Whether the role claim held values that are not strings (ignored, and worth a log line).
     pub unreadable_groups: bool,
 }
 
-/// Why the claims do not validate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Rejection {
-    /// The token has expired (`exp` is past, beyond the skew).
     Expired,
-    /// Any other claim failure, as the words a log line gives it.
     Claims(&'static str),
 }
 
 impl Rejection {
-    /// The words for a log line.
     pub(crate) fn words(&self) -> &'static str {
         match self {
             Rejection::Expired => "token has expired",
@@ -98,26 +71,21 @@ impl Rejection {
     }
 }
 
-/// The pure token VERIFIER: config-derived policy, with the current time passed to each check rather than held.
 pub(crate) struct Verifier {
     issuer: String,
-    /// The issuer as the identity id names it (base64url, no padding), encoded once here.
     issuer_namespace: String,
     audience: Arc<str>,
     role_claim: String,
-    /// The one immutable identity claim pinned for this issuer (`sub` or `oid`).
     subject_claim: SubjectClaim,
-    /// Whether to enforce the browser-login ID token requirements (OIDC Core 1.0 §§2 and 3.1.3.7).
+    /// Enforce OIDC Core 1.0 §§2 and 3.1.3.7 browser-login ID token rules.
     id_token: bool,
 }
 
-/// The log line for a role claim holding values that are not strings.
 pub(crate) const UNREADABLE_GROUPS: &str =
     "the role claim holds values that are not strings; only string roles are used";
 
 impl Verifier {
-    /// The BEARER verifier: `issuer` exactly, an `aud` containing `audience` (RFC 7519 §4.1.3, RFC 9068 §4), groups
-    /// from `role_claim`, principal identity pinned to `sub` by default.
+    /// Bearer verifier (RFC 7519 §4.1.3, RFC 9068 §4), pinned to `sub` by default.
     pub(crate) fn new(issuer: &str, audience: &str, role_claim: &str) -> Self {
         Self {
             issuer_namespace: busbar_plugin_sdk::codec::base64url_encode(issuer.as_bytes()),
@@ -129,8 +97,7 @@ impl Verifier {
         }
     }
 
-    /// The browser-login `id_token` verifier requires `iat` and `sub` and trusts only the OAuth `client_id` in
-    /// `aud` and `azp`.
+    /// Browser-login `id_token` verifier: requires `iat` and `sub`, and trusts only `client_id` in `aud`/`azp`.
     pub(crate) fn for_id_token(issuer: &str, client_id: &str, role_claim: &str) -> Self {
         Self {
             id_token: true,
@@ -138,22 +105,15 @@ impl Verifier {
         }
     }
 
-    /// Pin the immutable claim (`sub` or `oid`) read for this issuer's Busbar principal.
     pub(crate) fn with_subject_claim(mut self, subject_claim: SubjectClaim) -> Self {
         self.subject_claim = subject_claim;
         self
     }
 
-    /// The issuer this verifier requires.
     pub(crate) fn issuer(&self) -> &str {
         &self.issuer
     }
 
-    /// Validate the claims of a token `judge` has taken this far (its `iss` IS [`Self::issuer`], its signature
-    /// verified, `now_unix` a clock reading that passed [`clock_or_fail_closed`]) and build the [`Identity`].
-    ///
-    /// # Errors
-    /// [`Rejection::Expired`] for an `exp` in the past, [`Rejection::Claims`] for every other failure.
     #[cfg(test)]
     pub(crate) fn validate(
         &self,
@@ -163,10 +123,6 @@ impl Verifier {
         self.validate_with_typ(claims, now_unix, None)
     }
 
-    /// Validate the claims of a token with the JOSE header's `typ` parameter, when present.
-    ///
-    /// # Errors
-    /// [`Rejection::Expired`] for an `exp` in the past, [`Rejection::Claims`] for every other failure.
     pub(crate) fn validate_with_typ(
         &self,
         claims: &impl Claims,
@@ -270,8 +226,7 @@ impl Verifier {
             .into_iter()
             .find_map(|k| non_empty_claim(claims.string(k)))
             .map(|value| String::from(&*value));
-        // Subjects are unique only inside their verified issuer. Base64url keeps the issuer's URL separators out of
-        // the subject path; its alphabet excludes ':' so the issuer/subject boundary is unambiguous.
+        // Base64url omits `:` so the issuer/subject boundary is unambiguous.
         let mut id = String::with_capacity(
             PRINCIPAL_PREFIX.len() + self.issuer_namespace.len() + 1 + subject.len(),
         );
@@ -284,14 +239,12 @@ impl Verifier {
             name,
             groups,
             expires_at: u64::try_from(exp).unwrap_or(0),
-            // The token names exactly one audience and check_audience proved it is the configured one.
             audience: single_audience.then(|| Arc::clone(&self.audience)),
             unreadable_groups,
         })
     }
 
-    /// The `aud` rule: a string equal to the configured audience or a list of strings containing it. An ID token
-    /// can list only the configured client ID. `Ok(true)` for a string or a list of one, `Ok(false)` for a longer list.
+    // Returns `Ok(true)` for a single-audience token, `Ok(false)` for multi-audience.
     fn check_audience(&self, claims: &impl Claims) -> Result<bool, Rejection> {
         let trusted = self.audience.as_ref();
         let (listed, non_string_member, single) = if let Some(aud) = claims.string("aud") {
@@ -327,7 +280,7 @@ impl Verifier {
     }
 }
 
-/// Strip the optional `application/` media-type prefix from a JOSE `typ` parameter (RFC 7515 §4.1.9).
+// Strip optional `application/` prefix from JOSE `typ` (RFC 7515 §4.1.9).
 fn strip_application_media_prefix(typ: &str) -> &str {
     let trimmed = typ.trim();
     // `get`, not indexing: byte 12 of an untrusted `typ` need not be a char boundary.
@@ -337,18 +290,15 @@ fn strip_application_media_prefix(typ: &str) -> &str {
     }
 }
 
-/// Detect the Entra groups-overage markers. Present means the token deliberately omitted the groups claim.
+// Entra groups-overage markers indicate the IdP omitted the `groups` claim.
 fn is_groups_overage(claims: &impl Claims) -> bool {
     claims.object_has("_claim_names", "groups") || claims.is_true("hasgroups")
 }
 
-/// The identity anchor must not be empty or whitespace-only.
 fn non_empty_claim(value: Option<Text<'_>>) -> Option<Text<'_>> {
     value.filter(|value| !value.trim().is_empty())
 }
 
-/// Convert only verified identity facts to ordinary output strings. Non-string array members
-/// are ignored and reported, as before; a missing claim differs from a present wrong type.
 fn string_list(claims: &impl Claims, key: &str) -> (Vec<String>, bool) {
     if !claims.has(key) {
         return (Vec::new(), false);

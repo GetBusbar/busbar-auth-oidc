@@ -90,8 +90,6 @@ fn oauth_error_preserves_first_key_selection_and_allowlist() {
 
 #[test]
 fn token_response_unknown_contents_keep_native_document_depth_acceptance() {
-    // This legacy native parser is a test-only semantic oracle. The future borrowed selector
-    // must match its boundary, including ignored fields, rather than unbounded raw skip.
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
