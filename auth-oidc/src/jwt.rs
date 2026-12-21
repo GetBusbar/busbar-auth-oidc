@@ -86,7 +86,7 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
     };
     let kid = match value.get("kid") {
         None => None,
-        Some(v) if v.kind() == sonic_rs::JsonType::Null => None,
+        Some(v) if v.kind() == busbar_plugin_sdk::json::JsonType::Null => None,
         Some(v) => Some(
             credential_json::string(v)
                 .ok_or("malformed JWT header: `kid` is not a string")?
@@ -100,7 +100,7 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
     let (mut crit, mut strings) = (false, true);
     match value.get("crit") {
         None => {}
-        Some(v) if v.kind() == sonic_rs::JsonType::Null => {}
+        Some(v) if v.kind() == busbar_plugin_sdk::json::JsonType::Null => {}
         Some(v) => {
             let list = credential_json::each_string(v, &mut |name| {
                 crit = true;

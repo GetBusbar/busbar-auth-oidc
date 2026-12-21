@@ -7,11 +7,11 @@
 use std::fmt;
 use std::ops::Deref;
 
-use busbar_plugin_sdk::secure::SecureVec;
-use serde::{de, Deserialize};
-use sonic_rs::{
+use busbar_plugin_sdk::json::{
     from_slice_borrowed, from_slice_borrowed_native, BorrowedError, BorrowedRaw, JsonType,
 };
+use busbar_plugin_sdk::secure::SecureVec;
+use serde::{de, Deserialize};
 
 /// Stack scratch size for typical JWT payloads; larger inputs spill to [`SecureVec`].
 pub(crate) const INLINE_JWT_SCRATCH: usize = 2048;

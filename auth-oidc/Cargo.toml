@@ -28,7 +28,7 @@ crate-type = ["rlib"]
 golden = ["busbar-plugin-sdk/host"]
 
 [dependencies]
-busbar-plugin-sdk = { workspace = true, features = ["codec"] }
+busbar-plugin-sdk = { workspace = true, features = ["codec", "json"] }
 base64 = { workspace = true }
 percent-encoding = { workspace = true }
 sonic-rs = { workspace = true }
