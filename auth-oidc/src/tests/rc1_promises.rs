@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests the rc1 promise suite binds (busbar-release signoff/suite), over the scripted host of `super`.
-//!
-//! * PROM-3061583add34bc20: a discovery or key-set answer that redirects to a private, loopback, link-local or cloud
-//!   metadata destination is refused, and that destination is never dialled.
-//! * PROM-f03189e5082059ab (the plugin's half): a browser sign-in at the identity provider, BEGIN then COMPLETE, ends
-//!   in the verified identity core issues a self-serve key to.
+//! Redirect SSRF refusal and end-to-end browser sign-in tests over the scripted host.
 
-#![allow(non_snake_case)] // promise_<what>__<clause> names: the double underscore separates the promise from its clause.
+#![allow(non_snake_case)] // Test names use `promise_<subject>__<clause>` convention.
 
 use super::*;
 
-/// The destinations no discovery or key-set redirect may lead the plugin to: cloud metadata (IPv4 and the AWS IPv6
-/// address), IPv6 link-local, private ranges, loopback literals and the `localhost` name.
 const FORBIDDEN_TARGETS: &[&str] = &[
     "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
     "http://[fd00:ec2::254]/latest/meta-data/",
@@ -26,9 +19,6 @@ const FORBIDDEN_TARGETS: &[&str] = &[
     "https://localhost/keys",
 ];
 
-/// What every refused redirect hop must show: the request failed as the provider not serving (FAILED `F_UPSTREAM`,
-/// the redirect status as the backend status), exactly one request went out, to the URL that was asked, and the
-/// redirect target was never dialled.
 fn assert_hop_refused(fail: &Fail, host: &Host, asked: &str, target: &str) {
     assert_eq!(
         (fail.status(), fail.code()),
@@ -56,7 +46,6 @@ fn assert_hop_refused(fail: &Fail, host: &Host, asked: &str, target: &str) {
 fn promise_redirect_hop__discovery_redirect_to_private_loopback_or_metadata_is_refused_and_never_dialled(
 ) {
     for &target in FORBIDDEN_TARGETS {
-        // No key-set URL configured: the discovery document is required, so its failure is the boot's.
         let oidc = plugin("");
         let host = Host::new();
         host.answer(302, &[("location", target)], "");
@@ -87,7 +76,6 @@ fn promise_redirect_hop__key_set_redirect_to_private_loopback_or_metadata_is_ref
 
 #[test]
 fn promise_redirect_hop__a_redirect_status_of_any_kind_never_leads_to_a_second_request() {
-    // 301, 302, 303, 307 and 308 all carry a Location; none of them is a hop the plugin takes to a metadata host.
     for status in [301_u16, 302, 303, 307, 308] {
         let oidc = keyed_plugin("");
         let host = Host::new();
@@ -116,7 +104,6 @@ fn promise_idp_sign_in__begin_then_complete_answers_the_verified_identity_and_gr
     ));
     let host = Host::new();
 
-    // BEGIN: the browser is sent to the identity provider's authorize endpoint with this login's state and nonce.
     let begun = run_login(&host, &p, auth::LOGIN_BEGIN, &begin_input(&[])).unwrap();
     let url = texts(&begun, auth::tag::REDIRECT).remove(0);
     assert!(
@@ -131,7 +118,6 @@ fn promise_idp_sign_in__begin_then_complete_answers_the_verified_identity_and_gr
         "BEGIN sends nothing to the provider"
     );
 
-    // COMPLETE: the provider's code is exchanged and its signed ID token becomes the identity, with its groups.
     let token = jwt(
         HEADER,
         &claims_for_audience(
@@ -159,7 +145,6 @@ fn promise_idp_sign_in__begin_then_complete_answers_the_verified_identity_and_gr
         (1, "POST", "https://idp.example.com/token")
     );
 
-    // A token the provider did not sign is no identity: nobody self-serves a key with it.
     let host = Host::new();
     let forged = jwt(
         HEADER,

@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The OIDF driver's verdict is the suite's own results, read from the driver's source. These are the old shell rig's
-//! report properties (old rollup 6d27377), pinned on the Rust driver (`examples/oidf_conformance`):
-//! - every planned module keeps the status and result the suite exported, and a module missing from the export is a
-//!   row of its own (NO-EXPORT), never dropped;
-//! - only FINISHED/PASSED counts as passed: FAILED, WARNING, REVIEW, SKIPPED, INTERRUPTED and NO-EXPORT are not;
-//! - the subject's verdict depends on its own modules only: no control leg takes part (both are not-run).
+//! Contract tests pinning OIDF conformance driver reporting and verdict invariants.
 
 use std::path::PathBuf;
 
@@ -17,7 +12,6 @@ fn driver() -> String {
     .expect("the driver")
 }
 
-/// The body of `fn <name>(`, up to the next top-level `fn `.
 fn body<'a>(source: &'a str, name: &str) -> &'a str {
     let start = source
         .find(&format!("\nfn {name}("))
@@ -38,7 +32,7 @@ fn every_planned_module_keeps_the_suites_own_result_and_a_missing_one_is_a_row()
     );
     assert!(judge.contains("text(\"/testInfo/status\")"));
     assert!(judge.contains("text(\"/testInfo/result\")"));
-    // The one rewrite of a result is the owner's spec-refusal ruling, for one named module's REVIEW.
+    // Only SPEC_REFUSAL_MODULE's REVIEW may be promoted to PASSED when it matches the RFC refusal.
     assert_eq!(judge.matches("\"PASSED\"").count(), 1, "{judge}");
     assert!(judge.contains(
         "module == SPEC_REFUSAL_MODULE && status == \"FINISHED\" && result == \"REVIEW\""

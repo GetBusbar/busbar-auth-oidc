@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The OIDF driver boots only the subject the gate named: the engine binary and this repository's pack are each held
-//! to the sha256 the conformance gate exports beside them (`BUSBAR_CONFORMANCE_SUBJECT_SHA256`,
-//! `BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256`). A digest that is unset, empty or not 64 lowercase hex digits is refused
-//! on its own, so one malformed name can never let the other file vouch for the run (the shell rig's GNU
-//! `sha256sum -c` skipped such a line and passed on the other, old rollup 005de5c).
+//! Subject digest validation tests: malformed or unset digests must fail closed on their own.
 
 #[path = "../examples/oidf_conformance/subject_digest.rs"]
 mod subject_digest;

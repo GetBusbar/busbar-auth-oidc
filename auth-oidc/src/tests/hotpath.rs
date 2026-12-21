@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Guards for the per-request path: the work a verify does that does not depend on the token.
+//! Hot-path invariants for per-request verification.
 
 use super::*;
 use crate::keys::KeyEpoch;
 
 const READS: usize = 1000;
 
-/// A steady-state key read takes no lock: the published set is read lock-free once it has been seen.
 #[test]
 fn key_reads_take_no_lock_in_steady_state() {
     let epoch = KeyEpoch::new();
@@ -34,8 +33,6 @@ fn key_reads_take_no_lock_in_steady_state() {
     assert_eq!(reads.get(), 2, "publication invalidates the remembered set");
 }
 
-/// A rotation is visible to the very next read, on the publishing thread and on any other, and a set read
-/// before it stays the old set.
 #[test]
 fn key_rotation_is_visible_at_once() {
     let p = Arc::new(provider(""));
@@ -59,7 +56,6 @@ fn key_rotation_is_visible_at_once() {
     assert_eq!(p.keys().expect("held").keys.len(), 1);
 }
 
-/// Two providers on one thread never see each other's keys.
 #[test]
 fn key_reads_do_not_cross_providers() {
     let a = (KeyEpoch::new(), Arc::new(keys()));
@@ -79,8 +75,6 @@ fn key_reads_do_not_cross_providers() {
     assert_eq!(reads, 2, "one locked read per provider");
 }
 
-/// Key selection: every key sharing a `kid`, in document order; a kidless token gets the one usable key of its
-/// algorithm; an unknown kid or algorithm gets none.
 #[test]
 fn key_selection_is_unchanged() {
     let doc = r#"{"keys":[
@@ -105,7 +99,6 @@ fn key_selection_is_unchanged() {
     assert_eq!(single.select(None, "ES256").count(), 0);
     assert_eq!(single.select(None, "PS256").count(), 0);
 }
-/// `key_ops` is read once at parse: a key that names `verify` (or none) verifies, one that does not is refused.
 #[test]
 fn key_ops_decide_fitness_once() {
     for (ops, fit) in [
@@ -127,13 +120,10 @@ fn key_ops_decide_fitness_once() {
     }
 }
 
-/// A rotation releases the retired key set: a thread's remembered read never keeps it alive once a new set is
-/// published, so the old keys are freed with the provider's own reference.
 #[test]
 fn a_rotation_releases_the_retired_key_set() {
     let p = provider("");
     let before = p.keys().expect("held");
-    // A second read on this thread is served from its remembered entry.
     assert!(Arc::ptr_eq(&before, &p.keys().expect("held")));
     p.hold_keys(JwkSet::default());
     assert_eq!(
@@ -143,7 +133,6 @@ fn a_rotation_releases_the_retired_key_set() {
     );
 }
 
-/// A refusal whose words are fixed text states them as borrowed text: no allocation for the reason.
 #[test]
 fn fixed_refusal_words_are_not_allocated() {
     use std::borrow::Cow;
@@ -165,8 +154,6 @@ fn fixed_refusal_words_are_not_allocated() {
     }
 }
 
-/// JWT JSON scratch stays inline up to `INLINE_JWT_SCRATCH` bytes and spills to `SecureVec` past
-/// that boundary, with identical claim decoding across both paths.
 #[test]
 fn jwt_payload_scratch_covers_inline_boundary_and_spill_fallback() {
     use crate::credential_json::{Scratch, INLINE_JWT_SCRATCH};

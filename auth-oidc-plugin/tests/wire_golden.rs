@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open with its key and discovery fetches, every verify, the login's two steps, refresh)
-//! was recorded from the image before its port to the typed interface, and the image must answer exactly it. A
-//! changed byte fails here with the transcript.
+//! Wire golden test: compares every FFI crossing transcript byte-for-byte against `wire_golden.txt`.
 
 mod golden;
 
@@ -26,7 +23,7 @@ fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// A compact JWS the deterministic host verifies: its signature is its signing input.
+// Compact JWS accepted by the deterministic host (signature == signing input).
 fn jwt(header: &str, payload: &str) -> String {
     let input = format!("{}.{}", b64(header.as_bytes()), b64(payload.as_bytes()));
     format!("{input}.{}", b64(input.as_bytes()))
@@ -54,7 +51,6 @@ fn json(body: &str) -> Vec<u8> {
     )
 }
 
-/// The provider and the secret store, answered by what the NEED asks for.
 fn provider(need: &[u8]) -> Vec<u8> {
     if has(need, b"openid-configuration") {
         json(DISCOVERY)
@@ -150,7 +146,7 @@ fn the_wire_is_the_recorded_golden() {
             r#"{"alg":"RS256","kid":"k1"}"#,
             &claims(ISSUER, 1_900_000_000, ""),
         );
-        format!("Bearer {}x", &t[..t.rfind('.').unwrap() + 1]) // a signature of other bytes
+        format!("Bearer {}x", &t[..t.rfind('.').unwrap() + 1])
     };
     let wrong_aud = format!(
         "Bearer {}",
@@ -214,7 +210,6 @@ fn the_wire_is_the_recorded_golden() {
         (atag::L_NONCE, b"nonce-1"),
     ]);
     let connect = records(&[(atag::L_CONNECT, b"up")]);
-    // A body that does not frame as records, and a text record that is not UTF-8: both R_INVALID.
     let malformed = vec![0xff, 0x01, 0x02];
     let not_utf8 = records(&[(atag::L_STATE_KEY, &[0xff, 0xfe][..])]);
     let calls = [
@@ -242,7 +237,6 @@ fn the_wire_is_the_recorded_golden() {
     ];
     let plugin = &busbar_auth_oidc::PLUGIN;
     let mut wire = golden::auth(plugin, FULL, &calls, provider);
-    // The issuer alone: discovery and the key set at open, the authorization endpoint stated, a login and a refresh.
     let issuer_only = br#"{"issuer":"https://idp.example.com","audience":"api://busbar"}"#;
     wire += &golden::auth(
         plugin,
@@ -254,13 +248,10 @@ fn the_wire_is_the_recorded_golden() {
         ],
         provider,
     );
-    // An older settings shape: the retired key is dropped and the canonical bag handed back.
     let older = br#"{"issuer":"https://idp.example.com","audience":"api://busbar","jwks_url":"https://idp.example.com/keys","jwks_min_refetch_secs":30,"scopes":["groups"]}"#;
     wire += &golden::auth(plugin, older, &[verify(&g)], provider);
-    // The provider unreachable: a key URL configured (open survives) and none (open refused).
     wire += &golden::auth(plugin, FULL, &[verify(&g), AuthCall::Refresh], down);
     wire += &golden::auth(plugin, issuer_only, &[], down);
-    // Refused settings.
     for bad in [
         &br#"{}"#[..],
         br#"{"issuer":"http://plain.example","audience":"a"}"#,

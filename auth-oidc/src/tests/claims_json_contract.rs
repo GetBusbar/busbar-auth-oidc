@@ -104,8 +104,6 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
     );
 }
 
-/// The ID-token rules login COMPLETE applies (numeric `iat`, `azp` naming the client, `aud` naming only it), through
-/// the production `Fields` reader as `judge` runs them in login, not only through the test `sonic_rs::Value` impl.
 #[test]
 fn id_token_rules_hold_through_the_production_claims_reader() {
     let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
