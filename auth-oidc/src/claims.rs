@@ -134,7 +134,9 @@ impl Verifier {
             let is_event_typ = media.is_some_and(|t| {
                 t.eq_ignore_ascii_case("secevent+jwt") || t.eq_ignore_ascii_case("logout+jwt")
             });
-            if is_event_typ {
+            // RFC 8417 makes `events` mandatory in event and logout tokens, while an explicit `typ` is optional.
+            let has_events = claims.has("events") && !claims.is_null("events");
+            if is_event_typ || has_events {
                 return Err(Rejection::Claims(
                     "event or logout token is not accepted as a bearer access token",
                 ));
