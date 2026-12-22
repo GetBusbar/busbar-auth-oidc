@@ -198,3 +198,36 @@ fn the_source_names_no_sdk_wire_path() {
         found.join("\n")
     );
 }
+
+#[test]
+fn crate_aliases_module_aliases_and_globs_are_reported() {
+    for src in [
+        "use busbar_plugin_sdk as sdk; fn f() { sdk::ffi::x(); }",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::auth; type T = auth::tag::X;",
+        "use busbar_plugin_sdk::auth as a; type T = a::tag::X;",
+        "use busbar_plugin_sdk::auth::{self};",
+        "use busbar_plugin_sdk::auth::{self as a};",
+        "use busbar_plugin_sdk::{fail::Fail, auth as a};",
+        "use busbar_plugin_sdk::*;",
+        "use busbar_plugin_sdk::auth::*;",
+        "use busbar_plugin_sdk::{fail::Fail, auth::*};",
+    ] {
+        assert!(!scan(src).is_empty(), "not reported: {src}");
+    }
+}
+
+#[test]
+fn raw_identifiers_do_not_hide_sdk_paths() {
+    let ffi = "busbar_plugin_sdk::ffi".to_owned();
+    assert_eq!(
+        scan("fn f(r#type: u8) {}\nuse busbar_plugin_sdk::ffi::X;"),
+        [(2, ffi.clone())]
+    );
+    assert_eq!(scan("use busbar_plugin_sdk::r#ffi::X;"), [(1, ffi.clone())]);
+    // Raw string contents stay ignored, and scanning resumes after the literal.
+    let after_literal =
+        "const A: &str = r#\"busbar_plugin_sdk::ffi::X\"#;\nuse busbar_plugin_sdk::ffi::X;";
+    assert_eq!(scan(after_literal), [(2, ffi)]);
+}
