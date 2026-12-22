@@ -146,7 +146,12 @@ fn the_wire_is_the_recorded_golden() {
             r#"{"alg":"RS256","kid":"k1"}"#,
             &claims(ISSUER, 1_900_000_000, ""),
         );
-        format!("Bearer {}x", &t[..t.rfind('.').unwrap() + 1])
+        // Valid base64url, so the host's signature check refuses it, not the decoder.
+        format!(
+            "Bearer {}{}",
+            &t[..t.rfind('.').unwrap() + 1],
+            b64(b"forged")
+        )
     };
     let wrong_aud = format!(
         "Bearer {}",
