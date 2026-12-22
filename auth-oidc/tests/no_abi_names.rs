@@ -32,15 +32,22 @@ enum Tok {
     Open,
     Close,
     Comma,
+    Star,
+    Bang,
 }
 
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+    for (i, (line, tok)) in toks.iter().enumerate() {
+        if !matches!(tok, Tok::Word(word) if word == ROOT) {
+            continue;
+        }
+        if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        } else {
+            // A crate alias or bare import would let later paths avoid the root name.
+            found.push((*line, ROOT.to_owned()));
         }
     }
     found
@@ -55,16 +62,24 @@ fn walk_tree(
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
-            if banned(&prefix[1..]) {
+            let after = toks.get(at + 1).map(|t| &t.1);
+            // `export!` is a macro call, not an import of the `export` module.
+            let is_leaf = !matches!(after, Some(Tok::Path | Tok::Bang));
+            if banned(&prefix[1..]) || (is_leaf && imports_module(&prefix[1..])) {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
-                walk_tree(toks, at + 2, prefix, found)
-            } else {
-                at + 1
+            let end = match after {
+                Some(Tok::Path) => walk_tree(toks, at + 2, prefix, found),
+                // The local name after `as` is not an SDK path segment.
+                Some(Tok::Word(word)) if word == "as" => at + 3,
+                _ => at + 1,
             };
             prefix.pop();
             end
+        }
+        Some((line, Tok::Star)) => {
+            found.push((*line, format!("{}::*", prefix.join("::"))));
+            at + 1
         }
         Some((_, Tok::Open)) => {
             let mut i = at + 1;
@@ -92,6 +107,16 @@ fn banned(path: &[String]) -> bool {
     }
 }
 
+/// Whether a path that ends here binds a local name for the crate or for a module that holds a `PAIRS` item.
+fn imports_module(path: &[String]) -> bool {
+    let holds_pair = |name: &str| PAIRS.iter().any(|(module, _)| *module == name);
+    match path {
+        [only] => only == "self" || holds_pair(only),
+        [first, last] => last == "self" && holds_pair(first),
+        _ => false,
+    }
+}
+
 fn tokens(src: &str) -> Vec<(usize, Tok)> {
     let mut out = Vec::new();
     let (mut line, mut chars) = (1, src.chars().peekable());
@@ -113,19 +138,25 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('{', _, _) => out.push((line, Tok::Open)),
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
+            ('*', _, _) => out.push((line, Tok::Star)),
+            ('!', _, _) => out.push((line, Tok::Bang)),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
-                while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
-                    word.push(c);
-                }
+                take_word(&mut chars, &mut word);
                 if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
                     let mut hashes = 0;
                     while chars.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if chars.next_if_eq(&'"').is_some() {
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    // `r#name` is a raw identifier: keep the name without its prefix.
+                    if word == "r" && hashes == 1 {
+                        word.clear();
+                        take_word(&mut chars, &mut word);
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -136,6 +167,12 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+fn take_word(chars: &mut Chars<'_>, word: &mut String) {
+    while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+        word.push(c);
+    }
+}
 
 fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
     let mut tail = String::new();
@@ -197,4 +234,51 @@ fn the_source_names_no_sdk_wire_path() {
         "the typed interface hides the wire:\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn crate_aliases_module_aliases_and_globs_are_reported() {
+    for src in [
+        "use busbar_plugin_sdk as sdk; fn f() { sdk::ffi::x(); }",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::auth; type T = auth::tag::X;",
+        "use busbar_plugin_sdk::auth as a; type T = a::tag::X;",
+        "use busbar_plugin_sdk::auth::{self};",
+        "use busbar_plugin_sdk::auth::{self as a};",
+        "use busbar_plugin_sdk::{fail::Fail, auth as a};",
+        "use busbar_plugin_sdk::*;",
+        "use busbar_plugin_sdk::auth::*;",
+        "use busbar_plugin_sdk::{fail::Fail, auth::*};",
+    ] {
+        assert!(!scan(src).is_empty(), "not reported: {src}");
+    }
+}
+
+#[test]
+fn typed_imports_and_sdk_macros_stay_clean() {
+    for src in [
+        "use busbar_plugin_sdk::typed::auth::{self, Deny};",
+        "use busbar_plugin_sdk::need::egress;",
+        "use busbar_plugin_sdk::need::{egress, SecretHandle};",
+        "use busbar_plugin_sdk::{fail as need, typed::Ctx};",
+        "busbar_plugin_sdk::export!(busbar_auth_oidc::PLUGIN);",
+    ] {
+        let found = scan(src);
+        assert!(found.is_empty(), "wrongly reported: {src}: {found:?}");
+    }
+}
+
+#[test]
+fn raw_identifiers_do_not_hide_sdk_paths() {
+    let ffi = "busbar_plugin_sdk::ffi".to_owned();
+    assert_eq!(
+        scan("fn f(r#type: u8) {}\nuse busbar_plugin_sdk::ffi::X;"),
+        [(2, ffi.clone())]
+    );
+    assert_eq!(scan("use busbar_plugin_sdk::r#ffi::X;"), [(1, ffi.clone())]);
+    // Raw string contents stay ignored, and scanning resumes after the literal.
+    let after_literal =
+        "const A: &str = r#\"busbar_plugin_sdk::ffi::X\"#;\nuse busbar_plugin_sdk::ffi::X;";
+    assert_eq!(scan(after_literal), [(2, ffi)]);
 }

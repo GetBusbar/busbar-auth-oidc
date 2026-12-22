@@ -591,6 +591,29 @@ fn bearer_verification_rejects_id_token_claims_and_types_while_allowing_nulls_an
 }
 
 #[test]
+fn bearer_verification_rejects_a_non_null_events_claim_whatever_the_typ() {
+    let events =
+        r#","iat":1799999999,"events":{"http://schemas.openid.net/event/backchannel-logout":{}}"#;
+    for hdr in [
+        HEADER,
+        r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#,
+        r#"{"alg":"RS256","kid":"k1","typ":"at+jwt"}"#,
+    ] {
+        let logout = jwt(hdr, &claims(events), GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&logout)),
+            Deny::BadCredential,
+            "header {hdr} with an events claim must be refused"
+        );
+        let null_events = jwt(hdr, &claims(r#","events":null"#), GOOD_SIG);
+        assert!(
+            matches!(judged(&null_events), Ok(Verdict::Identity(_))),
+            "header {hdr} with events: null must verify"
+        );
+    }
+}
+
+#[test]
 fn an_id_token_requires_a_valid_subject_even_with_an_oid() {
     let login = Verifier::for_id_token(ISSUER, AUDIENCE, "groups");
     let oid_bearer = plugin(r#","subject_claim":"oid""#);

@@ -113,8 +113,9 @@ Settings validation:
     fetched for it.
   - A JWT naming this provider's `issuer` is verified in full: signature, the RS256/ES256 allow-list, `aud`, and
     `exp`/`nbf` with a 60 s clock skew. Explicit ID/event `typ` headers (`id_token`, `id+jwt`, `secevent+jwt`,
-    `logout+jwt`) and OIDC identity hash claims (`at_hash`, `c_hash`, `s_hash`) are also rejected; `nonce` is
-    permitted because some IdPs copy it into `typ: JWT` access tokens (so authorization-code ID tokens that
+    `logout+jwt`), a non-null `events` claim (RFC 8417 event and logout tokens, whatever their `typ`) and OIDC
+    identity hash claims (`at_hash`, `c_hash`, `s_hash`) are also rejected; `nonce` is permitted because some
+    IdPs copy it into `typ: JWT` access tokens (so authorization-code ID tokens that
     omit hash claims and carry `typ: JWT` or no `typ` with a matching `aud` must still be separated by using
     distinct `audience` values). Any failure refuses the token, is logged with the reason, and stops the
     chain.
