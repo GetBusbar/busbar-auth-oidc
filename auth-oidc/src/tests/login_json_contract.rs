@@ -4,10 +4,12 @@
 use super::*;
 
 #[test]
-fn selected_id_token_preserves_first_decoded_key_null_and_shape_rules() {
+fn selected_id_token_is_the_last_decoded_key_and_keeps_null_and_shape_rules() {
     for (body, expected) in [
-        (r#"{"id_token":"first","id_token":"second"}"#, "first"),
-        (r#"{"id_\u0074oken":"first","id_token":"second"}"#, "first"),
+        (r#"{"id_token":"first","id_token":"second"}"#, "second"),
+        (r#"{"id_token":"first","id_\u0074oken":"second"}"#, "second"),
+        (r#"{"id_token":null,"id_token":"later"}"#, "later"),
+        (r#"{"id_token":7,"id_token":"later"}"#, "later"),
         (r#"{"id_token":"a\u0062\n\ud83d\ude04"}"#, "ab\n😄"),
         (r#"{"id_token":""}"#, ""),
         (
@@ -23,11 +25,11 @@ fn selected_id_token_preserves_first_decoded_key_null_and_shape_rules() {
         ("[]", "the token endpoint's answer is not a JSON object"),
         ("{}", "the token endpoint's answer carries no id_token"),
         (
-            r#"{"id_token":null,"id_token":"later"}"#,
+            r#"{"id_token":"earlier","id_token":null}"#,
             "the token endpoint's answer carries no id_token",
         ),
         (
-            r#"{"id_token":7,"id_token":"later"}"#,
+            r#"{"id_token":"earlier","id_token":7}"#,
             "the token endpoint's id_token is not a string",
         ),
         (
@@ -68,9 +70,9 @@ fn selected_fields_still_validate_the_whole_document_before_semantic_refusal() {
 }
 
 #[test]
-fn oauth_error_preserves_first_key_selection_and_allowlist() {
+fn oauth_error_is_the_last_decoded_key_and_keeps_its_allowlist() {
     assert_eq!(
-        oauth_error(br#"{"error":"invalid_grant","error":"access_denied"}"#),
+        oauth_error(br#"{"error":"access_denied","error":"invalid_grant"}"#),
         Some("invalid_grant")
     );
     assert_eq!(
@@ -78,9 +80,9 @@ fn oauth_error_preserves_first_key_selection_and_allowlist() {
         Some("invalid_grant")
     );
     for body in [
-        br#"{"error":null,"error":"invalid_grant"}"#.as_slice(),
-        br#"{"error":1,"error":"invalid_grant"}"#,
-        br#"{"error":"unknown","error":"invalid_grant"}"#,
+        br#"{"error":"invalid_grant","error":null}"#.as_slice(),
+        br#"{"error":"invalid_grant","error":1}"#,
+        br#"{"error":"invalid_grant","error":"server_error"}"#,
         br#"["invalid_grant"]"#,
         b"null",
     ] {
@@ -129,7 +131,7 @@ fn leading_json_whitespace_before_object_is_accepted_by_fields_readers() {
     assert_eq!(jwt_fields.string("id_token").as_deref(), Some("second"));
 
     let token = id_token_of(input).expect("token response with leading whitespace");
-    assert_eq!(token.as_slice(), b"first");
+    assert_eq!(token.as_slice(), b"second");
 
     let non_json_ws = b"\x0b{\"id_token\":\"ok\"}";
     let mut bad_read = SecureVec::zeroed(non_json_ws.len());
