@@ -106,7 +106,8 @@ impl<'de> Fields<'de> {
         }
     }
 
-    /// Read top-level members in reverse order so `get` selects the last occurrence (RFC 7519 §4, RFC 7515 §4).
+    /// Read top-level members in reverse order so `get` selects the last occurrence (RFC 7519 §4, RFC 7515 §4),
+    /// as common JSON parsers do. The token endpoint's answers are read the same way.
     pub(crate) fn read_jwt(
         input: &'de [u8],
         decoded: &'de mut [u8],
@@ -154,11 +155,13 @@ impl Text<'_> {
 }
 
 pub(crate) fn string(raw: BorrowedRaw<'_>) -> Option<Text<'_>> {
-    if raw.kind() != JsonType::String {
-        return None;
-    }
-    let json = raw.as_json();
-    let plain = json.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    string_token(raw.as_json())
+}
+
+// `json` is one validated token; any kind but a string is `None`.
+fn string_token(json: &str) -> Option<Text<'_>> {
+    let body = json.strip_prefix('"')?;
+    let plain = body.strip_suffix('"');
     if let Some(plain) = plain.filter(|s| !s.contains('\\')) {
         return Some(Text::Plain(plain));
     }
@@ -172,18 +175,17 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("shared decoder returned UTF-8")
 }
 
+/// Hand each element of an array to `each`, `None` for one that is not a string. `false` when `raw` is no array.
 pub(crate) fn each_string(raw: BorrowedRaw<'_>, each: &mut dyn FnMut(Option<&str>)) -> bool {
     if raw.kind() != JsonType::Array {
         return false;
     }
-    let mut decoded = SecureVec::zeroed(raw.as_json().len());
-    let Ok(elements) =
-        from_slice_borrowed::<Vec<BorrowedRaw<'_>>>(raw.as_json().as_bytes(), &mut decoded)
-    else {
-        return false;
-    };
-    for element in elements {
-        each(string(element).as_deref());
+    // The lazy iterator lends one raw span of the validated token at a time, so no list of elements is built.
+    for element in sonic_rs::to_array_iter(raw.as_json()) {
+        let Ok(element) = element else {
+            return false;
+        };
+        each(string_token(element.as_raw_str()).as_deref());
     }
     true
 }

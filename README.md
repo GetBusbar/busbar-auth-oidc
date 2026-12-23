@@ -117,12 +117,12 @@ Settings validation:
     identity hash claims (`at_hash`, `c_hash`, `s_hash`) are also rejected; `nonce` is permitted because some
     IdPs copy it into `typ: JWT` access tokens (so authorization-code ID tokens that
     omit hash claims and carry `typ: JWT` or no `typ` with a matching `aud` must still be separated by using
-    distinct `audience` values). Any failure refuses the token, is logged with the reason, and stops the
-    chain.
+    distinct `audience` values). A `typ` that is not a string is a malformed header; `null` counts as absent.
+    Any failure refuses the token, is logged with the reason, and stops the chain.
   - A token that no provider claims is refused at the end of the chain.
 - **Algorithms.** Only `RS256` (RSA, a 2048–8192-bit modulus) and `ES256` (EC P-256) are accepted. The plugin
-  refuses `none` and `HS*`. Signatures are checked through the host's crypto, and the plugin links no crypto
-  library.
+  refuses `none` and `HS*`. A key verifies only when its `use` is absent, `null` or exactly `sig`. Signatures are
+  checked through the host's crypto, and the plugin links no crypto library.
 - **Pure compute.** `verify` makes no requests. It answers `KEYS_STALE` when no key set is held, when the held
   set names no key for the token's `kid`, or, for a token with no `kid`, when the set has no single unambiguous
   usable key for its algorithm. Core may then refresh once and ask again. If core declines the refresh under
@@ -133,7 +133,8 @@ Settings validation:
 - **One credential.** A request presenting more than one Bearer is refused, not guessed at. The `authorization`
   line is declared as the credential carrier, so core strips it upstream whatever the verdict.
 - **Groups.** The configured `role_claim` becomes the identity's groups. Core's `auth.role_bindings` resolves them
-  to grants and admin scope, and the plugin asserts identity only, never policy.
+  to grants and admin scope, and the plugin asserts identity only, never policy. A `null` claim means no groups;
+  other values that are not strings are skipped with a warning.
 
 ### Principal identity
 
@@ -177,7 +178,8 @@ an earlier revocation.
 - **Rejected key sets.** The previous set is kept when a fetch fails or when the document is not a JSON object or
   has no `keys` array. The same applies to a document with duplicate top-level member names, more than 256 keys,
   or only malformed entries. A JWK with duplicate member names is a malformed entry, and its valid siblings can
-  still be published. A key set containing private or symmetric key material is refused outright.
+  still be published. A key set containing private or symmetric key material is refused outright, even in an entry
+  that repeats its `kty`.
 - **Body limit.** Response bodies from the IdP are capped at 1 MiB.
 - **Unusable discovered endpoints.** The plugin ignores a discovered login URL with a fragment, an unsupported
   scheme or a plaintext authorization URL outside loopback and logs a warning. Among endpoint members, only an
@@ -192,6 +194,8 @@ an earlier revocation.
    which core seals.
 3. The authorization endpoint is sent to the browser as a redirect. Existing query parameters keep their values,
    except those whose names the plugin generates.
+4. A callback that repeats `error` or `code`, or carries one that is not UTF-8, is refused before any token
+   request.
 
 ID-token validation follows
 [OpenID Connect Core §3.1.3.7](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation):
@@ -202,7 +206,7 @@ ID-token validation follows
   even when `azp` matches.
 
 A token-endpoint answer that is not a JSON object, or whose `id_token` is missing or not a string, is a protocol
-failure (an outage), never a decline.
+failure (an outage), never a decline. When the answer repeats a member name, the last one counts.
 
 ### Outages are not bad credentials
 

@@ -50,13 +50,23 @@ fn extend(out: &mut SecureVec, text: &str) {
     }
 }
 
+/// The first `name` value that decodes; [`is_ambiguous`] says whether it is the only one.
 pub(crate) fn query_value(query: &str, name: &str) -> Option<SecureVec> {
+    query_values(query, name).flatten().next()
+}
+
+/// Whether `name` is repeated or has a value that is not UTF-8. RFC 6749 §3.1 forbids repeated parameters.
+pub(crate) fn is_ambiguous(query: &str, name: &str) -> bool {
+    let mut values = query_values(query, name);
+    matches!(values.next(), Some(None)) || values.next().is_some()
+}
+
+// Every `name` value in order, `None` for one that does not decode.
+fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = Option<SecureVec>> + 'a {
     let query = query.strip_prefix('?').unwrap_or(query);
-    query.split('&').find_map(|pair| {
+    query.split('&').filter_map(move |pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(k).as_deref() == Some(name.as_bytes()))
-            .then(|| decode(v))
-            .flatten()
+        (decode(k).as_deref() == Some(name.as_bytes())).then(|| decode(v))
     })
 }
 

@@ -302,7 +302,7 @@ fn non_empty_claim(value: Option<Text<'_>>) -> Option<Text<'_>> {
 }
 
 fn string_list(claims: &impl Claims, key: &str) -> (Vec<String>, bool) {
-    if !claims.has(key) {
+    if !claims.has(key) || claims.is_null(key) {
         return (Vec::new(), false);
     }
     if let Some(value) = claims.string(key) {

@@ -13,7 +13,7 @@ use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::{self, Deny, LoginIn, LoginRecord};
 
 use crate::claims::{Identity, Verifier};
-use crate::form::{query_value, Form};
+use crate::form::{is_ambiguous, query_value, Form};
 use crate::http::{outage, with_retry_after, Endpoint, FORM_HEADERS, MAX_BODY};
 use crate::io::{Call, Io};
 use crate::jwt;
@@ -341,6 +341,17 @@ async fn complete<I: Io>(io: &I, provider: &Provider, input: Complete) -> Result
     let query = input.callback_query.as_deref().unwrap_or_default();
     let query =
         std::str::from_utf8(query).map_err(|_| invalid("the callback query is not UTF-8"))?;
+    if ["error", "code"]
+        .iter()
+        .any(|name| is_ambiguous(query, name))
+    {
+        io.log(
+            level::INFO,
+            0,
+            "the callback repeats or garbles its error or code parameter; login declined",
+        );
+        return Err(invalid("the callback repeats or garbles a parameter"));
+    }
     if let Some(error) = query_value(query, "error").filter(|e| !e.is_empty()) {
         let code = CALLBACK_ERRORS
             .iter()
@@ -568,14 +579,14 @@ fn refused_exchange<I: Io>(io: &I, answer: &crate::io::Answer) -> Fail {
 
 fn oauth_error(body: &[u8]) -> Option<&'static str> {
     let mut decoded = SecureVec::zeroed(body.len());
-    let value = Fields::read(body, &mut decoded).ok()?;
+    let value = Fields::read_jwt(body, &mut decoded).ok()?;
     let code = value.string("error")?;
     OAUTH_ERRORS.iter().find(|c| ***c == *code).copied()
 }
 
 fn id_token_of(body: &[u8]) -> Result<SecureVec, Fail> {
     let mut decoded = SecureVec::zeroed(body.len());
-    let value = Fields::read(body, &mut decoded).map_err(|_| {
+    let value = Fields::read_jwt(body, &mut decoded).map_err(|_| {
         Fail::failed_because(
             failed::F_PROTOCOL,
             "the token endpoint's answer is not a JSON document",
