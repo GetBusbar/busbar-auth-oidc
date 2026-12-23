@@ -16,6 +16,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -305,11 +306,14 @@ fn fetcher(program: &str) -> Command {
     cmd
 }
 
+/// A name no other call in this process and no other process shares, whatever the clock resolution.
 fn unique_name(prefix: &str) -> String {
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!("{prefix}-{}-{nanos}", std::process::id())
+    let nth = TAKEN.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{nanos}-{nth}", std::process::id())
 }
 
 /// Create an exclusive mode-0700 directory so pre-existing paths cannot be reused.

@@ -8,6 +8,10 @@
 use busbar_plugin_sdk::typed::auth::{Answer, Auth, Deny, Facts, Methods, Now, Request, Verdict};
 use busbar_plugin_sdk::typed::{Ctx, Fail, Plugin};
 
+#[cfg(test)]
+#[path = "oidf_operator/tests.rs"]
+mod tests;
+
 const CONSENT_PATH: &str = "/oauth/consent";
 const OPERATOR: &str = "oidf-rig-operator";
 const SCHEMA: &str = r#"{"type":"object","additionalProperties":false}"#;
@@ -39,6 +43,10 @@ fn loopback(peer: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn admits(path: &str, peer: &str) -> bool {
+    path == CONSENT_PATH && loopback(peer)
+}
+
 impl Auth for OidfOperator {
     const METHODS: Methods = Methods::VERIFY;
     const FACTS: Facts = Facts::NONE;
@@ -49,7 +57,7 @@ impl Auth for OidfOperator {
         req: &Request<'_>,
         v: Verdict<'w, Now<'_>>,
     ) -> Result<Answer<'w>, Fail> {
-        if req.path != CONSENT_PATH || !loopback(req.peer) {
+        if !admits(req.path, req.peer) {
             return Err(Deny::NotMine.into());
         }
         let mut id = v.allow(OPERATOR)?;
