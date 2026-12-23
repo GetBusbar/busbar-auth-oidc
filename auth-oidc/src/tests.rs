@@ -101,6 +101,7 @@ struct Host {
     digested: Mutex<Vec<Vec<u8>>>,
     only_rsa_n: Option<Vec<u8>>,
     checks: Mutex<Vec<(Sig, SeenKey)>>,
+    messages: Mutex<Vec<Vec<u8>>>,
     guard: Option<Vec<String>>,
 }
 
@@ -126,6 +127,7 @@ impl Host {
             digested: Mutex::new(Vec::new()),
             only_rsa_n: None,
             checks: Mutex::new(Vec::new()),
+            messages: Mutex::new(Vec::new()),
             guard: None,
         }
     }
@@ -144,6 +146,13 @@ impl Host {
 
     fn checks(&self) -> Vec<(Sig, SeenKey)> {
         self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn messages(&self) -> Vec<Vec<u8>> {
+        self.messages
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -202,7 +211,7 @@ impl Crypto for Host {
         &self,
         alg: Sig,
         key: Key<'_>,
-        _message: &[u8],
+        message: &[u8],
         signature: &[u8],
     ) -> Result<bool, CryptoErr> {
         let seen = match key {
@@ -217,6 +226,10 @@ impl Crypto for Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((alg, seen));
+        self.messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message.to_vec());
         if let (Some(wanted), Key::Rsa { n, .. }) = (self.only_rsa_n.as_deref(), key) {
             if n != wanted {
                 return Ok(false);
@@ -3168,6 +3181,7 @@ mod custody;
 
 mod rc1_promises;
 
+mod boundaries;
 mod claims_json_contract;
 mod credential_json_contract;
 

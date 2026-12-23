@@ -89,3 +89,117 @@ fn diagnostics_keep_the_suffix_of_a_non_utf8_log() {
     assert_eq!(tail(&log), format!("{}�end", "a".repeat(3996)));
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// The suite's record of the refusal as the RFCs describe it: request, response, browser end, REVIEW.
+fn refused_doc() -> Value {
+    let url = "https://example.org/authorize?client_id=oidf-client-2&request_uri=urn:example";
+    json!({
+        "testInfo": {"testName": SPEC_REFUSAL_MODULE, "status": "FINISHED", "result": "REVIEW"},
+        "results": [
+            {"src": "WebRunner", "http": "request", "request_uri": url, "time": 10},
+            {"src": "WebRunner", "http": "response", "response_status_code": 400,
+             "response_content_type": "text/html;charset=utf-8", "response_headers": {"date": "now"},
+             "response_content": "<code>invalid_request_uri</code>"},
+            {"src": "WebRunner", "browser": "complete", "url": url, "response_status_code": 400},
+            {"src": "ExpectInvalidRequestUriErrorPage", "result": "REVIEW"},
+            {"msg": "Incoming HTTP request to /test/a/busbar-oidf/callback", "time": 9}
+        ]
+    })
+}
+
+#[test]
+fn a_refusal_that_differs_in_any_captured_fact_is_not_promoted() {
+    type Change = fn(&mut Value);
+    spec_refusal(&refused_doc()).unwrap();
+    let changes: [(&str, Change); 13] = [
+        ("besides the refusal", |r| {
+            r[4] = json!({"src": "Other", "result": "FAILURE"});
+        }),
+        ("no browser request", |r| {
+            r[0]["request_uri"] =
+                json!("https://example.org/authorize?client_id=oidf-client-1&request_uri=urn:x");
+        }),
+        ("no browser request", |r| {
+            r[0]["request_uri"] =
+                json!("https://example.org/authorize?client_id=oidf-client-22&request_uri=urn:x");
+        }),
+        ("no browser request", |r| {
+            r[0]["request_uri"] = json!("https://example.org/authorize?client_id=oidf-client-2");
+        }),
+        ("no browser response", |r| r[1]["http"] = json!("other")),
+        ("not HTTP 400", |r| {
+            r[1]["response_status_code"] = json!(302);
+        }),
+        ("not an HTML error page", |r| {
+            r[1]["response_content_type"] = json!("application/json");
+        }),
+        ("does not name invalid_request_uri", |r| {
+            r[1]["response_content"] = json!("<code>access_denied</code>");
+        }),
+        ("carries a location header", |r| {
+            r[1]["response_headers"] = json!({"LoCation": "https://rp.example/"});
+        }),
+        ("did not complete", |r| {
+            r[2]["url"] = json!("https://rp.example/");
+        }),
+        ("did not complete", |r| {
+            r[2]["response_status_code"] = json!(200);
+        }),
+        ("did not complete", |r| r[2]["browser"] = json!("started")),
+        ("callback was reached", |r| r[4]["time"] = json!(11)),
+    ];
+    for (reason, change) in changes {
+        let mut doc = refused_doc();
+        change(&mut doc["results"]);
+        let why = spec_refusal(&doc).expect_err(reason);
+        assert!(why.contains(reason), "{reason}: {why}");
+        let rows = judge(&[SPEC_REFUSAL_MODULE.to_owned()], &[doc]).unwrap();
+        assert_eq!(rows[0].result, "REVIEW", "{reason}");
+    }
+}
+
+#[test]
+fn planned_modules_reads_every_list_and_refuses_a_truncated_one() {
+    let log =
+        "starting\nplan one: 2 modules to test:\n[1:2] first-module\n  [2:2] second-module \n\
+               running\n1 modules to test:\n[1] third-module\n[9:9] not-listed\n";
+    assert_eq!(
+        planned_modules(log).unwrap(),
+        ["first-module", "second-module", "third-module"]
+    );
+    let short = planned_modules("2 modules to test:\n[1:2] first-module\n").unwrap_err();
+    assert!(short.contains("listed 1 modules"), "{short}");
+    let broken = planned_modules("2 modules to test:\n[1:2] first-module\nTraceback\n[2:2] late\n");
+    assert!(broken.is_err());
+    for none in ["", "[1:2] first-module\n", "many modules to test:\n"] {
+        assert!(planned_modules(none).is_err(), "{none:?}");
+    }
+}
+
+#[test]
+fn a_listed_module_has_a_numeric_index_and_a_name() {
+    for line in ["[3:14] a-module", "[3] a-module", "INFO [3:14]  a-module "] {
+        assert_eq!(listed_module(line).as_deref(), Some("a-module"), "{line}");
+    }
+    for line in [
+        "a-module",
+        "[3:14]a-module",
+        "[3:14] ",
+        "[3:] a-module",
+        "[] a-module",
+        "[x:14] a-module",
+    ] {
+        assert_eq!(listed_module(line), None, "{line}");
+    }
+}
+
+#[test]
+fn names_taken_at_the_same_instant_are_distinct() {
+    let taken = || -> Vec<String> { (0..1000).map(|_| unique_name("oidf-test")).collect() };
+    let names: Vec<String> = std::thread::scope(|scope| {
+        let takers: Vec<_> = (0..8).map(|_| scope.spawn(taken)).collect();
+        takers.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    let distinct: std::collections::BTreeSet<&String> = names.iter().collect();
+    assert_eq!((names.len(), distinct.len()), (8000, 8000));
+}
