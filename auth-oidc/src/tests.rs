@@ -101,6 +101,7 @@ struct Host {
     digested: Mutex<Vec<Vec<u8>>>,
     only_rsa_n: Option<Vec<u8>>,
     checks: Mutex<Vec<(Sig, SeenKey)>>,
+    messages: Mutex<Vec<Vec<u8>>>,
     guard: Option<Vec<String>>,
 }
 
@@ -126,6 +127,7 @@ impl Host {
             digested: Mutex::new(Vec::new()),
             only_rsa_n: None,
             checks: Mutex::new(Vec::new()),
+            messages: Mutex::new(Vec::new()),
             guard: None,
         }
     }
@@ -144,6 +146,13 @@ impl Host {
 
     fn checks(&self) -> Vec<(Sig, SeenKey)> {
         self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn messages(&self) -> Vec<Vec<u8>> {
+        self.messages
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -202,7 +211,7 @@ impl Crypto for Host {
         &self,
         alg: Sig,
         key: Key<'_>,
-        _message: &[u8],
+        message: &[u8],
         signature: &[u8],
     ) -> Result<bool, CryptoErr> {
         let seen = match key {
@@ -217,6 +226,10 @@ impl Crypto for Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((alg, seen));
+        self.messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message.to_vec());
         if let (Some(wanted), Key::Rsa { n, .. }) = (self.only_rsa_n.as_deref(), key) {
             if n != wanted {
                 return Ok(false);
@@ -564,12 +577,22 @@ fn bearer_verification_rejects_id_token_claims_and_types_while_allowing_nulls_an
         r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#.to_owned(),
         r#"{"alg":"RS256","kid":"k1","typ":"at+jwt"}"#.to_owned(),
         r#"{"alg":"RS256","kid":"k1","typ":"application/at+jwt"}"#.to_owned(),
-        r#"{"alg":"RS256","kid":"k1","typ":123}"#.to_owned(),
+        r#"{"alg":"RS256","kid":"k1","typ":null}"#.to_owned(),
     ] {
         let tok = jwt(&hdr, &nonce_payload, GOOD_SIG);
         assert!(
             matches!(judged(&tok), Ok(Verdict::Identity(_))),
             "header {hdr} with nonce must verify"
+        );
+    }
+    // RFC 7515 §4.1.9: `typ` is a string, so any other shape is a malformed header.
+    for typ in ["123", r#"["id+jwt"]"#, "{}", "true"] {
+        let hdr = format!(r#"{{"alg":"RS256","kid":"k1","typ":{typ}}}"#);
+        let tok = jwt(&hdr, &nonce_payload, GOOD_SIG);
+        assert_eq!(
+            rejected_code(judged(&tok)),
+            Deny::BadCredential,
+            "bearer judge must reject typ={typ}"
         );
     }
     let clean_payload = claims("");
@@ -1113,6 +1136,33 @@ fn a_key_that_cannot_sign_never_verifies() {
 }
 
 #[test]
+fn only_a_key_whose_use_is_sig_or_unstated_verifies() {
+    let kidless = jwt(r#"{"alg":"RS256"}"#, &claims(""), GOOD_SIG);
+    let set = |key_use: &str| {
+        parse_fixture_keys(&format!(
+            r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"$modulus","e":"AQAB"{key_use}}}]}}"#
+        ))
+        .expect("test JWKS")
+        .set
+    };
+    for key_use in ["", r#","use":null"#, r#","use":"sig""#] {
+        let set = set(key_use);
+        for token in [&good_token(""), &kidless] {
+            let outcome = judge(&Host::new(), Some(&set), &bearer(), token, NOW);
+            assert!(matches!(outcome, Ok(Verdict::Identity(_))), "{key_use}");
+        }
+    }
+    // RFC 7517 §4.2: the values are case-sensitive, and only `sig` names signature use.
+    for key_use in ["enc", "wrap", "SIG", ""] {
+        let set = set(&format!(r#","use":"{key_use}""#));
+        let named = judge(&Host::new(), Some(&set), &bearer(), &good_token(""), NOW);
+        assert_eq!(rejected_code(named), Deny::BadCredential, "{key_use:?}");
+        let lone = judge(&Host::new(), Some(&set), &bearer(), &kidless, NOW);
+        assert_eq!(lone.unwrap(), Verdict::KeysStale, "{key_use:?}");
+    }
+}
+
+#[test]
 fn key_selection_distinguishes_an_absent_id_from_an_explicit_empty_id() {
     let one_usable = parse_fixture_keys(r#"{"keys":[{"kty":"RSA","kid":"usable","n":"$modulus","e":"AQAB"},{"kty":"RSA","kid":"malformed"}]}"#)
     .unwrap()
@@ -1267,6 +1317,23 @@ fn public_key_sets_refuse_private_entries_even_with_a_usable_sibling() {
     ] {
         let body = format!(r#"{{"keys":[{{"kty":"RSA","n":"$modulus","e":"Aw"}},{private}]}}"#);
         assert!(parse_fixture_keys(&body).is_err());
+    }
+}
+
+#[test]
+fn public_key_sets_refuse_private_entries_that_repeat_their_key_type() {
+    for private in [
+        r#"{"kty":"oct","k":"c2VjcmV0","kty":"RSA"}"#,
+        r#"{"kty":"RSA","k":"c2VjcmV0","kty":"oct"}"#,
+        r#"{"kty":"RSA","d":"AQAB","kty":"UNKNOWN"}"#,
+        r#"{"kty":"UNKNOWN","d":"AQAB","kty":"RSA"}"#,
+    ] {
+        let body = format!(r#"{{"keys":[{{"kty":"RSA","n":"$modulus","e":"Aw"}},{private}]}}"#);
+        assert_eq!(
+            parse_fixture_keys(&body).err(),
+            Some("the public key set contains private or symmetric key material"),
+            "{private}"
+        );
     }
 }
 
@@ -2340,6 +2407,35 @@ fn complete_classifies_callback_errors_without_exchanging_a_code() {
 }
 
 #[test]
+fn complete_refuses_repeated_or_undecodable_callback_parameters_without_an_exchange() {
+    let p = provider(WIRED);
+    for query in [
+        "error=&error=access_denied&code=abc",
+        "code=abc&error=access_denied&error=",
+        "code=first&code=second",
+        "code=abc&c%6Fde=abc",
+        "code=abc&code=%FF",
+        "code=abc&error=%FF",
+    ] {
+        let host = Host::new();
+        host.answer(200, &[], &token_answer(&id_token("", GOOD_SIG)));
+        let fail = run_login(
+            &host,
+            &p,
+            auth::LOGIN_COMPLETE,
+            &complete_input(query.as_bytes(), b"nonce-1", ISSUER),
+        )
+        .unwrap_fail();
+        assert_eq!(
+            (fail.status(), fail.code()),
+            (Status::REFUSED, refused::R_INVALID),
+            "{query}"
+        );
+        assert!(host.sent().is_empty(), "{query}");
+    }
+}
+
+#[test]
 fn delay_seconds_do_not_need_a_readable_host_clock() {
     assert_eq!(retry_after_at(b"15", None), Some(15));
     assert_eq!(retry_after_at(b" \t15\t", None), Some(15));
@@ -2992,6 +3088,53 @@ fn refresh_commits_a_new_discovered_key_source_only_with_its_keys() {
 }
 
 #[test]
+fn an_overtaken_refresh_does_not_replace_the_rotated_keys() {
+    let rotated = r#"{"keys":[{"kty":"RSA","kid":"rotated","n":"$modulus","e":"AQAB"}]}"#
+        .replace("$modulus", test_modulus!());
+    // The slow refresh found the key source unchanged, or moved to one that is no longer current.
+    for slow_discovery in [
+        DISCOVERY.to_owned(),
+        DISCOVERY.replace("/keys", "/older-keys"),
+    ] {
+        let oidc = plugin("");
+        let host = Host::new();
+        host.answer(200, &[], DISCOVERY).answer(200, &[], JWKS);
+        block_on(oidc.warm(&host)).unwrap();
+
+        let slow = Host {
+            pause_calls: true,
+            ..Host::new()
+        };
+        slow.answer(200, &[], &slow_discovery)
+            .answer(200, &[], JWKS);
+        let mut overtaken = std::pin::pin!(oidc.provider.refresh(&slow));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..2 {
+            assert!(overtaken.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(slow.sent().len(), 2, "suspended on its key fetch");
+
+        host.answer(200, &[], UPDATED_DISCOVERY)
+            .answer(200, &[], &rotated);
+        block_on(oidc.provider.refresh(&host)).unwrap();
+        block_on(overtaken).unwrap();
+
+        assert_eq!(
+            oidc.provider.discovered().unwrap().jwks_uri.as_deref(),
+            Some("https://idp.example.com/current-keys"),
+            "{slow_discovery}"
+        );
+        let held = oidc.provider.keys().unwrap();
+        assert_eq!(held.keys.len(), 1);
+        assert_eq!(
+            held.keys[0].kid.as_deref(),
+            Some("rotated"),
+            "{slow_discovery}"
+        );
+    }
+}
+
+#[test]
 fn a_pending_login_key_retry_releases_its_replaced_snapshot() {
     let p = provider(r#","jwks_url":"https://idp.example.com/keys""#);
     let checked = p.keys().unwrap();
@@ -3038,6 +3181,7 @@ mod custody;
 
 mod rc1_promises;
 
+mod boundaries;
 mod claims_json_contract;
 mod credential_json_contract;
 

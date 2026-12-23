@@ -49,4 +49,5 @@ test = true
 # it generates.
 [[example]]
 name = "oidf_operator"
+test = true
 crate-type = ["lib"]

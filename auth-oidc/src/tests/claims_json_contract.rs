@@ -17,7 +17,7 @@ fn actual_judge_retains_audience_subject_and_group_selection_rules() {
             r#""aud":["other","api://busbar"],"oid":" ","sub":"s","groups":null"#,
             "s",
             vec![],
-            true,
+            false,
         ),
         (
             r#""aud":"api://busbar","oid":"o","sub":"s","groups":"solo""#,

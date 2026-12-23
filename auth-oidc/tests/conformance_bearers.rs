@@ -35,9 +35,26 @@ fn no_signed_token_or_key_is_committed_in_the_cases() {
             at + 1
         );
         assert!(
-            !line.contains(r#"\"kty\""#),
+            !holds_a_key(line),
             "cases.toml:{}: a committed key set; serve the run's own",
             at + 1
         );
     }
+}
+
+// A basic TOML string escapes the JSON quotes and a literal one does not.
+fn holds_a_key(line: &str) -> bool {
+    line.replace('\\', "").contains(r#""kty""#)
+}
+
+#[test]
+fn a_committed_key_is_seen_in_basic_and_literal_toml_strings() {
+    for line in [
+        r#"body = "{\"keys\":[{\"kty\":\"RSA\"}]}""#,
+        r#"body = '{"keys":[{"kty":"RSA"}]}'"#,
+        r#"body = '{"keys":[{"kid":"k1", "kty" : "EC"}]}'"#,
+    ] {
+        assert!(holds_a_key(line), "{line}");
+    }
+    assert!(!holds_a_key(r#"body = '{"keys":[]}'"#));
 }

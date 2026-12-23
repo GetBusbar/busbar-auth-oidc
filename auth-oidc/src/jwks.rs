@@ -68,8 +68,8 @@ pub(crate) struct Jwk {
 impl Jwk {
     /// Returns the reason this key cannot verify `alg` (RFC 7517 §§4.2-4.4), or `None` if usable.
     pub(crate) fn unfit(&self, alg: &str) -> Option<Why> {
-        if self.key_use.as_deref() == Some("enc") {
-            return Some(Why::EncryptionOnly);
+        if !signs(self.key_use.as_deref()) {
+            return Some(Why::KeyUse);
         }
         if self.alg.as_deref().is_some_and(|a| a != alg) {
             return Some(Why::KeyAlg);
@@ -199,15 +199,32 @@ fn lone_signing_key(keys: &[Jwk], alg: &str) -> Option<usize> {
     usable.next().is_none().then_some(index)
 }
 
+// RFC 7517 §4.2: `use` is case-sensitive and only `sig` names signature use; an unstated use is unrestricted.
+fn signs(key_use: Option<&str>) -> bool {
+    key_use.is_none_or(|name| name == "sig")
+}
+
 fn contains_private_key(entry: &Value) -> bool {
-    let private: &[&str] = match entry.get("kty").and_then(|k| k.as_str()) {
-        Some("RSA") => &["d", "p", "q", "dp", "dq", "qi", "oth"],
-        Some("EC" | "OKP") => &["d"],
-        Some("AKP") => &["priv"],
-        Some("oct") => &["k"],
-        _ => return false,
+    let Some(object) = entry.as_object() else {
+        return false;
     };
-    private.iter().any(|&name| entry.get(name).is_some())
+    // Every `kty` counts: a repeated one must not hide the key material that another of them names.
+    object
+        .iter()
+        .filter(|(name, _)| *name == "kty")
+        .filter_map(|(_, kty)| kty.as_str())
+        .flat_map(private_members)
+        .any(|&name| entry.get(name).is_some())
+}
+
+fn private_members(kty: &str) -> &'static [&'static str] {
+    match kty {
+        "RSA" => &["d", "p", "q", "dp", "dq", "qi", "oth"],
+        "EC" | "OKP" => &["d"],
+        "AKP" => &["priv"],
+        "oct" => &["k"],
+        _ => &[],
+    }
 }
 
 // Validate unsupported public JWK types (RFC 8037 §2 OKP, RFC 9881 AKP) before counting them as a valid rollover.
@@ -284,7 +301,7 @@ fn jwk(entry: &Value) -> Option<Jwk> {
     let mut material = material(entry, &kty, crv.as_deref());
     // The host's RS256 verifier accepts 2048-8192-bit moduli.
     if let Material::Rsa { n, .. } = &material {
-        let signing = key_use.as_deref() != Some("enc")
+        let signing = signs(key_use.as_deref())
             && alg.as_deref().is_none_or(|name| name == ALG_RS256)
             && verifies;
         let bits = n.len() * 8 - n[0].leading_zeros() as usize;

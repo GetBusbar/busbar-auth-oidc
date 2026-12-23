@@ -84,19 +84,15 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
     let Some(alg) = value.string("alg").map(Text::into_wiped) else {
         return Err("malformed JWT header: no string `alg`");
     };
-    let kid = match value.get("kid") {
-        None => None,
-        Some(v) if v.kind() == busbar_plugin_sdk::json::JsonType::Null => None,
-        Some(v) => Some(
-            credential_json::string(v)
-                .ok_or("malformed JWT header: `kid` is not a string")?
-                .into_wiped(),
-        ),
+    let optional = |name: &str, refusal: &'static str| match value.get(name) {
+        None => Ok(None),
+        Some(v) if v.kind() == busbar_plugin_sdk::json::JsonType::Null => Ok(None),
+        Some(v) => credential_json::string(v)
+            .map(|text| Some(text.into_wiped()))
+            .ok_or(refusal),
     };
-    let typ = match value.get("typ") {
-        None => None,
-        Some(v) => credential_json::string(v).map(Text::into_wiped),
-    };
+    let kid = optional("kid", "malformed JWT header: `kid` is not a string")?;
+    let typ = optional("typ", "malformed JWT header: `typ` is not a string")?;
     let (mut crit, mut strings) = (false, true);
     match value.get("crit") {
         None => {}
@@ -127,7 +123,7 @@ fn header(bytes: &[u8]) -> Result<Header, &'static str> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Why {
-    EncryptionOnly,
+    KeyUse,
     KeyAlg,
     KeyOps,
     Kty,
@@ -139,7 +135,7 @@ pub(crate) enum Why {
 impl Why {
     pub(crate) fn words(&self) -> &'static str {
         match self {
-            Why::EncryptionOnly => "the key is for encryption, not signatures",
+            Why::KeyUse => "the key's use is not sig",
             Why::KeyAlg => "the key is for another algorithm than the token's",
             Why::KeyOps => "the key's key_ops does not name verify",
             Why::Kty => "the key type does not fit the token's algorithm",

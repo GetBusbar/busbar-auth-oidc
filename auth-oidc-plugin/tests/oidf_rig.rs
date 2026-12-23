@@ -67,11 +67,43 @@ fn the_operator_module_is_rig_only() {
     assert!(repo()
         .join("auth-oidc-plugin/examples/oidf_operator.rs")
         .is_file());
-    for shipped in ["auth-oidc-plugin/src/lib.rs", "auth-oidc/src/lib.rs"] {
+    let mut shipped = Vec::new();
+    for sources in ["auth-oidc-plugin/src", "auth-oidc/src"] {
+        shipped_sources(&repo().join(sources), &mut shipped);
+    }
+    for expected in ["auth-oidc-plugin/src/lib.rs", "auth-oidc/src/login.rs"] {
         assert!(
-            !read(shipped).contains("oidf"),
-            "{shipped} names nothing of the rig"
+            shipped.contains(&repo().join(expected)),
+            "{expected} is scanned"
         );
+    }
+    for path in shipped {
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(
+            !text.to_ascii_lowercase().contains("oidf"),
+            "{} names nothing of the rig",
+            path.display()
+        );
+    }
+}
+
+/// Every Rust source under `dir` except test modules, which never ship.
+fn shipped_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("a directory entry").path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("a UTF-8 name");
+        if path.is_dir() {
+            if name != "tests" {
+                shipped_sources(&path, out);
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+            out.push(path);
+        }
     }
 }
 
@@ -241,15 +273,27 @@ fn only_the_different_client_refusal_review_is_judged_against_the_spec() {
         3,
         "the constant, its one comparison in judge(), and its doc reference"
     );
+    // Only the code of `spec_refusal` counts: its doc comment and its verdict text name the same facts.
+    let refusal: String = driver
+        .split("\nfn spec_refusal(")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfn ").next())
+        .expect("the spec_refusal function")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| [line, "\n"])
+        .collect();
     for check in [
-        "Some(400)",
-        "<code>invalid_request_uri</code>",
-        "\"location\"",
-        "/callback",
-        "ExpectInvalidRequestUriErrorPage",
-        "text/html",
+        r#"src == "ExpectInvalidRequestUriErrorPage""#,
+        ".and_then(Value::as_u64) != Some(400)",
+        r#".starts_with("text/html")"#,
+        r#".contains("<code>invalid_request_uri</code>")"#,
+        r#".eq_ignore_ascii_case("location")"#,
+        r#"field(e, "browser") == "complete""#,
+        ".and_then(Value::as_u64) == Some(400)",
+        r#".contains("/callback")"#,
     ] {
-        assert!(driver.contains(check), "spec_refusal checks {check}");
+        assert!(refusal.contains(check), "spec_refusal checks {check}");
     }
     assert!(!driver.contains("signoff"), "no hand-signed page hash");
 }

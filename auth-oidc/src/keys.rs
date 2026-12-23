@@ -293,16 +293,24 @@ impl Provider {
     /// Install a fixture key set.
     #[cfg(test)]
     pub(crate) fn hold_keys(&self, set: JwkSet) {
-        self.publish_keys(set, None);
+        self.publish_keys(set, None, |_| true);
     }
 
-    /// Publish the set and any discovery document staged with it.
-    fn publish_keys(&self, set: JwkSet, discovery: Option<Arc<Discovered>>) {
+    /// Publish the set and any discovery document staged with it, if `current` still accepts what is held.
+    fn publish_keys(
+        &self,
+        set: JwkSet,
+        discovery: Option<Arc<Discovered>>,
+        current: impl FnOnce(&Published) -> bool,
+    ) {
         let keys = Arc::new(set);
         let mut published = self
             .published
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        if !current(&published) {
+            return;
+        }
         let old_discovery = discovery.and_then(|found| published.found.replace(found));
         let old_keys = published.keys.replace(keys);
         self.epoch.advance();
@@ -398,13 +406,15 @@ impl Provider {
     pub(crate) async fn warm_keys<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let found = self.discovered();
         let url = required_key_source(self.key_source(found.as_deref()))?;
-        self.publish_keys(self.fetch_keys(io, url).await?, None);
+        self.publish_keys(self.fetch_keys(io, url).await?, None, |_| true);
         Ok(())
     }
 
     /// Re-fetch discovery and keys; a changed key source commits atomically with its validated key set.
+    /// A refresh overtaken by one that moved the key source meanwhile publishes nothing.
     pub(crate) async fn refresh<I: Io>(&self, io: &I) -> Result<(), Fail> {
         let mut staged = None;
+        let mut moved_from = None;
         if self.cfg.needs_discovery() {
             match self.fetch_discovery(io).await {
                 Ok(found) => {
@@ -413,10 +423,11 @@ impl Provider {
                         .write()
                         .unwrap_or_else(PoisonError::into_inner);
                     // Metadata can take effect independently when it still points at the same key source.
-                    if self.key_source(published.found.as_deref()) == self.key_source(Some(&found))
-                    {
+                    let held = self.key_source(published.found.as_deref());
+                    if held == self.key_source(Some(&found)) {
                         published.found = Some(found);
                     } else {
+                        moved_from = held.map(str::to_owned);
                         staged = Some(found);
                     }
                 }
@@ -438,7 +449,14 @@ impl Provider {
         let found = staged.clone().or_else(|| self.discovered());
         let url = required_key_source(self.key_source(found.as_deref()))?;
         let keys = self.fetch_keys(io, url).await?;
-        self.publish_keys(keys, staged);
+        let expected = if staged.is_some() {
+            moved_from.as_deref()
+        } else {
+            Some(url)
+        };
+        self.publish_keys(keys, staged, |held| {
+            self.key_source(held.found.as_deref()) == expected
+        });
         Ok(())
     }
 
