@@ -1,7 +1,6 @@
-# Contributing to auth-oidc
+# Contributing to busbar-auth-oidc
 
-Thanks for your interest in improving `auth-oidc`. This document covers how to
-build, test, and submit changes.
+Thanks for your interest in improving `busbar-auth-oidc`.
 
 ## Ground rules
 
@@ -11,63 +10,41 @@ build, test, and submit changes.
   [Apache-2.0](LICENSE) license.
 - Security issues go through [SECURITY.md](SECURITY.md), **not** public issues.
 
-## Development setup
+## Layout
 
-`auth-oidc` is a Cargo workspace of two crates — `auth-oidc/` (the
-`busbar-auth-oidc` logic library) and `auth-oidc-plugin/` (the
-`busbar-auth-oidc-plugin` cdylib). You need a recent stable toolchain
-(`rustup` recommended), and — until [busbarAI](https://github.com/GetBusbar/busbarAI)
-ships publicly — a sibling checkout of it at `../busbarAI`, since both
-crates' `Cargo.toml` point at busbar's crates as local path dependencies.
-See the README's [Dependencies](README.md#dependencies) section for the
-exact layout. `ci.yml` itself defines no `BUSBAR_REF` — it delegates
-entirely to the reusable `GetBusbar/busbar` `plugin-ci.yml` workflow,
-which pins its own busbar ref; the `BUSBAR_REF` this repo owns lives in
-[`release.yml`](.github/workflows/release.yml) (used to check out the
-sibling `busbarAI` for packing/signing) and
-[`entra-live-check.yml`](.github/workflows/entra-live-check.yml) (used
-for the live Entra check).
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `auth-oidc/` holds the plugin's logic and `auth-oidc-plugin/` is the thin `cdylib` that packages it as a droppable `kind: auth` plugin. busbar itself is a git dependency
+selected by the ref in `.busbar-ref` (currently the `engine-green` tag), with `Cargo.lock` pinning the resolved commit. The CI, release, dependency and lint configuration
+are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
+`template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
+and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
+at the pin); change them there, not here.
 
-```bash
-cargo build --release                       # cdylib
-cargo test                                   # unit tests + the e2e dlopen/JWKS/JWT test
-cargo clippy --all-targets -- -D warnings    # lints must be clean
-cargo fmt --all -- --check                   # format before committing
-```
+## This repo tests itself against busbar
+
+Internal CI tests against the busbar commit locked from `.busbar-ref`. It runs formatting,
+strict Clippy, dependency checks and this repository's ordinary Rust tests (which exercise the
+linked crate and its wire goldens). The separate `busbar-plugin-conformance` run loads the freshly
+built `cdylib` through the public plugin loader (`BUSBAR_PLUGIN_CDYLIB`).
+
+Keep product assertions in this repository. Exercise both actual loading paths and retain negative
+cases that distinguish a refused input or failed operation from success. There is no shared kind
+script or generated host adapter. Configure any real service backends and existing test-only
+features in this repository's registry entry; test-image features do not change production builds.
+
+The plugin keeps its own `Cargo.lock`. Heal seeds its resolution from busbar's lock at the pin;
+this does not make the two complete dependency graphs or every resolved version identical.
 
 ## Before you open a pull request
 
-1. **`cargo fmt --all`** — code must be rustfmt-clean.
-2. **`cargo clippy --all-targets -- -D warnings`** — no warnings.
-3. **`cargo build && cargo test`** — green, including the end-to-end `dlopen`/JWKS/JWT
-   test in `auth-oidc-plugin/tests/e2e.rs` (see the README's [Tests](README.md#tests)
-   section — it must never be allowed to quietly skip under CI).
-4. Add or update tests for any behavior change.
-5. Update documentation (`README.md`, doc comments) when you change behavior or config.
+The example uses the Linux runner's `.so` artifact. A macOS runner produces `libbusbar_auth_oidc_plugin.dylib`.
 
-## Architecture
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked -p busbar-auth-oidc-plugin --lib --features dropped-in
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_oidc_plugin.so" cargo test --release --workspace --locked
+```
 
-This repo is a same-repo, 2-crate Cargo workspace: `auth-oidc/` (the
-`busbar-auth-oidc` library — the real OIDC logic) and `auth-oidc-plugin/`
-(the `busbar-auth-oidc-plugin` cdylib adapter).
-
-`auth-oidc-plugin/src/lib.rs` is deliberately a thin adapter: it turns the
-engine's JSON config into an `OidcModule` and hands the trait object to
-[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbarAI/tree/main/crates/plugin-sdk),
-which emits the C ABI symbols the loader resolves. The actual OIDC logic (JWKS
-fetch/cache, JWT verification, claim policy) lives in `auth-oidc/`, the
-`busbar-auth-oidc` library crate this plugin wraps — a same-repo sibling
-crate, not the `busbarAI` monorepo — so most substantive OIDC-logic changes
-belong in `auth-oidc/`, not `auth-oidc-plugin/`. Changes to the auth/identity
-path deserve extra care and review: this plugin decides who busbar trusts.
-
-## Commit & PR conventions
-
-- Keep commits focused; squash noisy WIP commits before opening the PR.
-- Write a clear PR description: what changed, why, and how it was verified.
-- Reference any related issue.
-- Stage files by name; avoid sweeping `git add -A` that pulls in unrelated changes.
-
-## Questions
-
-Open a discussion or issue. We're happy to help you get oriented.
+The README's Tests section names any live backend the full suite needs. Add or update
+tests for any behavior change, and update the README when you change behavior or
+config. Keep commits focused and describe what changed, why, and how it was verified.
